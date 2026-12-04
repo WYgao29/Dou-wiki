@@ -26,6 +26,7 @@ from .gateway_sources import (
     SUBTITLE_WINDOW_MS,
     SourceCatalog,
 )
+from .localization import FAILED_CHILD_STATUS_LABEL, failed_child_count
 from .models import (
     AnalysisResult,
     ChapterEvidence,
@@ -579,7 +580,7 @@ def compact_job_payload(job: JobRecord) -> dict[str, Any]:
         summary = (job.artifacts.get("analysis") or {}).get("one_liner")
         if summary:
             result["summary"] = summary
-    return {
+    payload = {
         "gateway_protocol": 2,
         "job_id": job.id,
         "status": job.status.value,
@@ -600,3 +601,9 @@ def compact_job_payload(job: JobRecord) -> dict[str, Any]:
         "error_message": job.error_message,
         **_batch_contexts(job),
     }
+    if (
+        job.status == JobStatus.COMPLETED_WITH_WARNINGS
+        and failed_child_count(job.result) > 0
+    ):
+        payload["status_label"] = FAILED_CHILD_STATUS_LABEL
+    return payload

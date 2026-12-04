@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
+from douyin_wiki.gateway_protocol import compact_job_payload
+from douyin_wiki.localization import add_display_labels
 from douyin_wiki.models import (
     CaptureRequest,
     JobRecord,
@@ -242,6 +244,38 @@ def test_completed_parent_without_an_entry_points_at_children() -> None:
         result={"entry_id": "entry-1", "child_job_ids": ["b" * 32]},
     )
     assert next_action_for(with_entry, analysis_mode="provider")["code"] == "open_entry"
+
+
+def test_failed_children_relabel_the_parent_without_changing_status() -> None:
+    failed = _job(
+        JobStatus.COMPLETED_WITH_WARNINGS,
+        kind="creator_import",
+        result={"child_status_counts": {"completed": 39, "failed": 1}, "warnings": []},
+    )
+    warnings_only = _job(
+        JobStatus.COMPLETED_WITH_WARNINGS,
+        result={
+            "warnings": ["字幕有缺口"],
+            "child_status_counts": {"completed_with_warnings": 1},
+        },
+    )
+    shown = present_job(failed, analysis_mode="provider")
+    assert failed.status == JobStatus.COMPLETED_WITH_WARNINGS
+    assert shown["status"] == "completed_with_warnings"
+    assert shown["state"] == "completed_with_warnings"
+    assert shown["state_label"] == "完成 · 有失败"
+    assert shown["message_for_user"] == "已结束，但有 1 个子任务失败。"
+    quiet = present_job(warnings_only, analysis_mode="provider")
+    assert quiet["status"] == "completed_with_warnings"
+    assert quiet["state_label"] == "完成 · 有提示"
+    assert quiet["message_for_user"] == "已结束，但有需要留意的提示。"
+    compact = compact_job_payload(failed)
+    assert compact["status"] == "completed_with_warnings"
+    assert compact["status_label"] == "完成 · 有失败"
+    assert "child_status_counts" not in compact["result"]
+    assert add_display_labels(compact)["status"] == "completed_with_warnings"
+    assert add_display_labels(compact)["status_label"] == "完成 · 有失败"
+    assert "status_label" not in compact_job_payload(warnings_only)
 
 
 def test_failed_creator_message_names_the_next_step() -> None:

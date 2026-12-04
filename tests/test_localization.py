@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 
 from douyin_wiki.localization import (
+    FAILED_CHILD_STATUS_LABEL,
+    JOB_STATUS_LABELS,
     add_display_labels,
     localize_for_user,
     parse_creator_decision,
@@ -86,6 +88,33 @@ def test_agent_payload_keeps_codes_but_adds_chinese_labels() -> None:
     assert payload["work"]["has_more_label"] == "已全部显示"
     assert payload["work"]["custom_flag_label"] == "是"
     assert payload["created_at"] == "2026-08-23T16:40:41.757174+08:00"
+
+
+def test_failed_child_label_is_display_copy_and_not_a_status_code() -> None:
+    assert JOB_STATUS_LABELS["completed_with_warnings"] == "完成 · 有提示"
+    assert FAILED_CHILD_STATUS_LABEL == "完成 · 有失败"
+    assert parse_job_status("完成 · 有提示") == JobStatus.COMPLETED_WITH_WARNINGS
+    assert parse_job_status("completed_with_warnings") == JobStatus.COMPLETED_WITH_WARNINGS
+    try:
+        parse_job_status("完成 · 有失败")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("失败子任务文案不能当成新的状态值")
+    payload = {
+        "status": "completed_with_warnings",
+        "result": {"child_status_counts": {"failed": 2, "completed_with_warnings": 1}},
+    }
+    labeled = add_display_labels(payload)
+    assert labeled["status"] == "completed_with_warnings"
+    assert labeled["status_label"] == "完成 · 有失败"
+    counts = labeled["result"]["child_status_counts_labels"]
+    assert counts["失败"] == 2
+    assert counts["完成 · 有提示"] == 1
+    assert localize_for_user(payload)["status"] == "完成 · 有失败"
+    quiet = {"status": "completed_with_warnings", "result": {"warnings": ["字幕有缺口"]}}
+    assert add_display_labels(quiet)["status_label"] == "完成 · 有提示"
+    assert localize_for_user(quiet)["status"] == "完成 · 有提示"
 
 
 def test_status_filters_accept_chinese_and_legacy_codes() -> None:

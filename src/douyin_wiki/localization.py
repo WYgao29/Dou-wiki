@@ -220,9 +220,51 @@ def label_for(field: str, value: str) -> str:
     return FIELD_LABELS.get(field, {}).get(value, value)
 
 
+FAILED_CHILD_STATUS_LABEL = "完成 · 有失败"
+
+
+def failed_child_count(result: Any) -> int:
+    """How many child jobs failed. Zero when this job has no child counts."""
+    if not isinstance(result, dict):
+        return 0
+    counts = result.get("child_status_counts")
+    if not isinstance(counts, dict):
+        return 0
+    try:
+        count = int(counts.get("failed") or 0)
+    except (TypeError, ValueError):
+        return 0
+    return count if count > 0 else 0
+
+
 def label_status(value: JobStatus | str) -> str:
     code = value.value if isinstance(value, JobStatus) else str(value)
     return JOB_STATUS_LABELS.get(code, code)
+
+
+def label_job_status(status: JobStatus | str, result: Any = None) -> str:
+    """Display label for one job. The stored status code stays unchanged."""
+    code = status.value if isinstance(status, JobStatus) else str(status)
+    if code == "completed_with_warnings" and failed_child_count(result) > 0:
+        return FAILED_CHILD_STATUS_LABEL
+    return label_status(code)
+
+
+def _failed_child_status_label(payload: dict[str, Any]) -> str | None:
+    """Contextual label when a completed parent still has failed children.
+
+    Compact Gateway payloads drop child counts, but keep this label if it was
+    already chosen from the full job. The machine status stays unchanged.
+    """
+    status = payload.get("status")
+    code = status.value if isinstance(status, JobStatus) else status
+    if code != "completed_with_warnings":
+        return None
+    if failed_child_count(payload.get("result")) > 0:
+        return FAILED_CHILD_STATUS_LABEL
+    if payload.get("status_label") == FAILED_CHILD_STATUS_LABEL:
+        return FAILED_CHILD_STATUS_LABEL
+    return None
 
 
 def label_entry_status(value: str) -> str:
@@ -291,9 +333,12 @@ def localize_for_user(value: Any, *, field: str | None = None) -> Any:
     value = _dump(value)
     if isinstance(value, dict):
         localized: dict[str, Any] = {}
+        status_label = _failed_child_status_label(value)
         for key, item in value.items():
             key_text = str(key)
-            if key_text in COUNT_FIELDS and isinstance(item, dict):
+            if status_label and key_text == "status":
+                localized[key_text] = status_label
+            elif key_text in COUNT_FIELDS and isinstance(item, dict):
                 localized[key_text] = _localized_counts(item)
             else:
                 localized[key_text] = localize_for_user(item, field=key_text)
@@ -324,6 +369,8 @@ def add_display_labels(value: Any, *, field: str | None = None) -> Any:
         raw = value.get(field)
         if isinstance(raw, str) and raw in labels:
             result[f"{field}_label"] = labels[raw]
+    if failed_label := _failed_child_status_label(value):
+        result["status_label"] = failed_label
     for field in COUNT_FIELDS:
         raw = value.get(field)
         if isinstance(raw, dict):

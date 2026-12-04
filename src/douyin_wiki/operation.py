@@ -7,7 +7,13 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from .daily_reports import can_retry_partial_scan
-from .localization import ANALYSIS_MODE_LABELS, JOB_KIND_LABELS, JOB_STATUS_LABELS, label_status
+from .localization import (
+    ANALYSIS_MODE_LABELS,
+    JOB_KIND_LABELS,
+    JOB_STATUS_LABELS,
+    failed_child_count,
+    label_job_status,
+)
 from .models import CANCELLABLE_JOB_STATUSES, AnalysisMode, JobRecord, JobStatus
 from .time_utils import beijing_iso, format_beijing
 
@@ -442,6 +448,9 @@ def message_for_user(
     if job.status == JobStatus.COMPLETED:
         return "已写入知识库。"
     if job.status == JobStatus.COMPLETED_WITH_WARNINGS:
+        failed = failed_child_count(job.result)
+        if failed:
+            return f"已结束，但有 {failed} 个子任务失败。"
         return "已结束，但有需要留意的提示。"
     if job.status == JobStatus.FAILED:
         return job.error_message or "任务失败，可在确认原因后重试。"
@@ -461,7 +470,7 @@ def present_job(
         "kind_label": JOB_KIND_LABELS.get(job.kind, job.kind),
         "status": job.status.value,
         "state": job.status.value,
-        "state_label": label_status(job.status),
+        "state_label": label_job_status(job.status, job.result),
         "stage": stage,
         "stage_label": (
             "LLM 校正"

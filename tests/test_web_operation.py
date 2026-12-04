@@ -357,6 +357,15 @@ def test_failed_child_is_actionable_and_live_photo_cannot_be_retried(tmp_path) -
         rejected = client.post(f"/api/jobs/{child.id}/retry")
         assert rejected.status_code == 409
         assert "Live Photo" in rejected.json()["detail"]
+        parent_row = next(item for item in listing["items"] if item["id"] == parent.id)
+        assert parent_row["status"] == "completed_with_warnings"
+        assert parent_row["state_label"] == "完成 · 有失败"
+        parent_detail = client.get(f"/api/jobs/{parent.id}").json()
+        assert parent_detail["status"] == "completed_with_warnings"
+        assert parent_detail["state_label"] == "完成 · 有失败"
+        assert parent_detail["message_for_user"] == "已结束，但有 1 个子任务失败。"
+        assert detail["status"] == "failed"
+        assert detail["state_label"] == "失败"
         jobs_js = client.get(f"/static/jobs.js?v={WEB_VERSION}").text
         assert "有 ${failedChildren} 个子任务失败" in jobs_js
         assert 'job.status === "failed" && job.stage === "done"' in jobs_js
