@@ -170,7 +170,7 @@
   }
 
   function creatorRepaste(job) {
-    if (job.kind !== "creator_import" || job.status !== "failed") return null;
+    if (job.kind !== "creator_import" || job.status !== "failed" || job.daily_report_date) return null;
     return followLink("/imports/creators", "去导入页重贴");
   }
 
@@ -433,6 +433,16 @@
       modelProgress.textContent = `${phaseLabel}${count} · 最近模型响应 ${responseAt}${usage}${totalCalls}${waiting}`;
     }
     const actions = D.node("div", null, "operation-actions");
+    const reportDate = job.daily_report_date || (job.kind === "creator_daily_report" && job.result?.report_date);
+    if (reportDate) {
+      actions.append(followLink("/reports/creators?report_date=" + encodeURIComponent(reportDate), "查看本期日报"));
+    }
+    if (job.kind === "creator_daily_report" && job.result?.path) {
+      const copy = D.node("button", "复制日报路径", "secondary-button");
+      copy.type = "button";
+      copy.addEventListener("click", () => D.copyText(job.result.path, "已复制日报路径"));
+      actions.append(copy);
+    }
     if (job.kind === "favorites_import") {
       actions.append(followLink("/imports/favorites?job=" + encodeURIComponent(job.id), "查看收藏清单"));
       if (job.imported_entry_ids?.length) actions.append(followLink("/?favorites_job=" + encodeURIComponent(job.id), "在资料库查看本批"));
@@ -583,6 +593,9 @@
     const gatewayNote = D.node("p", "", "hint-copy");
     if (job.status === "awaiting_agent_analysis") gatewayNote.textContent = agentHandoffMessage;
     const parts = [header, progress, track];
+    if (job.next_retry_at) {
+      parts.push(D.node("p", "下次补抓时间 " + new Date(job.next_retry_at).toLocaleString("zh-CN"), "hint-copy"));
+    }
     if (job.kind === "favorites_import" && job.batch?.summary) {
       const summary = job.batch.summary;
       const batch = D.node("section", null, "operation-section");

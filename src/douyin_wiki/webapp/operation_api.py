@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import date, datetime
 from typing import Any, Literal
+from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
@@ -12,13 +14,15 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..adapters.share import DouyinShareResolver
 from ..errors import DouyinWikiError, EntryNotFoundError, JobStateError
-from ..localization import add_display_labels
+from ..localization import add_display_labels, label_status
 from ..models import (
     CreatorWorkDecision,
     SourceKind,
 )
 from ..operation import analysis_presentation, present_auth_session
 from ..web_operation import WebOperationService
+from .catalog import LibraryCatalog
+from .rendering import render_creator_daily_report
 
 
 def _event(name: str, payload: Any) -> str:
@@ -98,6 +102,7 @@ def register_operation_routes(
     *,
     core,
     operations: WebOperationService,
+    catalog: LibraryCatalog,
     templates,
     notifier,
     web_version: str,
@@ -157,6 +162,40 @@ def register_operation_routes(
     @app.get("/jobs", response_class=HTMLResponse)
     async def jobs_page(request: Request):
         return spa(request, "任务中心")
+
+    @app.get("/reports/creators", response_class=HTMLResponse)
+    async def creator_reports_page(request: Request):
+        return spa(request, "博主日报")
+
+    @app.get("/api/reports/creators")
+    def creator_reports_view(report_date: date | None = None):
+        reports = core.daily_reports
+        schedule = reports.settings()
+        names = (
+            {item.canonical_url: item.nickname for item in core.database.list_creators()}
+            if schedule["sources"] else {}
+        )
+        schedule["profiles"] = [
+            {"url": url, "label": names.get(url) or url} for url in schedule["sources"]
+        ]
+        if next_run := schedule["next_run_at"]:
+            schedule["next_run_display"] = datetime.fromisoformat(next_run).astimezone(
+                ZoneInfo(schedule["timezone"])
+            ).strftime("%Y-%m-%d %H:%M")
+        report = reports.get(report_date)
+        if (markdown := report.pop("markdown", None)) is not None:
+            day = date.fromisoformat(report["report_date"])
+            report["html"] = render_creator_daily_report(
+                markdown, source_path=str(core.vault.creator_daily_report_path(day)),
+                catalog=catalog,
+            )
+            report["status_label"] = (
+                "正在生成" if report["status"] == "monitoring" else label_status(report["status"])
+            )
+        return {
+            "schedule": schedule, "report": report,
+            "dates": reports.neighboring_dates(report["report_date"]),
+        }
 
     @app.get("/jobs/{job_id}", response_class=HTMLResponse)
     async def job_page(request: Request, job_id: str):

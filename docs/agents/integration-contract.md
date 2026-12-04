@@ -56,7 +56,7 @@
 
 工具列表、`gateway` 和验收状态属于客户端配置或外部记录，不是抖库 `config.toml` 的服务端权限字段。默认向客户端开放全部工具；历史记录里的 `role` 不作为缩减工具或重复审批的依据。采集时按工具 schema 传入 `gateway_context`，实例标识随任务传递。
 
-0.2.0 的业务请求只通过 MCP 创建；Web 保留已有批次、任务、灵感和专题笔记，业务 CLI、聊天、模型设置及自动生成已停用。tools/list 当前返回 51 项，仅移除 generate_topic_artifact；工具开放以实际返回内容为准。
+0.2.0 的业务请求只通过 MCP 创建；Web 保留已有批次、任务、灵感和专题笔记，业务 CLI、聊天、模型设置及自动生成已停用。包含博主日报的版本通过 `tools/list` 提供 54 个工具。`configure_creator_daily_report`、`get_creator_daily_report_schedule` 和 `get_creator_daily_report` 分别用于设置订阅、查询计划和读取日报。请以当前连接返回的清单核实安装版本。
 
 服务在首次业务调用后缓存配置，不支持通过修改 TOML 或重新 `initialize` 热切换。更换配置、Vault、Profile 或启动环境，以及恢复旧配置时，按[切换目标步骤](self-setup.md#6-记录结果和切换目标)暂停本实例监控、退出旧 STDIO 进程并重建连接；同时更新配置与 Profile 两个环境变量。实际新进程的目标绑定和适用的监控复核通过后，才更新接入结果并恢复派发。
 

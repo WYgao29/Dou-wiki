@@ -44,6 +44,7 @@
       <section class="sidebar-section sidebar-operations" aria-label="操作">
         <div class="sidebar-section-heading"><h2>工作</h2></div>
         <button class="nav-item" id="imports-nav" type="button" data-route="/imports"><svg aria-hidden="true"><use href="/static/icons.svg#inbox"></use></svg><span>导入内容</span></button>
+        <a class="nav-item" id="creator-reports-nav" href="/reports/creators" data-route="/reports/creators"><svg aria-hidden="true"><use href="/static/icons.svg#file-text"></use></svg><span>博主日报</span></a>
         <button class="nav-item" id="jobs-nav" type="button" data-route="/jobs"><svg aria-hidden="true"><use href="/static/icons.svg#list-checks"></use></svg><span>任务中心</span></button>
         <a class="nav-item" id="tags-nav" href="/tags" data-route="/tags"><svg aria-hidden="true"><use href="/static/icons.svg#tag"></use></svg><span>标签</span></a>
         <button class="nav-item" id="trash-nav" type="button"><svg aria-hidden="true"><use href="/static/icons.svg#trash-2"></use></svg><span>废纸篓</span></button>
@@ -199,6 +200,21 @@
 <section id="jobs-view" class="content-view operation-view page-stack hidden" aria-labelledby="jobs-title"><header class="view-header"><div class="view-header-left"></div><div><h1 id="jobs-title">任务中心</h1></div><span id="jobs-count" class="result-count"></span><div class="view-header-right"></div></header><div class="favorites-controls"><label>来源 <select id="jobs-filter-kind"><option value="">全部来源</option><option value="capture">单条采集</option><option value="creator_import">博主</option><option value="favorites_import">抖音收藏</option><option value="reanalyze">重分析</option><option value="media_restore">媒体恢复</option></select></label><label>状态 <select id="jobs-filter-action"><option value="all">全部</option><option value="in_progress">进行中</option><option value="waiting">需要本人操作</option><option value="failed">失败</option><option value="queued">排队</option><option value="completed">已完成</option></select></label></div><div id="jobs-list" class="jobs-list" aria-label="任务列表"></div></section>
       <section id="job-detail-view" class="content-view operation-view page-stack hidden" aria-labelledby="job-detail-title"><header class="view-header"><div class="view-header-left"></div><nav class="page-crumb" aria-label="页面位置"><a class="text-button" id="back-jobs" href="/jobs" data-route="/jobs">任务中心</a><span class="page-crumb-sep" aria-hidden="true">/</span><h1 id="job-detail-title">任务详情</h1></nav><div class="view-header-right"></div></header><div id="job-detail-content"></div></section>
       <section id="auth-view" class="content-view operation-view page-stack hidden" aria-labelledby="auth-title"><header class="view-header"><div class="view-header-left"></div><nav class="page-crumb" aria-label="页面位置"><a class="text-button" href="/settings" data-route="/settings">设置</a><span class="page-crumb-sep" aria-hidden="true">/</span><h1 id="auth-title">授权状态</h1></nav><div class="view-header-right"></div></header><div class="operation-sections"><div id="auth-video-card"></div><div id="auth-douyin-card"></div></div><section class="operation-section"><h2>终端授权指令</h2><div class="terminal-card"><div class="terminal-header"><svg aria-hidden="true"><use href="/static/icons.svg?v={{ web_version }}#terminal"></use></svg><span>Terminal · 指令</span></div><p class="agent-command"><code><span class="tok-cmd">douyin-wiki</span> auth douyin</code><button type="button" class="text-button terminal-copy" data-copy-command="douyin-wiki auth douyin"><svg class="copy-icon" aria-hidden="true"><use href="/static/icons.svg?v={{ web_version }}#copy"></use></svg><svg class="copy-check" aria-hidden="true"><use href="/static/icons.svg?v={{ web_version }}#check"></use></svg><span>复制</span></button></p></div></section><section id="auth-session" class="operation-section" hidden></section></section>
+      <section id="creator-reports-view" class="content-view operation-view page-stack hidden" aria-labelledby="creator-reports-title">
+        <header class="view-header">
+          <div class="view-header-left"></div>
+          <h1 id="creator-reports-title" tabindex="-1">博主日报</h1>
+          <div class="view-header-right">
+            <button class="toolbar-button" id="creator-reports-refresh" type="button">
+              <svg aria-hidden="true"><use href="/static/icons.svg#rotate-ccw"></use></svg><span>刷新</span>
+            </button>
+          </div>
+        </header>
+        <div>
+          <p id="creator-reports-status" class="hint-copy" role="status"></p>
+          <div id="creator-reports-content"></div>
+        </div>
+      </section>
       <section id="system-view" class="content-view operation-view page-stack hidden" aria-labelledby="system-title">
 
         <header class="view-header"><div class="view-header-left"></div><nav class="page-crumb" aria-label="页面位置"><a class="text-button" href="/settings" data-route="/settings">设置</a><span class="page-crumb-sep" aria-hidden="true">/</span><h1 id="system-title">系统设置</h1></nav><div class="view-header-right"></div></header>
@@ -364,6 +380,7 @@
   <div id="screen-reader-status" class="sr-only" role="status" aria-live="polite"></div>
   <script src="/static/shared.js?v={{ web_version }}" defer></script>
   <script src="/static/selects.js?v={{ web_version }}" defer></script>
+  <script src="/static/creator-reports.js?v={{ web_version }}" defer></script>
   <script src="/static/jobs.js?v={{ web_version }}" defer></script>
   <script src="/static/auth.js?v={{ web_version }}" defer></script>
   <script src="/static/imports-single.js?v={{ web_version }}" defer></script>

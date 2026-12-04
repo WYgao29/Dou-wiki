@@ -20,6 +20,7 @@ from .adapters.share import DouyinShareResolver
 from .auth_guidance import AuthGuidanceLauncher, NoopAuthGuidanceLauncher
 from .capture_sharing import CaptureSharing
 from .config import AppConfig
+from .daily_reports import CreatorDailyReports, can_retry_partial_scan, is_automatic_scan_retry
 from .database import Database
 from .errors import (
     BrowserAuthRequiredError,
@@ -86,6 +87,7 @@ class DouyinWikiService(
         self.vault = VaultWriter(config.vault_path)
         self.tags = TagManager(self.database, self.vault)
         self.capture_sharing = CaptureSharing(self)
+        self.daily_reports = CreatorDailyReports(self)
         self.resolver = resolver or DouyinShareResolver()
         self.downloader = downloader or YtDlpDownloader(config.media, config.browser_profile_dir)
         self.image_note_downloader = image_note_downloader or PlaywrightImageNoteDownloader(
@@ -291,6 +293,8 @@ class DouyinWikiService(
             job = self.favorites.refresh(job.id)
         elif job.kind == "collection_import":
             job = self.collections.refresh(job.id)
+        elif job.kind == "creator_daily_report":
+            self.daily_reports.refresh_delivery_path(job.result)
         if job.status == JobStatus.NEEDS_REVIEW:
             job.result["review_issues"] = [
                 issue.model_dump(mode="json")
@@ -308,6 +312,8 @@ class DouyinWikiService(
                 jobs[index] = self.favorites.refresh(job.id)
             elif job.kind == "collection_import":
                 jobs[index] = self.collections.refresh(job.id)
+            elif job.kind == "creator_daily_report":
+                self.daily_reports.refresh_delivery_path(job.result)
         return jobs
 
     def _apply_live_creator_selection(self, job: JobRecord) -> None:
@@ -325,11 +331,15 @@ class DouyinWikiService(
         unacknowledged_only: bool = True,
         limit: int = 50,
     ) -> list[JobEvent]:
-        return self.database.list_job_events(
+        events = self.database.list_job_events(
             after_event_id=after_event_id,
             unacknowledged_only=unacknowledged_only,
             limit=limit,
         )
+        for event in events:
+            if event.acknowledged_at is None and event.superseded_at is None:
+                self.daily_reports.refresh_delivery_path(event.result)
+        return events
 
     def acknowledge_job_event(self, event_id: int) -> JobEvent:
         return self.database.acknowledge_job_event(event_id)
@@ -339,6 +349,11 @@ class DouyinWikiService(
         job = self.database.get_job(job_id)
         if job.artifacts.get("user_deleted"):
             raise JobStateError("任务已删除")
+        if can_retry_partial_scan(job) or (
+            job.artifacts.get("creator_action") == "daily_report"
+            and job.status == JobStatus.NEEDS_AUTH
+        ):
+            return self.daily_reports.retry_partial(job)
         if job.kind == "media_restore":
             updated = self.database.requeue_job_deduplicated(job_id, match_artifact="entry_id")
             if updated.id == job_id and updated.artifacts.get("user_dismissed"):
@@ -502,6 +517,8 @@ class DouyinWikiService(
         except JobCancelledError:
             outcome = self.finish_cancel_if_requested(job)
         except JobLeaseLostError:
+            if is_automatic_scan_retry(job) and not self.daily_reports.settings()["enabled"]:
+                return self.database.get_job(job.id)
             raise
         except (BrowserAuthRequiredError, CookieRequiredError) as exc:
             is_video = isinstance(exc, CookieRequiredError)
@@ -512,12 +529,16 @@ class DouyinWikiService(
                 auth_scope = "favorites"
             elif job.kind == "collection_import":
                 auth_scope = "collection"
+            retained = {}
+            if is_creator and job.artifacts.get("creator_action") == "daily_report":
+                retained = self.database.get_job(job.id).result
             outcome = self.record_job_outcome(
                 job,
                 status=JobStatus.NEEDS_AUTH,
                 error_code=exc.code,
                 error_message=str(exc),
                 result={
+                    **retained,
                     "reason": exc.code,
                     "auth_scope": auth_scope,
                     "next_command": next_command,

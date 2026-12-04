@@ -106,6 +106,7 @@ DISPLAY_MODE_LABELS = {"all": "全部", "paginated": "分页"}
 JOB_KIND_LABELS = {
     "capture": "单条采集",
     "creator_import": "博主批量采集",
+    "creator_daily_report": "博主日报",
     "favorites_import": "抖音收藏批量",
     "collection_import": "抖音合集批量",
     "reanalyze": "重新分析",

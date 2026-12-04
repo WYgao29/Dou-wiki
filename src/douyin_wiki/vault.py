@@ -20,6 +20,7 @@ from urllib.parse import quote
 import yaml
 
 from .collection_models import CollectionProfile, CollectionWork
+from .daily_report_file import DailyReportPublication
 from .localization import (
     label_entry_status,
     label_media_status,
@@ -172,13 +173,17 @@ class VaultWriter:
         self._atomic_write_bytes(target, source.read_bytes())
 
     @contextmanager
-    def locked(self) -> Iterator[None]:
+    def locked(self, *, blocking: bool = True) -> Iterator[bool]:
         lock_path = self.vault_path / ".douyin-wiki" / "vault.lock"
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         with lock_path.open("a+", encoding="utf-8") as handle:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
             try:
-                yield
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+            except BlockingIOError:
+                yield False
+                return
+            try:
+                yield True
             finally:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
@@ -817,6 +822,16 @@ class VaultWriter:
         with path.open("a", encoding="utf-8") as handle:
             handle.write(block)
         return path
+
+    @staticmethod
+    def creator_daily_report_path(day: date, file_index: int = 0) -> Path:
+        suffix = "" if file_index == 0 else f"（抖库 {file_index}）"
+        return Path("wiki/syntheses/博主日报") / f"{day.isoformat()}{suffix}.md"
+
+    def write_creator_daily_report(
+        self, day: date, markdown: str, *, previous: str, file_index: int
+    ) -> tuple[Path, int]:
+        return DailyReportPublication(self, day).write(markdown, previous, file_index)
 
     def write_maintenance_report(self, report: dict[str, Any]) -> Path:
         date = beijing_date()

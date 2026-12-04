@@ -1028,6 +1028,7 @@ def create_app(
         app,
         core=core,
         operations=operations,
+        catalog=catalog,
         templates=templates,
         notifier=notifier,
         web_version=WEB_VERSION,

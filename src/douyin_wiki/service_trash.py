@@ -67,36 +67,69 @@ class TrashMixin:
                 [target], f"trash: retain deleted entry identity {receipt['entry_id']}"
             )
 
-    def _load_deleted_entry_ids(self) -> set[str]:
-        """Allow historical references only when a valid deletion record remains."""
-        deleted_ids: set[str] = set()
-        for path in self._entry_trash_root.glob("*/manifest.json"):
+    def _deleted_identities(self, *, strict: bool = False) -> set[tuple[str, str]]:
+        """Read validated entry and video identities, including after the trash is emptied."""
+        identities = set()
+        known_trash = set()
+        known_entries = set()
+        recovered = []
+        if strict:
+            with self.database.connect() as conn:
+                rows = conn.execute("SELECT trash_id,entry_id,video_id FROM trashed_entry_videos")
+                for row in rows:
+                    known_trash.add(row["trash_id"])
+                    known_entries.add(row["entry_id"])
+                    identities.add((row["entry_id"], row["video_id"]))
+
+        def members(root: Path) -> list[Path]:
+            try:
+                return list(root.iterdir())
+            except FileNotFoundError:
+                return []
+            except OSError:
+                if strict:
+                    raise
+                return []
+
+        for folder in members(self._entry_trash_root):
+            if not re.fullmatch(r"[0-9a-f]{32}", folder.name) or folder.name in known_trash:
+                continue
+            path = folder / "manifest.json"
             try:
                 self.vault._reject_vault_symlinks(path, field="trash_manifest")
                 manifest = json.loads(path.read_text(encoding="utf-8"))
-                if not isinstance(manifest, dict):
+                if not isinstance(manifest, dict) or manifest.get("version") != 1:
+                    raise ValueError("无效的废纸篓记录")
+                phase = self._trash_phase(manifest)
+                if phase == "restored":
                     continue
-                if manifest.get("version") != 1 or self._trash_phase(manifest) not in {
-                    "completed", "database_deleted", "purging"
-                }:
-                    continue
+                if phase not in {"completed", "database_deleted", "purging"}:
+                    raise ValueError("废纸篓操作尚未完成")
                 receipt = self._deleted_entry_receipt(manifest)
-                if path.parent.name == receipt["trash_id"]:
-                    deleted_ids.add(receipt["entry_id"])
-            except (KeyError, OSError, TypeError, ValueError):
+                if folder.name != receipt["trash_id"]:
+                    raise ValueError("废纸篓编号不匹配")
+                identities.add((receipt["entry_id"], receipt["video_id"]))
+                if strict:
+                    recovered.append(
+                        (receipt["trash_id"], receipt["entry_id"], receipt["video_id"])
+                    )
+            except (KeyError, OSError, TypeError, ValueError) as exc:
+                if strict:
+                    raise OSError("无法核实废纸篓中的删除记录") from exc
+        for path in members(self._deleted_entry_receipts_root):
+            if path.suffix != ".json" or path.stem in known_entries:
                 continue
-        for path in self._deleted_entry_receipts_root.glob("*.json"):
             try:
                 self.vault._reject_vault_symlinks(path, field="deleted_entry_receipt")
                 receipt = json.loads(path.read_text(encoding="utf-8"))
                 if not isinstance(receipt, dict) or receipt.get("version") != 1:
-                    continue
+                    raise ValueError("无效的删除凭据")
                 # Reuse the same identity/time validation as a complete journal,
                 # without keeping the deleted body or recoverable media.
                 entry_id = self.vault._safe_id(
                     receipt["entry_id"], field="deleted_entry.entry_id"
                 )
-                self.vault._safe_id(receipt["video_id"], field="deleted_entry.video_id")
+                video_id = self.vault._safe_id(receipt["video_id"], field="deleted_entry.video_id")
                 if (
                     path.stem != entry_id
                     or not isinstance(receipt["trash_id"], str)
@@ -104,11 +137,26 @@ class TrashMixin:
                     or not isinstance(receipt["deleted_at"], str)
                     or datetime.fromisoformat(receipt["deleted_at"]).tzinfo is None
                 ):
-                    continue
-                deleted_ids.add(entry_id)
-            except (KeyError, OSError, TypeError, ValueError):
-                continue
-        return deleted_ids
+                    raise ValueError("删除凭据与文件不匹配")
+                identities.add((entry_id, video_id))
+                if strict:
+                    recovered.append((receipt["trash_id"], entry_id, video_id))
+            except (KeyError, OSError, TypeError, ValueError) as exc:
+                if strict:
+                    raise OSError("无法核实已清空的废纸篓记录") from exc
+        if recovered:
+            with self.database.connect() as conn:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO trashed_entry_videos(trash_id,entry_id,video_id) "
+                    "VALUES (?,?,?)", recovered,
+                )
+        return identities
+
+    def load_deleted_entry_ids(self) -> set[str]:
+        return {entry for entry, _ in self._deleted_identities()}
+
+    def load_deleted_video_ids(self) -> set[str]:
+        return {video for _, video in self._deleted_identities(strict=True)}
 
     def _trash_item_dir(self, trash_id: str) -> Path:
         if not re.fullmatch(r"[0-9a-f]{32}", trash_id):
@@ -497,7 +545,7 @@ class TrashMixin:
                 self._write_trash_manifest(item_dir, manifest)
                 # Re-snapshot inside the delete transaction; the entry-operation
                 # lock guarantees this has not drifted from the durable copy.
-                dependencies = self.database.delete_entry_projection(entry.id)
+                dependencies = self.database.delete_entry_projection(entry.id, trash_id=trash_id)
                 manifest["dependencies"] = dependencies
                 manifest["phase"] = "database_deleted"
                 self._write_trash_manifest(item_dir, manifest)
@@ -587,7 +635,7 @@ class TrashMixin:
             except Exception:
                 if self._entry_exists(entry.id):
                     with suppress(Exception):
-                        self.database.delete_entry_projection(entry.id)
+                        self.database.delete_entry_projection(entry.id, trash_id=trash_id)
                 for source, target in reversed(moved):
                     if target.exists() and not source.exists():
                         source.parent.mkdir(parents=True, exist_ok=True)

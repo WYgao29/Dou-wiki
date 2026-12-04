@@ -1383,3 +1383,117 @@ async def test_paused_job_can_be_cancelled_from_detail(ui, status):
     response = await asyncio.to_thread(client.get, f"/api/jobs/{job.id}")
     assert response.json()["can_cancel"] is False
     await cancel.wait_for(state="hidden")
+
+
+async def test_daily_report_retry_schedule_and_copy_path_in_job_details(ui, monkeypatch):
+    from datetime import timedelta
+
+    from douyin_wiki import daily_reports
+    from douyin_wiki.models import GatewayContext
+    from douyin_wiki.worker import Worker
+    from tests.test_creator_daily_reports import ALICE, CUTOFF, feed
+
+    page, service, _client, calls = ui
+    now = [CUTOFF - timedelta(minutes=1)]
+    monkeypatch.setattr(daily_reports, "utc_now", lambda: now[0])
+    incomplete = True
+
+    async def inventory(*_args, **_kwargs):
+        if incomplete:
+            raise TimeoutError("连接超时")
+        return feed(ALICE, "甲", [], complete=False)
+
+    monkeypatch.setattr(service.creator_adapter, "inventory", inventory)
+    reports, worker = service.daily_reports, Worker(service)
+    reports.configure([ALICE], gateway_context=GatewayContext(gateway="g", conversation_id="r"))
+    now[0] = CUTOFF
+    scan = await worker.run_once()
+    await page.set_viewport_size({"width": 960, "height": 800})
+    await page.goto(f"http://testserver/jobs/{scan.id}")
+    await expect(page.get_by_text("下次补抓时间", exact=False)).to_be_visible()
+    await expect(page.get_by_text("去导入页重贴")).to_have_count(0)
+    await expect(page.get_by_text("链接未能识别博主", exact=False)).to_have_count(0)
+    incomplete = False
+    await page.get_by_role("button", name="补抓本期").click()
+    assert ("POST", f"/api/jobs/{scan.id}/retry") in calls
+    partial = await worker.run_once()
+    assert partial.status == JobStatus.COMPLETED_WITH_WARNINGS
+    reports.configure([])
+    reports.tick()
+    await page.reload()
+    await expect(page.get_by_role("button", name="补抓本期")).to_be_visible()
+    await expect(page.get_by_text("下次补抓时间", exact=False)).to_have_count(0)
+    ready = service.database.list_jobs(kinds={"creator_daily_report"})[0]
+    await page.goto(f"http://testserver/jobs/{ready.id}")
+    await expect(page.get_by_text(ready.result["path"], exact=False).first).to_be_visible()
+    await page.evaluate("""Object.defineProperty(navigator, 'clipboard', {
+        configurable: true, value: {writeText: async text => { window.copiedDaily = text; }}
+    })""")
+    await page.get_by_role("button", name="复制日报路径").click()
+    assert await page.evaluate("window.copiedDaily") == ready.result["path"]
+    await page.get_by_role("link", name="查看本期日报").click()
+    await expect(page.get_by_role("heading", name="博主日报", exact=True)).to_be_visible()
+    await expect(page.get_by_text("本次仅能确认已取得的更新", exact=False)).to_be_visible()
+    assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+
+async def test_creator_report_web_entry_shows_subscription_and_historical_reports(ui, monkeypatch):
+    from datetime import timedelta
+
+    from douyin_wiki import daily_reports
+    from douyin_wiki.worker import Worker
+    from tests.test_creator_daily_reports import ALICE, CUTOFF, feed
+
+    page, service, _client, calls = ui
+    now = [CUTOFF - timedelta(minutes=1)]
+    monkeypatch.setattr(daily_reports, "utc_now", lambda: now[0])
+    current_name = "甲博主"
+
+    async def inventory(*_args, **_kwargs):
+        return feed(ALICE, current_name, [])
+
+    monkeypatch.setattr(service.creator_adapter, "inventory", inventory)
+    entry = page.get_by_role("link", name="博主日报", exact=True)
+    await entry.click()
+    await expect(entry).to_have_attribute("aria-current", "page")
+    await expect(page.get_by_role("heading", name="尚未启用博主日报")).to_be_visible()
+    guidance = page.get_by_text("把要跟踪的博主主页链接和每天的检查时间发给 Agent。")
+    await expect(guidance).to_be_visible()
+    assert ("GET", "/api/reports/creators") in calls
+    assert not service.daily_reports.settings()["enabled"]
+
+    service.daily_reports.configure([ALICE])
+    refresh = page.get_by_role("button", name="刷新", exact=True)
+    await refresh.click()
+    await expect(page.get_by_text("下次检查", exact=False)).to_be_visible()
+    await expect(page.get_by_role("heading", name="尚未生成首期日报")).to_be_visible()
+    worker = Worker(service)
+    now[0] = CUTOFF
+    await worker.run_once()
+    current_name = "甲的账号"
+    now[0] += timedelta(days=1)
+    await worker.run_once()
+    service.daily_reports.configure([])
+
+    await page.set_viewport_size({"width": 960, "height": 800})
+    await page.evaluate("window.DoukuTheme.set('dark')")
+    await refresh.click()
+    await expect(page.get_by_role("heading", name="订阅未启用")).to_be_visible()
+    await expect(page.get_by_role("heading", name=current_name)).to_be_visible()
+    await expect(page.get_by_text("本期没有发布新视频。", exact=True)).to_be_visible()
+    await page.evaluate("""Object.defineProperty(navigator, 'clipboard', {
+        configurable: true, value: {writeText: async value => { window.reportPath = value; }}
+    })""")
+    await page.get_by_role("button", name="复制日报路径").click()
+    assert await page.evaluate("window.reportPath") == service.daily_reports.get()["path"]
+    first = CUTOFF.date().isoformat()
+    second = now[0].date().isoformat()
+    await expect(page.get_by_role("heading", name=second)).to_be_visible()
+    await page.get_by_role("link", name=f"上一期 {first}").click()
+    await expect(page).to_have_url(re.compile(rf"/reports/creators\?report_date={first}$"))
+    await expect(page.get_by_role("heading", name=first)).to_be_visible()
+    await page.reload()
+    await expect(page.get_by_role("heading", name=first)).to_be_visible()
+    await page.get_by_role("link", name=f"下一期 {second}").click()
+    await expect(page.get_by_role("heading", name=second)).to_be_visible()
+    assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")

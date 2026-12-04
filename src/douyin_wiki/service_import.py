@@ -5,8 +5,11 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-from .adapters.creator import creator_id_for
+from .adapters.creator import creator_id_for, transient_creator_network_error
+from .adapters.creator_daily_evidence import DailyPageEvidence
+from .daily_reports import is_automatic_scan_retry, next_scan_retry
 from .errors import (
+    BrowserAuthRequiredError,
     JobStateError,
 )
 from .models import (
@@ -23,6 +26,7 @@ from .models import (
     SourceKind,
     VideoMetadata,
 )
+from .time_utils import parse_datetime
 from .vault import safe_filename
 
 
@@ -216,19 +220,56 @@ class ImportMixin:
         action = str(artifacts.get("creator_action") or "initial")
         self.database.update_job(job.id, status=JobStatus.RESOLVING, progress=0.05)
         target_dir = self.config.work_dir / job.id / "creator-inventory"
+        daily = action == "daily_report"
+        if daily and artifacts.get("daily_evidence_epoch"):
+            # Revoking a running scan also revokes observations from its browser callbacks.
+            target_dir /= str(int(artifacts["daily_evidence_epoch"]))
+        start = parse_datetime(artifacts["window_start"]) if daily else None
         async with self.download_semaphore:
-            inventory = await self.creator_adapter.inventory(job.request.share_text, target_dir)
+            if daily:
+                if is_automatic_scan_retry(job) and self.daily_reports.stop_if_paused():
+                    return self.database.get_job(job.id)
+                try:
+                    inventory = await self.creator_adapter.inventory(
+                        artifacts.get("daily_profile_url") or job.request.share_text,
+                        target_dir, published_since=start,
+                    )
+                except Exception as exc:
+                    if not transient_creator_network_error(exc):
+                        raise
+                    return self.record_job_outcome(
+                        job, status=JobStatus.FAILED, error_code="creator_scan_network",
+                        error_message=str(exc) or "读取博主主页时网络连接中断",
+                        artifacts={
+                            "inventory_partial": True,
+                            "daily_retry_at": next_scan_retry(
+                                artifacts.get("daily_retry_count", 0)
+                            ),
+                        },
+                        result={
+                            **job.result, "partial": True, "report_date": artifacts["report_date"],
+                        },
+                        unlock=True,
+                    )
+            else:
+                inventory = await self.creator_adapter.inventory(job.request.share_text, target_dir)
+        if daily:
+            end = parse_datetime(artifacts["window_end"])
+            videos = [work for work in inventory.works if work.source_kind == SourceKind.VIDEO]
+            warnings = list(inventory.warnings)
+            undated = sum(work.published_at is None for work in videos)
+            if undated:
+                warnings.append(f"{undated} 条视频缺少发布时间，无法判断是否属于本期。")
+            inventory = inventory.model_copy(update={
+                "works": [
+                    work for work in videos if work.published_at is not None
+                    and start <= parse_datetime(work.published_at) < end
+                ],
+                "warnings": warnings,
+                "complete": inventory.complete and not undated,
+            })
         self.database.update_job(job.id, status=JobStatus.INVENTORYING, progress=0.25)
         creator_id = creator_id_for(inventory.profile.sec_uid)
-        existing = self.database.find_creator_by_sec_uid(inventory.profile.sec_uid)
-        folder = (
-            existing.folder_path
-            if existing
-            else str(
-                Path("creators")
-                / f"{safe_filename(inventory.profile.nickname, max_length=48)}_{creator_id[-8:]}"
-            )
-        )
 
         def prepare_media(
             value: CreatorInventoryResult, target_folder: str
@@ -241,6 +282,11 @@ class ImportMixin:
             )
 
         with self.vault.entry_operations_locked():
+            existing = self.database.find_creator_by_sec_uid(inventory.profile.sec_uid)
+            folder = existing.folder_path if existing else str(
+                Path("creators")
+                / f"{safe_filename(inventory.profile.nickname, max_length=48)}_{creator_id[-8:]}"
+            )
             with self.vault.reversible_writes():
                 creator, inventory_result = self.database.persist_creator_inventory(
                     job.id,
@@ -250,7 +296,13 @@ class ImportMixin:
                     inspirations=job.request.inspirations,
                     sync=action == "sync",
                     prepare_media=prepare_media,
+                    full_history=not daily,
+                    documents_missing=daily and not (
+                        self.config.vault_path / folder / "index.md"
+                    ).is_file(),
                 )
+            if daily:
+                DailyPageEvidence.discard_committed(target_dir)
             artifacts_update = {
                 "creator_id": creator.id,
                 "creator_folder": creator.folder_path,
@@ -268,7 +320,40 @@ class ImportMixin:
                 "warnings": inventory.warnings,
                 "next_tool": "get_creator_inventory" if summary["total"] else None,
             }
-            self.database.update_job(job.id, artifacts=artifacts_update)
+            if daily:
+                artifacts_update["daily_profile_url"] = creator.canonical_url
+                artifacts_update["daily_retry_at"] = (
+                    None if inventory.complete or inventory.requires_login
+                    else next_scan_retry(int(artifacts.get("daily_retry_count", 0)))
+                )
+                result.update(
+                    report_date=artifacts["report_date"], next_tool="get_creator_daily_report"
+                )
+                if inventory.requires_login:
+                    result["dispatch_deferred"] = True
+                    result["child_job_ids"] = self.database.batch_child_ids(job.id)
+            self.database.update_job(job.id, artifacts=artifacts_update, result=result)
+            if daily:
+                if inventory.requires_login:
+                    raise BrowserAuthRequiredError("博主主页要求重新登录抖音，已保留确认的作品")
+                try:
+                    deleted_ids = self.load_deleted_video_ids() if summary["not_imported"] else None
+                except OSError:
+                    message = "暂时无法核实资料的删除记录，已保留发现的视频，稍后补抓。"
+                    return self.record_job_outcome(
+                        job, status=JobStatus.FAILED, error_code="creator_deletion_history",
+                        error_message=message,
+                        artifacts={"inventory_partial": True, "daily_retry_at": next_scan_retry(
+                            artifacts.get("daily_retry_count", 0))},
+                        result={**result, "partial": True, "dispatch_deferred": True,
+                                "child_job_ids": self.database.batch_child_ids(job.id),
+                                "warnings": [*inventory.warnings, message]},
+                        unlock=True,
+                    )
+                return self.database.dispatch_creator_import(
+                    job.id, accept_partial=not inventory.complete,
+                    deleted_work_ids=deleted_ids,
+                )
             self.refresh_creator_documents(creator.id, action=f"inventory-{action}")
             if not summary["total"] and inventory.complete:
                 return self.database.update_job(
@@ -417,29 +502,47 @@ class ImportMixin:
             }
         )
 
-    def refresh_creator_documents(self, creator_id: str, *, action: str) -> None:
+    def refresh_creator_documents(
+        self, creator_id: str, *, action: str, daily_root_changed: bool | None = None,
+    ) -> None:
         if not creator_id:
             return
+        with self.vault.locked():
+            if daily_root_changed:
+                with self.database.connect() as conn:
+                    conn.execute("INSERT OR IGNORE INTO creator_daily_index_pending VALUES (1)")
+            self._write_creator_documents_locked(
+                creator_id, action=action, rebuild_index=daily_root_changed is None,
+            )
+
+    def _write_creator_documents_locked(
+        self, creator_id: str, *, action: str, rebuild_index: bool,
+    ) -> None:
         creator = self.database.get_creator(creator_id)
         works = self.database.list_creator_works(creator_id)
-        entries = self.database.list_entries()
-        with self.vault.locked():
-            changed = self.vault.write_creator(creator, works, entries, action=action)
-            root_index = self.vault.rebuild_index(entries)
-            changed.append(root_index)
-            if (self.config.vault_path / ".git").exists():
-                self.commit_vault(changed, f"creator: {creator.nickname} {action}")
+        entries = (self.database.list_entries() if rebuild_index
+                   else self.database.list_entries(creator_id=creator_id))
+        changed = self.vault.write_creator(creator, works, entries, action=action)
+        if rebuild_index:
+            changed.append(self.vault.rebuild_index(entries))
+        if (self.config.vault_path / ".git").exists():
+            self.commit_vault(changed, f"creator: {creator.nickname} {action}")
 
     def refresh_batch_parents(self) -> None:
         self.capture_sharing.refresh_all()
         self.favorites.refresh_all()
         self.collections.refresh_all()
-        for parent in self.database.list_jobs(
-            status=JobStatus.MONITORING,
-            kinds={"creator_import"},
-            limit=None,
-        ):
-            self.refresh_creator_parent(parent.id)
+        with self.database.connect() as conn:
+            parents = conn.execute(
+                """SELECT j.id FROM jobs j WHERE j.kind='creator_import' AND j.status='monitoring'
+                   AND (json_extract(j.artifacts_json,'$.creator_action') IS NOT 'daily_report'
+                        OR json_type(j.result_json,'$.child_status_counts') IS NULL
+                        OR EXISTS (SELECT 1 FROM creator_run_items r
+                                   JOIN jobs c ON c.id=r.child_job_id
+                                   WHERE r.job_id=j.id AND c.updated_at>=j.updated_at))"""
+            ).fetchall()
+        for parent in parents:
+            self.refresh_creator_parent(parent["id"])
 
     def refresh_creator_parent(self, parent_job_id: str) -> None:
         if not parent_job_id:
@@ -487,6 +590,9 @@ class ImportMixin:
                 + counts.get(JobStatus.CANCELLED.value, 0)
                 + counts.get(JobStatus.COMPLETED_WITH_WARNINGS.value, 0)
             )
+            if parent.artifacts.get("creator_action") == "daily_report":
+                warnings += bool(parent.result.get("warnings") or parent.result.get("partial"))
+                warnings += len(parent.result.get("capture_conflicts") or [])
             if inactive:
                 result.update(completed_count=finished, warning_count=warnings)
                 if result != parent.result:
@@ -498,11 +604,16 @@ class ImportMixin:
                     )
                 return
             if children and finished < len(children):
+                progress = 0.65 + 0.35 * finished / len(children)
+                result.update(completed_count=finished, warning_count=0)
+                if (parent.status == JobStatus.MONITORING and parent.progress == progress
+                        and result == parent.result):
+                    return
                 self.database.update_job(
                     parent.id,
                     status=JobStatus.MONITORING,
-                    progress=0.65 + 0.35 * finished / len(children),
-                    result={**result, "completed_count": finished, "warning_count": 0},
+                    progress=progress,
+                    result=result,
                     expected_updated_at=parent.updated_at,
                     expected_child_updates=child_updates,
                 )

@@ -188,6 +188,7 @@ class CreatorInventoryResult(BaseModel):
     complete: bool = True
     reported_count: int | None = Field(default=None, ge=0)
     warnings: list[str] = Field(default_factory=list)
+    requires_login: bool = Field(default=False, exclude=True)
 
 
 class CreatorRecord(BaseModel):

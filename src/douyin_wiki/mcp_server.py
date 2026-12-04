@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import warnings
+from datetime import date
 from typing import Any, Literal
 
 from mcp.server import MCPServer
@@ -33,7 +34,7 @@ INSTRUCTIONS = """这是抖库 0.2.1，本地知识库只由当前 Gateway Agent
 所有客户端配置、技能、脚本、日志和临时文件放在仓库外。
 复用已确认的 0.2.0 配置、schema 16 新库和已登录浏览器 Profile；旧库不自动迁移。
 正式运行使用仓库外独立 runtime 的 wheel 安装；升级后退出旧 STDIO 进程并重建连接，
-重新读取 tools/list 和 instructions。当前工具仅移除 generate_topic_artifact，其他输入契约保留。
+重新读取 tools/list 和 instructions。
 Web 管理已有任务、灵感和专题笔记，不创建业务请求，不提供聊天、模型设置或自动成果；
 Web 和持久事件本身不能唤醒已结束的 Agent 对话。业务 CLI 已停用。
 工具会保留英文内部状态码供程序判断，并同时返回对应的中文 label 字段。
@@ -76,7 +77,13 @@ get_creator_inventory 一次读取并展示全部作品，再用 set_creator_wor
 带 favorites_context.batch_silent=true、creator_context.batch_silent=true 或
 collection_context.batch_silent=true 的子任务仍需
 完成校正和分析，但不要逐条向用户发送完成消息；以父任务汇总结果为准。用户任务包含同步时调用
-sync_creator，包含定期同步时由客户端安排，普通一次性任务不扩展为长期订阅。
+sync_creator。用户指定博主制作定时日报时调用 configure_creator_daily_report，
+传入完整的主页列表、当地时间和当前可用的 gateway_context；空列表停用。
+Worker 定时清点，get_creator_daily_report 读取合并日报及 awaiting_analysis_job_ids。
+日报子任务按归属沿用静默分析。creator_daily_scan_status 用于跟进单个主页的状态。
+收到 result.event_type=creator_daily_report_ready 时，
+用事件的 report_date 读取最新日报，向订阅会话交付一次并确认事件。
+普通一次性同步不创建订阅。
 收藏由 scan_favorites 创建，get_favorites_import / list_favorites_imports 读取，
 set_favorites_selection 保存选择，confirm_favorites_import 按已有授权确认；没有 Web 新建入口。
 专题研究使用 search_knowledge / get_entry 找资料、create_topic / set_topic_sources 保存范围；
@@ -289,6 +296,31 @@ def sync_creator(
 
 
 @mcp.tool()
+def configure_creator_daily_report(
+    sources: list[str], daily_time: str | None = None,
+    gateway_context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """设置每天一篇博主视频日报。sources 是完整主页链接或已有博主 ID 列表，[] 停用。
+
+    daily_time 为抖库配置时区的 HH:MM，首次默认 09:00，更改名单时省略则沿用原时间。
+    """
+    context = GatewayContext.model_validate(gateway_context) if gateway_context else None
+    return _payload(_service().daily_reports.configure(sources, daily_time, context))
+
+
+@mcp.tool()
+def get_creator_daily_report_schedule() -> dict[str, Any]:
+    """读取日报博主名单、时区、每日时间与下次执行时间。"""
+    return _payload(_service().daily_reports.settings())
+
+
+@mcp.tool()
+def get_creator_daily_report(report_date: date | None = None) -> dict[str, Any]:
+    """按 YYYY-MM-DD 读取日报正文、Vault 路径及博主任务；省略日期读取最近一期。"""
+    return _payload(_service().daily_reports.get(report_date))
+
+
+@mcp.tool()
 def get_job(job_id: str, gateway_protocol: GatewayProtocol = 1) -> dict[str, Any]:
     """状态轮询显式传 gateway_protocol=2，返回简短状态与 next_tool；默认 1 保留完整记录。"""
     protocol = validate_gateway_protocol(gateway_protocol)
@@ -402,7 +434,7 @@ def approve_job(job_id: str) -> dict[str, Any]:
 
 @mcp.tool()
 def retry_job(job_id: str) -> dict[str, Any]:
-    """重试失败或需要授权的任务；历史人工复核任务重新执行模型校正。"""
+    """重试失败或需要授权的任务，补抓未清点完整的日报，或重新校正历史人工复核任务。"""
     return _payload(_service().retry_job(job_id))
 
 

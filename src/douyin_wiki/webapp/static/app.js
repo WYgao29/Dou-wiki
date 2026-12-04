@@ -2672,6 +2672,7 @@ function fuzzyIncludes(text, query) {
 function commandCatalog() {
   return [
     ["imports", "查看导入记录", "list", "", () => window.Douku.navigate("/imports")],
+    ["creator-reports", "打开博主日报", "file-text", "", () => window.Douku.navigate("/reports/creators")],
     ["jobs", "打开任务中心", "list-checks", "g j", () => window.Douku.navigate("/jobs")],
     ["tags", "打开标签", "hash", "g g", () => window.Douku.navigate("/tags")],
     ["topics", "打开专题", "layers", "g t", () => window.Douku.navigate("/topics")],

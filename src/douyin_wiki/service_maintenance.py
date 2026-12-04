@@ -154,7 +154,7 @@ class MaintenanceMixin:
         loaded_topics = self.vault.load_topics()
         entry_ids = [entry.id for entry, _ in loaded]
         entry_id_set = set(entry_ids)
-        deleted_entry_ids = self._load_deleted_entry_ids()
+        deleted_entry_ids = self.load_deleted_entry_ids()
 
         def entry_sidecar_path(entry: EntryRecord, data: dict[str, Any]) -> Path:
             creator_folder = str(data.get("creator", {}).get("folder_path") or "")

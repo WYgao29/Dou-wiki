@@ -169,8 +169,7 @@ def _strip_empty_inspiration(markdown: str) -> str:
     return _RELEVANCE_CALLOUT.sub("", stripped)
 
 
-def render_article(markdown: str, *, source_path: str, catalog: LibraryCatalog) -> str:
-    value = _wikilinks(_remove_private_lines(_strip_empty_inspiration(markdown)), catalog)
+def _rewrite_markdown_urls(value: str, *, source_path: str, catalog: LibraryCatalog) -> str:
     source = (catalog.vault_path / source_path).resolve()
 
     def image(match: re.Match[str]) -> str:
@@ -186,7 +185,12 @@ def render_article(markdown: str, *, source_path: str, catalog: LibraryCatalog) 
         return f"[{label}]({rewritten}{suffix})"
 
     value = re.sub(r"!\[([^]]*)]\(([^\s)]+)(?:\s+[\"']([^\"']*)[\"'])?\)", image, value)
-    value = re.sub(r"(?<!!)\[([^]]+)]\(([^\s)]+)(?:\s+[\"']([^\"']*)[\"'])?\)", link, value)
+    return re.sub(r"(?<!!)\[([^]]+)]\(([^\s)]+)(?:\s+[\"']([^\"']*)[\"'])?\)", link, value)
+
+
+def render_article(markdown: str, *, source_path: str, catalog: LibraryCatalog) -> str:
+    value = _wikilinks(_remove_private_lines(_strip_empty_inspiration(markdown)), catalog)
+    value = _rewrite_markdown_urls(value, source_path=source_path, catalog=catalog)
     rendered = _render_article_markdown(value)
     return nh3.clean(
         rendered,
@@ -205,3 +209,11 @@ def render_topic_note(markdown: str) -> str:
         url_schemes={"http", "https"},
         link_rel="noopener noreferrer",
     )
+
+
+def render_creator_daily_report(
+    markdown: str, *, source_path: str, catalog: LibraryCatalog,
+) -> str:
+    return render_topic_note(_rewrite_markdown_urls(
+        markdown, source_path=source_path, catalog=catalog,
+    ))

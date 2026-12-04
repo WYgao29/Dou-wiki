@@ -53,6 +53,7 @@ flowchart TD
 | `favorites.py`、`favorites_models.py`、`favorites_store.py` | 收藏清点、选择、幂等派发和批次汇总；数据契约及批次持久存储 |
 | `collections.py`、`collection_models.py`、`collection_store.py` | 合集清点、逐条选择、原子确认、批次状态和持久合集关系 |
 | `batch_capture.py` | 收藏、博主和合集共用的作品身份及活动任务查重 |
+| `daily_reports.py`、`daily_report_store.py`、`daily_report_render.py`、`daily_report_file.py` | 管理博主日报的订阅、补抓、内容汇总和会话通知，保存与恢复 Vault 中的日报 |
 | `capture_sharing.py` | 短链解析后的活动采集复用、持久等待者、批次关联重指及结果同步 |
 | `tags.py` | 标签、别名与资料关联；沿用数据库事务和解析约定 |
 | `analysis_rules.py` | Gateway 校正 / 分析的提示版本、内容标签规则和数量上限 |
@@ -84,7 +85,9 @@ flowchart TD
 
 同一作品采集使用作品锁；条目修改使用跨进程操作锁。Worker 发布资料时在数据库写事务内校验租约，再写文档与检索投影。重新分析、恢复媒体等耗时操作在最终发布前重新读取当前条目，保留期间产生的用户修改。相关调用约定见 [Service 协作 API](service-collaboration-api.md)。
 
-定期维护由独立 LaunchAgent 调度，Worker 启动时补偿错过的维护。维护处理知识过期、孤立页面和媒体保留，不自动同步博主或收藏。临时媒体按条目 `media_policy.keep_keyframes` 保存快照清理：为 `true` 时只保留作品 `assets/<id>/frames/`，其余视频、音轨和检查点移入系统废纸篓；旧条目缺标记仍清理整个素材目录。`keep / discard` 的整体策略保留，删除整条资料仍将帧一起移入资料废纸篓。Web 只监听本机回环地址。
+博主日报使用现有 Worker。订阅保存每日时间、时区和下一次截止时刻。到期后，Worker 在同一 SQLite 事务中记录日期、各博主任务、订阅会话与下一期时间。补抓按原时段合并作品及子任务，并保留每次复用已有资料的决定。采集状态变化、转写校正、条目入库或重新分析、移入废纸篓和恢复都会触发对应日期的重新汇总。删除导入展示历史时，在同一事务中保留日报所需的来源与作品引用。发布期间，`.douyin-wiki/daily-publications/` 记录目标文件和写入进度。Worker 重启后会继续发布原文件。被替换的文件保存在 `.douyin-wiki/daily-revisions/`，供仍打开旧文件的编辑器完成保存。读取日报时会立即核对该期，后台空闲轮询每次核对一期。能够合并的批注写回原日报，冲突内容另存为批注备份。订阅会话的日报就绪事件和日报状态在同一事务中提交。[博主日报使用说明](gateway-agents.md#博主日报)
+
+定期维护由独立 LaunchAgent 调度，Worker 启动时补偿错过的维护。维护处理知识过期、孤立页面和媒体保留。临时媒体按条目 `media_policy.keep_keyframes` 保存快照清理：为 `true` 时只保留作品 `assets/<id>/frames/`，其余视频、音轨和检查点移入系统废纸篓；旧条目缺标记仍清理整个素材目录。`keep / discard` 的整体策略保留，删除整条资料仍将帧一起移入资料废纸篓。Web 只监听本机回环地址。
 
 `frames` 清单、`frame_manifest_version` 和媒体策略经机器侧车保存并可重建。阅读接口只列出当前作品真实存在的图片，不返回绝对路径；旧资料仅按可信文件名恢复时间，无法验证的时间显示未知。网页 `/api/library/search` 复用已有文字检索和向量索引，先按作者、类型、标签、来源、收藏批次或专题启用来源限定条目，再排序。没有本地语义模型或查询失败时返回带提示的关键词结果；空专题不扩大范围，只读 Markdown 的语义索引覆盖限制在界面说明。
 
@@ -102,5 +105,7 @@ uv run --no-sync pytest -q -m 'not live'
 ```
 
 `tests/conftest.py` 提供临时 Vault 与假适配器；`tests/support/web.py` 共用 Web 夹具、离线媒体适配器和带 Origin 的客户端，供正式测试及八个浏览器脚本调用。完整离线集有用例直接注入 `sentence_transformers`，因此验证环境也需 `embeddings` extra；该测试模拟模型初始化失败，不下载真实模型。浏览器回归使用隔离上下文和模拟网络。真实抖音冒烟需显式启用 `live`，前置条件见 `tests/test_live_smoke.py`。测试按接口、领域和恢复行为组织，不能因文件最初来自某轮审查就删除仍有效的回归用例。
+
+真实博主日报清点用例需要显式设置 `DOUYIN_WIKI_RUN_LIVE=1` 和 `DOUYIN_WIKI_DAILY_LIVE_CASE`。后者指向 JSON 文件，包含带时区的 `window_start`、`window_end`，以及至少两位不同博主的 `profiles`。每项提供直接打开博主主页的 `url` 和独立核对的本期视频 ID 字符串列表 `video_ids`，无更新时填空列表。整组样本至少包含一条已人工核对的当期视频。用例在临时目录复制浏览器会话，核对账号、主页结果和半开统计时段，然后清理副本。
 
 正式服务由仓库外独立 runtime 的 wheel 安装提供，开发和浏览器验证只使用隔离工作区与临时 Vault；部署入口及安装验收见[README](../README.md#本地发行包与运行安装)。

@@ -678,7 +678,7 @@ def test_interrupted_delete_is_rolled_back_on_recovery(tmp_path: Path, monkeypat
     source = config.vault_path / "wiki" / "sources" / "测试文章_123.md"
     original_delete = service.database.delete_entry_projection
 
-    def interrupt_delete(entry_id: str):
+    def interrupt_delete(entry_id: str, *, trash_id: str):
         raise SystemExit(entry_id)
 
     monkeypatch.setattr(service.database, "delete_entry_projection", interrupt_delete)

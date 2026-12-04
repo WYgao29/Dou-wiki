@@ -44,9 +44,16 @@ class Worker:
     def reload_requested(self) -> bool:
         return bool(self.service.database.worker_reload_requested_at())
 
+    async def _check_daily_reports(self) -> None:
+        try:
+            await asyncio.to_thread(self.service.daily_reports.tick, blocking=False)
+        except Exception as exc:
+            sys.stderr.write(f"博主日报更新失败，后台将重试。{type(exc).__name__}: {exc}\n")
+
     async def run_once(self):
         self.service.database.recover_expired_jobs()
         self.service.refresh_batch_parents()
+        await self._check_daily_reports()
         self._heartbeat()
         job = self.service.database.claim_next_job(
             worker_id=self.worker_id,
@@ -55,7 +62,9 @@ class Worker:
         if job is None:
             return None
         self._heartbeat(job.id)
-        return await self._process_with_heartbeat(job)
+        outcome = await self._process_with_heartbeat(job)
+        await self._check_daily_reports()
+        return outcome
 
     async def run_forever(self) -> None:
         self.service.database.recover_expired_jobs()
@@ -91,6 +100,7 @@ class Worker:
                 return
             self.service.database.recover_expired_jobs()
             self.service.refresh_batch_parents()
+            await self._check_daily_reports()
             self._heartbeat()
             while len(running) < self.max_parallel_jobs:
                 job = self.service.database.claim_next_job(

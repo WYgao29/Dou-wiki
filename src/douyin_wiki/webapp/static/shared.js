@@ -3,7 +3,7 @@
   const VIEW_IDS = [
     "library-view", "article-view", "topics-view", "topic-view", "trash-view", "tags-view",
     "imports-view", "imports-single-view", "imports-creators-view", "imports-favorites-view", "imports-collections-view",
-    "jobs-view", "job-detail-view", "auth-view", "system-view",
+    "creator-reports-view", "jobs-view", "job-detail-view", "auth-view", "system-view",
     "analysis-view", "settings-view", "not-found-view",
   ];
   const Douku = window.Douku || {};
@@ -128,6 +128,7 @@
   Douku.hideAllViews = () => {
     VIEW_IDS.forEach((id) => Douku.$(id)?.classList.add("hidden"));
     Douku.qsa(".nav-item, .settings-nav-link").forEach((node) => node.classList.remove("active"));
+    Douku.$("creator-reports-nav")?.removeAttribute("aria-current");
   };
   Douku.setPage = (name) => {
     Douku.$("app-shell")?.setAttribute("data-page", name);
@@ -140,6 +141,7 @@
   Douku.isOperationPath = (path) => (
     path === "/imports" || path.startsWith("/imports/")
     || path === "/jobs" || path.startsWith("/jobs/")
+    || path === "/reports/creators"
     || path === "/settings" || path === "/auth"
     || path === "/settings/auth" || path === "/settings/system"
     || path === "/settings/analysis"

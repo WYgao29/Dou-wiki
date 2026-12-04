@@ -79,6 +79,16 @@ class WebOperationService:
         warning_preview: list[str] | None = None,
     ) -> dict[str, Any]:
         merged = dict(extra or {})
+        if job.artifacts.get("creator_action") == "daily_report":
+            merged["daily_report_date"] = job.artifacts.get("report_date")
+            if job.artifacts.get("inventory_partial"):
+                with self.core.database.connect() as conn:
+                    row = conn.execute(
+                        "SELECT retry_at FROM creator_daily_pending_retries WHERE job_id=?",
+                        (job.id,),
+                    ).fetchone()
+                if row and row["retry_at"]:
+                    merged["next_retry_at"] = row["retry_at"]
         owner_id = shared_capture_job_id(job)
         if owner_id:
             owner = self.core.database.get_job(owner_id)
@@ -837,7 +847,10 @@ class WebOperationService:
             with self.core.database.connect() as conn:
                 conn.execute("DELETE FROM favorites_items WHERE parent_id=?", (job_id,))
                 conn.execute("DELETE FROM favorites_runs WHERE parent_id=?", (job_id,))
-        self.core.database.delete_job_record(job_id)
+        if job.artifacts.get("creator_action") == "daily_report":
+            self.core.database.delete_job_record(job_id, expected_updated_at=job.updated_at)
+        else:
+            self.core.database.delete_job_record(job_id)
         return {"preview": False, "executed": True, **preview}
 
     def clear_favorites_cache(self, *, confirmed: bool) -> dict[str, Any]:

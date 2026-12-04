@@ -6,6 +6,7 @@ import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from .daily_reports import can_retry_partial_scan
 from .localization import ANALYSIS_MODE_LABELS, JOB_KIND_LABELS, JOB_STATUS_LABELS, label_status
 from .models import CANCELLABLE_JOB_STATUSES, AnalysisMode, JobRecord, JobStatus
 from .time_utils import beijing_iso, format_beijing
@@ -227,7 +228,13 @@ def job_display_title(job: JobRecord, *, hints: dict[str, str] | None = None) ->
     result = job.result or {}
     artifacts = job.artifacts or {}
     subject = ""
-    if job.kind == "creator_import":
+    if job.kind == "creator_daily_report":
+        return f"博主日报 · {result.get('report_date') or ''}".rstrip(" ·")
+    if artifacts.get("creator_action") == "daily_report":
+        prefix = "日报主页检查"
+        subject = _clean_subject(result.get("creator_name") or hints.get("creator_name")
+                                 or artifacts.get("report_date"))
+    elif job.kind == "creator_import":
         subject = _clean_subject(
             result.get("creator_name") or artifacts.get("creator_name") or hints.get("creator_name")
         )
@@ -279,6 +286,8 @@ def job_is_in_progress(job: JobRecord) -> bool:
 
 
 def retryable(job: JobRecord) -> bool:
+    if can_retry_partial_scan(job):
+        return True
     if job.kind == "media_restore":
         return job.status in {JobStatus.FAILED, JobStatus.NEEDS_AUTH}
     return job.status in {JobStatus.FAILED, JobStatus.NEEDS_AUTH, JobStatus.NEEDS_REVIEW}
@@ -320,6 +329,11 @@ def next_action_for(
             "label": "批准继续处理长视频",
             "href": f"/jobs/{job.id}",
             "endpoint": f"/api/jobs/{job.id}/approve",
+        }
+    if can_retry_partial_scan(job):
+        return {
+            "code": "retry", "label": "补抓本期",
+            "href": f"/jobs/{job.id}", "endpoint": f"/api/jobs/{job.id}/retry",
         }
     if job.status == JobStatus.NEEDS_REVIEW:
         return {
@@ -389,6 +403,12 @@ def message_for_user(
     *,
     analysis_mode: str,
 ) -> str:
+    if job.kind == "creator_daily_report":
+        if path := job.result.get("path"):
+            return f"日报已就绪。知识库路径为 {path}"
+        return "日报文件已被移动或删除，可通过读取博主日报查看正文。"
+    if job.artifacts.get("creator_action") == "daily_report" and job.status == JobStatus.FAILED:
+        return job.error_message or "本期主页检查失败。"
     if job.status == JobStatus.FAILED and job.kind == "creator_import":
         reason = job.error_message or "任务失败，可在确认原因后重试。"
         return f"{reason} 下一步：换一条博主主页链接，或到「导入博主」重新粘贴。"

@@ -566,6 +566,11 @@ def compact_job_payload(job: JobRecord) -> dict[str, Any]:
         "shared_job_status",
     }
     result = {key: value for key, value in job.result.items() if key in allowed}
+    if job.artifacts.get("creator_action") == "daily_report":
+        result["report_date"] = job.artifacts["report_date"]
+        result["event_type"] = "creator_daily_scan_status"
+    if job.kind == "creator_daily_report":
+        result.update(job.result)
     metadata = job.artifacts.get("metadata", {}) or {}
     for key in ("title", "original_url"):
         if key not in result and metadata.get(key):

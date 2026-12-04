@@ -74,6 +74,9 @@ CREATE TABLE IF NOT EXISTS job_events (
 CREATE INDEX IF NOT EXISTS idx_job_events_delivery
 ON job_events(acknowledged_at, superseded_at, id);
 
+CREATE TABLE IF NOT EXISTS trashed_entry_videos (
+    trash_id TEXT PRIMARY KEY, entry_id TEXT NOT NULL, video_id TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS entries (
     id TEXT PRIMARY KEY,
     video_id TEXT NOT NULL UNIQUE,
@@ -356,6 +359,7 @@ class Database:
 
     def initialize(self) -> None:
         from .collection_store import COLLECTION_SCHEMA
+        from .daily_report_store import DAILY_REPORT_SCHEMA, migrate_existing_reports
         from .favorites_store import FAVORITES_SCHEMA
         from .tags import TAG_SCHEMA
 
@@ -379,8 +383,17 @@ class Database:
             # Recheck after acquiring the write lock: Web and Worker can start together.
             self._check_state_schema(conn)
             schemas = (
-                SCHEMA, TAG_SCHEMA, FAVORITES_SCHEMA, COLLECTION_SCHEMA, AUTH_SESSIONS_SCHEMA
+                SCHEMA, TAG_SCHEMA, FAVORITES_SCHEMA, COLLECTION_SCHEMA, AUTH_SESSIONS_SCHEMA,
+                DAILY_REPORT_SCHEMA,
             )
+            previous_daily_schema = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='creator_daily_reports' AND NOT EXISTS "
+                "(SELECT 1 FROM sqlite_master WHERE name='creator_daily_reused_entries')"
+            ).fetchone()
+            previous_creator_projection = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='creator_daily_reports' AND NOT EXISTS "
+                "(SELECT 1 FROM sqlite_master WHERE name='creator_daily_profile_pending')"
+            ).fetchone()
             for schema in schemas:
                 statement = ""
                 for line in schema.splitlines(keepends=True):
@@ -390,6 +403,33 @@ class Database:
                         statement = ""
                 if statement.strip():
                     raise JobStateError("状态库建表语句不完整")
+            daily_columns = {
+                row["name"] for row in conn.execute("PRAGMA table_info(creator_daily_reports)")
+            }
+            if "file_index" not in daily_columns:
+                conn.execute(
+                    "ALTER TABLE creator_daily_reports ADD COLUMN file_index INTEGER NOT NULL "
+                    "DEFAULT 0"
+                )
+                conn.execute("UPDATE creator_daily_reports SET dirty=1")
+            if "detached_markdown" not in daily_columns:
+                conn.execute("ALTER TABLE creator_daily_reports ADD COLUMN detached_markdown TEXT")
+            if previous_daily_schema:
+                migrate_existing_reports(conn)
+            if previous_creator_projection:
+                # Older Workers could save the profile, fail writing its documents, and stop.
+                conn.execute(
+                    """INSERT OR IGNORE INTO creator_daily_profile_pending
+                       SELECT c.id FROM jobs j JOIN creators c
+                       ON c.id=json_extract(j.artifacts_json,'$.creator_id')
+                       WHERE j.kind='creator_import' AND j.status='failed'
+                       AND j.error_code='internal_error'
+                       AND json_extract(j.artifacts_json,'$.creator_action')='daily_report'"""
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO creator_daily_index_pending "
+                    "SELECT 1 FROM creator_daily_profile_pending LIMIT 1"
+                )
             for row in conn.execute(
                 "SELECT tags_json, created_at FROM entries WHERE status='active'"
             ):
@@ -775,8 +815,18 @@ class Database:
             for row in rows
         ]
 
-    def delete_job_record(self, job_id: str) -> None:
+    def delete_job_record(
+        self, job_id: str, *, expected_updated_at: datetime | None = None
+    ) -> None:
+        from .daily_report_store import archive_daily_source
+
         with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if expected_updated_at is not None:
+                row = conn.execute("SELECT updated_at FROM jobs WHERE id=?", (job_id,)).fetchone()
+                if row is None or parse_datetime(row["updated_at"]) != expected_updated_at:
+                    raise JobStateError("任务状态已改变，请重新读取后再操作")
+            archive_daily_source(conn, job_id)
             conn.execute("DELETE FROM jobs WHERE id=?", (job_id,))
 
     def request_cancel(self, job_id: str) -> JobRecord:
@@ -1437,6 +1487,9 @@ class Database:
             return None
         event_result = dict(result)
         event_artifacts = job.artifacts if artifacts is None else artifacts
+        if event_artifacts.get("creator_action") == "daily_report":
+            event_result["report_date"] = event_artifacts["report_date"]
+            event_result["event_type"] = "creator_daily_scan_status"
         for key in ("favorites_context", "creator_context", "collection_context"):
             if context := event_artifacts.get(key):
                 event_result[key] = context
@@ -1626,20 +1679,32 @@ class Database:
         *,
         complete: bool,
         sync: bool,
+        full_history: bool = True,
     ) -> dict[str, Any]:
         now = iso_now()
         seen_ids = {work.work_id for work in works}
         new_ids: list[str] = []
         changed_ids: list[str] = []
         missing_ids: list[str] = []
+        existing_query = "SELECT * FROM creator_works WHERE creator_id=?"
+        params = [creator_id]
+        if not full_history:
+            existing_query += " AND work_id IN (SELECT value FROM json_each(?))"
+            params.append(json.dumps(sorted(seen_ids)))
         existing_rows = {
             row["work_id"]: row
-            for row in conn.execute(
-                "SELECT * FROM creator_works WHERE creator_id=?", (creator_id,)
-            ).fetchall()
+            for row in conn.execute(existing_query, params)
         }
-        conn.execute("DELETE FROM creator_run_items WHERE job_id=?", (job_id,))
-        ordinal = 0
+        if full_history:
+            conn.execute("DELETE FROM creator_run_items WHERE job_id=?", (job_id,))
+        # A daily rescan can see a different subset of the original window.
+        # Keep the earlier ordinals and child links, including completed or failed children.
+        run_ids = {row[0] for row in conn.execute(
+            "SELECT work_id FROM creator_run_items WHERE job_id=?", (job_id,)
+        )}
+        ordinal = conn.execute(
+            "SELECT coalesce(max(ordinal),0) FROM creator_run_items WHERE job_id=?", (job_id,)
+        ).fetchone()[0]
         for work in works:
             previous = existing_rows.get(work.work_id)
             entry_row = conn.execute(
@@ -1703,15 +1768,16 @@ class Database:
                 ),
             )
             include = not sync or previous is None
-            if include:
+            if include and work.work_id not in run_ids:
                 ordinal += 1
+                run_ids.add(work.work_id)
                 conn.execute(
                     """INSERT INTO creator_run_items
                        (job_id, creator_id, work_id, ordinal, is_new)
                        VALUES (?, ?, ?, ?, ?)""",
                     (job_id, creator_id, work.work_id, ordinal, int(previous is None)),
                 )
-        if complete:
+        if complete and full_history:
             for work_id, previous in existing_rows.items():
                 if work_id in seen_ids:
                     continue
@@ -1727,16 +1793,17 @@ class Database:
                     (missing_count, availability, creator_id, work_id),
                 )
                 missing_ids.append(work_id)
-        conn.execute(
-            "UPDATE creators SET last_synced_at=?, updated_at=? WHERE id=?",
-            (now, now, creator_id),
-        )
+        if full_history:
+            conn.execute(
+                "UPDATE creators SET last_synced_at=?, updated_at=? WHERE id=?",
+                (now, now, creator_id),
+            )
         return {
             "new_work_ids": new_ids,
             "changed_work_ids": changed_ids,
             "missing_work_ids": missing_ids,
-            "inventory_count": len(works),
-            "selection_count": ordinal,
+            "inventory_count": len(works) if full_history else len(run_ids),
+            "selection_count": len(run_ids),
         }
 
     def persist_creator_inventory(
@@ -1749,6 +1816,8 @@ class Database:
         inspirations: list[InspirationInput],
         sync: bool,
         prepare_media: Callable[[CreatorInventoryResult, str], CreatorInventoryResult],
+        full_history: bool = True,
+        documents_missing: bool = False,
     ) -> tuple[CreatorRecord, dict[str, Any]]:
         """Publish a creator inventory under its worker's writer reservation."""
         with self.connect() as conn:
@@ -1761,9 +1830,19 @@ class Database:
             prepared = prepare_media(inventory, folder)
             # Media copies may take long enough for the original lease to expire.
             self.assert_job_claim(conn, job_id)
+            profile = prepared.profile
+            if row and not full_history:
+                # Lightweight daily responses often lack the full profile fields.
+                preserved = {
+                    field: row[field] for field in ("signature", "reported_work_count")
+                    if field not in profile.model_fields_set or getattr(profile, field) is None
+                }
+                if not profile.nickname or profile.nickname == "抖音博主":
+                    preserved["nickname"] = row["nickname"]
+                profile = profile.model_copy(update=preserved)
             creator = self._upsert_creator_conn(
                 conn,
-                prepared.profile,
+                profile,
                 creator_id=creator_id,
                 folder_path=folder,
                 inspirations=inspirations,
@@ -1775,10 +1854,24 @@ class Database:
                 prepared.works,
                 complete=prepared.complete,
                 sync=sync,
+                full_history=full_history,
             )
             self.assert_job_claim(conn, job_id)
-            row = conn.execute("SELECT * FROM creators WHERE id=?", (creator.id,)).fetchone()
-            persisted = self._creator_from_row(row)
+            stored = conn.execute("SELECT * FROM creators WHERE id=?", (creator.id,)).fetchone()
+            persisted = self._creator_from_row(stored)
+            if not full_history:
+                root_changed = (
+                    row is None or row["nickname"] != persisted.nickname or documents_missing
+                )
+                if root_changed or prepared.works or any(
+                    row[key] != stored[key] for key in dict(stored) if key != "updated_at"
+                ):
+                    conn.execute(
+                        "INSERT OR IGNORE INTO creator_daily_profile_pending VALUES (?)",
+                        (creator.id,),
+                    )
+                if root_changed:
+                    conn.execute("INSERT OR IGNORE INTO creator_daily_index_pending VALUES (1)")
         return persisted, result
 
     def list_creator_works(self, creator_id: str) -> list[CreatorWorkRecord]:
@@ -1868,10 +1961,10 @@ class Database:
         query: str | None = None,
         not_imported: bool = False,
     ) -> tuple[list[CreatorInventoryItem], int]:
-        clauses = ["r.job_id=?"]
+        clauses = ["w.job_id=?"]
         params: list[Any] = [job_id]
         if decision:
-            clauses.append("w.decision=?")
+            clauses.append("w.run_decision=?")
             params.append(decision.value)
         if not_imported:
             clauses.append("NOT EXISTS (SELECT 1 FROM entries e WHERE e.id = w.entry_id)")
@@ -1884,16 +1977,12 @@ class Database:
         where = " AND ".join(clauses)
         with self.connect() as conn:
             total = conn.execute(
-                f"""SELECT COUNT(*) AS count FROM creator_run_items r
-                    JOIN creator_works w ON w.creator_id=r.creator_id AND w.work_id=r.work_id
-                    WHERE {where}""",
+                f"SELECT COUNT(*) AS count FROM creator_run_inventory w WHERE {where}",
                 params,
             ).fetchone()["count"]
             rows = conn.execute(
-                f"""SELECT r.job_id, r.ordinal, r.is_new, w.*
-                    FROM creator_run_items r
-                    JOIN creator_works w ON w.creator_id=r.creator_id AND w.work_id=r.work_id
-                    WHERE {where} ORDER BY r.ordinal LIMIT ? OFFSET ?""",
+                f"""SELECT w.run_decision AS decision,w.* FROM creator_run_inventory w
+                    WHERE {where} ORDER BY w.ordinal LIMIT ? OFFSET ?""",
                 (*params, limit, offset),
             ).fetchall()
         return [
@@ -1967,7 +2056,10 @@ class Database:
                     (job_id, creator_id, work_id, ordinal),
                 )
 
-    def dispatch_creator_import(self, job_id: str, *, accept_partial: bool = False) -> JobRecord:
+    def dispatch_creator_import(
+        self, job_id: str, *, accept_partial: bool = False,
+        deleted_work_ids: set[str] | None = None,
+    ) -> JobRecord:
         """Publish the complete child set and its parent in one transaction."""
         from .batch_capture import active_capture_jobs
 
@@ -1979,12 +2071,17 @@ class Database:
         }
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            self.assert_job_claim(conn, job_id)
             parent_row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
             if parent_row is None:
                 raise JobStateError(f"job not found: {job_id}")
             parent = self._job_from_row(parent_row)
-            if parent.kind != "creator_import" or parent.status != JobStatus.NEEDS_SELECTION:
+            daily = parent.artifacts.get("creator_action") == "daily_report"
+            required_status = JobStatus.INVENTORYING if daily else JobStatus.NEEDS_SELECTION
+            if parent.kind != "creator_import" or parent.status != required_status:
                 raise JobStateError("只有处于“待选择作品”状态的博主任务可以确认")
+            if parent.artifacts.get("cancel_requested") or parent.artifacts.get("user_deleted"):
+                raise JobCancelledError("博主采集已取消")
             if parent.artifacts.get("inventory_partial") and not accept_partial:
                 raise JobStateError("清单不完整；如仍要处理已发现作品，请设置 accept_partial=true")
             creator_id = str(parent.artifacts["creator_id"])
@@ -1992,19 +2089,39 @@ class Database:
                 conn.execute("SELECT * FROM creators WHERE id=?", (creator_id,)).fetchone()
             )
             rows = conn.execute(
-                """SELECT w.* FROM creator_run_items r JOIN creator_works w
+                """SELECT w.*,r.child_job_id,used.work_id AS reused_entry
+                   FROM creator_run_items r JOIN creator_works w
                    ON w.creator_id=r.creator_id AND w.work_id=r.work_id
+                   LEFT JOIN creator_daily_reused_entries used
+                   ON used.job_id=r.job_id AND used.work_id=r.work_id
                    WHERE r.job_id=? ORDER BY r.ordinal""",
                 (job_id,),
             ).fetchall()
-            if any(row["decision"] == CreatorWorkDecision.PENDING.value for row in rows):
+            if not daily and any(
+                row["decision"] == CreatorWorkDecision.PENDING.value for row in rows
+            ):
                 raise JobStateError("仍有未决定作品；请先选择或跳过全部作品")
-            active = active_capture_jobs(conn)
+            active = active_capture_jobs(conn) if rows else {}
             plans = []
+            child_ids = []
+            conflicts = []
             for row in rows:
-                if row["decision"] != CreatorWorkDecision.SELECTED.value:
+                if daily and row["child_job_id"]:
+                    child_ids.append(row["child_job_id"])
+                    continue
+                if daily and row["reused_entry"]:
+                    continue
+                if not daily and row["decision"] != CreatorWorkDecision.SELECTED.value:
                     continue
                 work = self._creator_work_from_row(row)
+                if (daily and not work.entry_id and deleted_work_ids
+                        and work.work_id in deleted_work_ids):
+                    # Keep the item in the report. A later explicit restore relinks it by video ID.
+                    conn.execute(
+                        "INSERT OR IGNORE INTO creator_daily_reused_entries VALUES (?,?)",
+                        (job_id, work.work_id),
+                    )
+                    continue
                 if work.entry_id:
                     plans.append((work, None))
                     continue
@@ -2028,11 +2145,18 @@ class Database:
                     and child.request.options.processing_key()
                     != parent.request.options.processing_key()
                 ):
+                    if daily:
+                        conflicts.append(work.work_id)
+                        continue
                     raise JobStateError(f"作品 {work.work_id} 已有不同处理选项的活动任务")
                 plans.append((work, child))
-            child_ids = []
             for work, child in plans:
                 if work.entry_id:
+                    if daily:
+                        conn.execute(
+                            "INSERT INTO creator_daily_reused_entries(job_id,work_id) VALUES (?,?)",
+                            (job_id, work.work_id),
+                        )
                     conn.execute(
                         "UPDATE creator_works SET decision=?, availability='available' "
                         "WHERE creator_id=? AND work_id=?",
@@ -2062,42 +2186,33 @@ class Database:
                     )
                 )
                 conn.execute(
-                    "UPDATE creator_works SET last_job_id=? WHERE creator_id=? AND work_id=?",
-                    (child_id, creator_id, work.work_id),
+                    "UPDATE creator_works SET last_job_id=?, "
+                    "decision=CASE WHEN ? THEN decision ELSE 'selected' END "
+                    "WHERE creator_id=? AND work_id=?",
+                    (child_id, daily, creator_id, work.work_id),
                 )
                 conn.execute(
                     "UPDATE creator_run_items SET child_job_id=? WHERE job_id=? AND work_id=?",
                     (child_id, job_id, work.work_id),
                 )
                 child_ids.append(child_id)
-            summary = {decision.value: 0 for decision in CreatorWorkDecision}
-            for row in conn.execute(
-                """SELECT w.decision, COUNT(*) AS count FROM creator_run_items r
-                   JOIN creator_works w ON w.creator_id=r.creator_id AND w.work_id=r.work_id
-                   WHERE r.job_id=? GROUP BY w.decision""",
-                (job_id,),
-            ):
-                summary[row["decision"]] = row["count"]
-            summary.update(
-                total=len(rows),
-                not_imported=sum(not row["entry_id"] for row in rows),
-                new=conn.execute(
-                    "SELECT COUNT(*) FROM creator_run_items WHERE job_id=? AND is_new=1",
-                    (job_id,),
-                ).fetchone()[0],
-            )
             result = {
                 **parent.result,
-                "selection": summary,
+                "selection": self._creator_inventory_summary_conn(conn, job_id),
                 "child_job_ids": child_ids,
                 "queued_count": len(child_ids),
                 "accept_partial": accept_partial,
             }
+            if daily:
+                result["capture_conflicts"] = conflicts
+            warnings = daily and (conflicts or parent.result.get("warnings") or accept_partial)
+            finished = JobStatus.COMPLETED_WITH_WARNINGS if warnings else JobStatus.COMPLETED
+            self.assert_job_claim(conn, job_id)
             conn.execute(
                 """UPDATE jobs SET status=?, progress=?, result_json=?, updated_at=?,
                    locked_at=NULL, lock_owner=NULL, lease_expires_at=NULL WHERE id=?""",
                 (
-                    JobStatus.MONITORING.value if child_ids else JobStatus.COMPLETED.value,
+                    JobStatus.MONITORING.value if child_ids else finished.value,
                     0.65 if child_ids else 1,
                     json.dumps(result, ensure_ascii=False),
                     iso_now(),
@@ -2105,33 +2220,27 @@ class Database:
                 ),
             )
             if not child_ids:
-                self._emit_job_event_conn(conn, parent, JobStatus.COMPLETED, result)
+                self._emit_job_event_conn(conn, parent, finished, result)
         return self.get_job(job_id)
 
     def creator_inventory_summary(self, job_id: str) -> dict[str, int]:
         with self.connect() as conn:
-            rows = conn.execute(
-                """SELECT w.decision, COUNT(*) AS count FROM creator_run_items r
-                   JOIN creator_works w ON w.creator_id=r.creator_id AND w.work_id=r.work_id
-                   WHERE r.job_id=? GROUP BY w.decision""",
-                (job_id,),
-            ).fetchall()
-            extra = conn.execute(
-                """SELECT
-                     SUM(CASE WHEN NOT EXISTS (
-                       SELECT 1 FROM entries e WHERE e.id = w.entry_id
-                     ) THEN 1 ELSE 0 END) AS not_imported,
-                     SUM(CASE WHEN r.is_new = 1 THEN 1 ELSE 0 END) AS new_count
-                   FROM creator_run_items r
-                   JOIN creator_works w ON w.creator_id=r.creator_id AND w.work_id=r.work_id
-                   WHERE r.job_id=?""",
-                (job_id,),
-            ).fetchone()
+            return self._creator_inventory_summary_conn(conn, job_id)
+
+    @staticmethod
+    def _creator_inventory_summary_conn(conn, job_id: str) -> dict[str, int]:
         values = {item.value: 0 for item in CreatorWorkDecision}
-        values.update({row["decision"]: int(row["count"]) for row in rows})
-        values["total"] = sum(int(row["count"]) for row in rows)
-        values["not_imported"] = int(extra["not_imported"] or 0)
-        values["new"] = int(extra["new_count"] or 0)
+        values.update(total=0, not_imported=0, new=0)
+        for row in conn.execute(
+            """SELECT w.run_decision,COUNT(*) AS count, SUM(w.is_new) AS new_count,
+                      COUNT(*)-COUNT(e.id) AS not_imported
+               FROM creator_run_inventory w LEFT JOIN entries e ON e.id=w.entry_id
+               WHERE w.job_id=? GROUP BY w.run_decision""", (job_id,),
+        ):
+            values[row["run_decision"]] = row["count"]
+            values["total"] += row["count"]
+            values["new"] += row["new_count"]
+            values["not_imported"] += row["not_imported"]
         return values
 
     def attach_creator_child_job(self, creator_id: str, work_id: str, job_id: str) -> None:
@@ -2259,9 +2368,16 @@ class Database:
             raise EntryNotFoundError(f"entry not found: {entry_id}")
         return json.loads(row["data_json"])
 
-    def list_entries(self) -> list[EntryRecord]:
+    def list_entries(self, *, creator_id: str | None = None) -> list[EntryRecord]:
+        query = """SELECT id,video_id,title,original_url,canonical_url,raw_path,source_path,
+                   status,media_status,retention,favorite,media_expires_at,summary,purposes_json,
+                   tags_json,created_at,updated_at FROM entries"""
+        params = ()
+        if creator_id is not None:
+            query += " WHERE id IN (SELECT entry_id FROM creator_works WHERE creator_id=?)"
+            params = (creator_id,)
         with self.connect() as conn:
-            rows = conn.execute("SELECT * FROM entries ORDER BY created_at DESC").fetchall()
+            rows = conn.execute(query + " ORDER BY created_at DESC", params).fetchall()
         return [self._entry_from_row(row) for row in rows]
 
     def snapshot_entry_dependencies(self, entry_id: str) -> dict[str, Any]:
@@ -2318,7 +2434,9 @@ class Database:
                 ],
             }
 
-    def delete_entry_projection(self, entry_id: str) -> dict[str, Any]:
+    def delete_entry_projection(
+        self, entry_id: str, *, trash_id: str | None = None,
+    ) -> dict[str, Any]:
         """Remove one rebuildable entry projection and return data needed for restoration."""
         with self.connect() as conn:
             if conn.execute("SELECT 1 FROM entries WHERE id=?", (entry_id,)).fetchone() is None:
@@ -2385,6 +2503,11 @@ class Database:
                    WHERE entry_id=?""",
                 (entry_id,),
             )
+            if trash_id:
+                conn.execute(
+                    """INSERT OR REPLACE INTO trashed_entry_videos(trash_id,entry_id,video_id)
+                       SELECT ?,id,video_id FROM entries WHERE id=?""", (trash_id, entry_id),
+                )
             conn.execute("DELETE FROM entries WHERE id=?", (entry_id,))
         return {
             "topics": topic_sources,
@@ -2454,6 +2577,7 @@ class Database:
                        (id, entry_id, data_json, created_at) VALUES (?, ?, ?, ?)""",
                     (item["id"], entry_id, item["data_json"], item["created_at"]),
                 )
+            conn.execute("DELETE FROM trashed_entry_videos WHERE entry_id=?", (entry_id,))
         return {"creator_ids": list(dict.fromkeys(restored_creators))}
 
     def upsert_entry(

@@ -1699,6 +1699,17 @@ font-size: var(--fs-13); line-height: 20px;
   margin: var(--space-2) 0; color: var(--text-2); font-size: var(--fs-13); line-height: 1.6;
 }
 .operation-sections { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-8); }
+#creator-reports-status:empty { margin: 0; }
+.creator-report-dates { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.creator-report-dates a, .creator-report-profiles a { color: var(--accent-text); }
+.creator-report-profiles { color: var(--text-2); }
+.creator-report-profiles summary { cursor: pointer; width: fit-content; }
+.creator-report-profiles ul { margin: var(--space-2) 0 0; padding-left: var(--space-6); }
+.creator-report-profiles li { overflow-wrap: anywhere; }
+.creator-report-title { font-variant-numeric: tabular-nums; }
+.creator-report-body { margin-inline: 0; padding-bottom: var(--space-4); }
+.creator-report-body p { color: var(--text); font-size: inherit; margin: 0 0 var(--space-3); }
+.creator-report-body h2 { margin: var(--space-6) 0 var(--space-2); }
 .destination-list { margin-top: var(--space-8); }
 .destination-list > h2, .recent-imports h2 {
   font-size: var(--fs-12); color: var(--text-3); font-weight: var(--fw-medium);
