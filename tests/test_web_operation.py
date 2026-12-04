@@ -364,6 +364,17 @@ def test_failed_child_is_actionable_and_live_photo_cannot_be_retried(tmp_path) -
         assert "失败需处理" in jobs_js
 
 
+def test_job_source_filter_includes_daily_report_and_collection(tmp_path) -> None:
+    config, service = _web_fixture(tmp_path)
+    app = create_app(config, service=service, start_watcher=False)
+    with local_client(app) as client:
+        page = client.get("/jobs").text
+    assert 'value="creator_daily_report"' in page
+    assert ">博主日报</option>" in page
+    assert 'value="collection_import"' in page
+    assert ">合集</option>" in page
+
+
 def test_video_probe_url_uses_library_work_not_creator_profile(tmp_path) -> None:
     from douyin_wiki.web_operation import WebOperationService, _probe_work_url
 
