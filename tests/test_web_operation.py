@@ -389,7 +389,12 @@ def test_library_empty_and_semantic_cap_copy(tmp_path) -> None:
     app = create_app(config, service=service, start_watcher=False)
     with local_client(app) as client:
         app_js = client.get(f"/static/app.js?v={WEB_VERSION}").text
-    assert "近 7 天没有新加入的资料。" in app_js
+    assert 'recentOnly ? "近 7 天没有新加入的资料" : "没有匹配的资料"' in app_js
+    assert 'copy.classList.toggle("hidden", recentOnly)' in app_js
+    assert 'clear.classList.toggle("hidden", recentOnly)' in app_js
+    assert "还没有库内收藏。打开一篇资料，点「库内收藏」，视频会永久留在本机。" in app_js
+    assert '没有包含“${state.query}”的文章。请调整关键词或清除筛选。' in app_js
+    assert "当前筛选条件没有匹配文章。请调整或清除筛选。" in app_js
     assert "显示前 ${items.length} 条" in app_js
 
 

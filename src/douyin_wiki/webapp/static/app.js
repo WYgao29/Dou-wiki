@@ -1022,22 +1022,25 @@ function renderLibraryEmptyState(items) {
   const hasCatalogItems = state.catalogHasItems || state.allItems.length;
   $("#empty-library").classList.toggle("hidden", items.length > 0 || hasCatalogItems);
   $("#empty-results").classList.toggle("hidden", items.length > 0 || !hasCatalogItems);
-  if (!items.length && hasCatalogItems) {
-    const favoriteOnly = state.section === "favorite" && !state.query
-      && !state.authors.length && !state.types.length && !state.tags.length
-      && !state.sources.length && !state.inspirationOnly;
-    const recentOnly = state.section === "recent" && !state.query
-      && !state.authors.length && !state.types.length && !state.tags.length
-      && !state.sources.length && !state.inspirationOnly && !state.favoritesJob;
-    $("#empty-results-copy").textContent = favoriteOnly
-      ? "还没有库内收藏。打开一篇资料，点「库内收藏」，视频会永久留在本机。"
-      : recentOnly
-      ? "近 7 天没有新加入的资料。"
-      : state.query
-      ? state.searchMode === "semantic" ? `没有找到与“${state.query}”相关的证据。请调整问题或筛选。`
-        : `没有包含“${state.query}”的文章。请调整关键词或清除筛选。`
-      : "当前筛选条件没有匹配文章。请调整或清除筛选。";
-  }
+  if (items.length || !hasCatalogItems) return;
+  const favoriteOnly = state.section === "favorite" && !state.query
+    && !state.authors.length && !state.types.length && !state.tags.length
+    && !state.sources.length && !state.inspirationOnly;
+  const recentOnly = state.section === "recent" && !state.query
+    && !state.authors.length && !state.types.length && !state.tags.length
+    && !state.sources.length && !state.inspirationOnly && !state.favoritesJob;
+  const title = $("#empty-results h2");
+  const copy = $("#empty-results-copy");
+  const clear = $("#empty-clear");
+  title.textContent = recentOnly ? "近 7 天没有新加入的资料" : "没有匹配的资料";
+  copy.classList.toggle("hidden", recentOnly);
+  clear.classList.toggle("hidden", recentOnly);
+  copy.textContent = recentOnly ? "" : favoriteOnly
+    ? "还没有库内收藏。打开一篇资料，点「库内收藏」，视频会永久留在本机。"
+    : state.query
+    ? state.searchMode === "semantic" ? `没有找到与“${state.query}”相关的证据。请调整问题或筛选。`
+      : `没有包含“${state.query}”的文章。请调整关键词或清除筛选。`
+    : "当前筛选条件没有匹配文章。请调整或清除筛选。";
 }
 
 function syncSourceTabs() {
