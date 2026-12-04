@@ -47,6 +47,7 @@ const state = {
   favoritesJob: "",
   query: "",
   searchMode: "keyword",
+  searchTruncated: false,
   libraryLoadedScope: null,
   pendingLibraryScope: null,
   commandArticles: [],
@@ -437,6 +438,7 @@ async function loadLibrary({showLoading = !state.libraryLoaded} = {}) {
     state.libraryLoaded = true;
     state.libraryLoadedQuery = query;
     state.libraryLoadedScope = semanticScopeKey();
+    state.searchTruncated = Boolean(semantic && data.truncated);
     state.pendingLibraryScope = null;
     const capability = $("#search-capability");
     capability.textContent = semantic ? data.notice || "" : "";
@@ -1024,8 +1026,13 @@ function renderLibraryEmptyState(items) {
     const favoriteOnly = state.section === "favorite" && !state.query
       && !state.authors.length && !state.types.length && !state.tags.length
       && !state.sources.length && !state.inspirationOnly;
+    const recentOnly = state.section === "recent" && !state.query
+      && !state.authors.length && !state.types.length && !state.tags.length
+      && !state.sources.length && !state.inspirationOnly && !state.favoritesJob;
     $("#empty-results-copy").textContent = favoriteOnly
       ? "还没有库内收藏。打开一篇资料，点「库内收藏」，视频会永久留在本机。"
+      : recentOnly
+      ? "近 7 天没有新加入的资料。"
       : state.query
       ? state.searchMode === "semantic" ? `没有找到与“${state.query}”相关的证据。请调整问题或筛选。`
         : `没有包含“${state.query}”的文章。请调整关键词或清除筛选。`
@@ -1077,7 +1084,9 @@ function renderLibrary() {
   $("#tag-manage-link").classList.toggle("hidden", !tag);
   $("#result-count").classList.toggle("hidden", Boolean(tag));
   $("#view-summary").textContent = summaries[state.section];
-  $("#result-count").textContent = String(items.length);
+  $("#result-count").textContent = state.searchTruncated
+    ? `显示前 ${items.length} 条`
+    : String(items.length);
   $("#library-status").classList.add("hidden");
   $("#library-error").classList.add("hidden");
   const root = $("#library-results");

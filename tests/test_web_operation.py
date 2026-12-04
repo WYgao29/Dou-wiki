@@ -375,6 +375,15 @@ def test_job_source_filter_includes_daily_report_and_collection(tmp_path) -> Non
     assert ">合集</option>" in page
 
 
+def test_library_empty_and_semantic_cap_copy(tmp_path) -> None:
+    config, service = _web_fixture(tmp_path)
+    app = create_app(config, service=service, start_watcher=False)
+    with local_client(app) as client:
+        app_js = client.get(f"/static/app.js?v={WEB_VERSION}").text
+    assert "近 7 天没有新加入的资料。" in app_js
+    assert "显示前 ${items.length} 条" in app_js
+
+
 def test_video_probe_url_uses_library_work_not_creator_profile(tmp_path) -> None:
     from douyin_wiki.web_operation import WebOperationService, _probe_work_url
 

@@ -55,9 +55,18 @@ def register_semantic_search(app, core, catalog, item_payload, facets, read_tags
         except DouyinWikiError as exc:
             raise HTTPException(404, str(exc)) from exc
 
+        semantic_notice = "语义检索覆盖已入库资料；只读笔记可使用关键词搜索"
+
+        def pack(matched, mode, notice, evidence):
+            shown = matched[:limit]
+            truncated = len(matched) > len(shown)
+            if truncated:
+                notice = f"{notice} 显示前 {len(shown)} 条。"
+            return shown, mode, notice, evidence, truncated, len(matched)
+
         def retrieve():
             if not q.strip() or not items:
-                return [], "semantic", "当前范围没有匹配证据", {}
+                return [], "semantic", "当前范围没有匹配证据", {}, False, 0
             try:
                 core.embeddings.signature()
                 if core.embeddings.provider_name.startswith("sentence-transformers:"):
@@ -81,17 +90,19 @@ def register_semantic_search(app, core, catalog, item_payload, facets, read_tags
                             if match.transcript_range_ms is not None:
                                 payload["transcript_range_ms"] = list(match.transcript_range_ms)
                             evidence[match.entry_id].append(payload)
-                        return (
-                            ordered[:limit],
-                            "semantic",
-                            ("语义检索覆盖已入库资料；只读笔记可使用关键词搜索"),
-                            evidence,
+                        shown, mode, notice, evidence, truncated, total = pack(
+                            ordered, "semantic", semantic_notice, evidence
                         )
+                        # A full page taken from a saturated candidate window is still a slice.
+                        if not truncated and len(found) >= limit * 3 and len(shown) == limit:
+                            truncated = True
+                            notice = f"{semantic_notice} 显示前 {len(shown)} 条。"
+                        return shown, mode, notice, evidence, truncated, total
             except (ExternalToolError, OSError, sqlite3.Error, ValueError):
                 pass
             keyword_ids = {item.entry_id for item in catalog.filter(query=q)}
-            return (
-                [item for item in items if item.entry_id in keyword_ids][:limit],
+            return pack(
+                [item for item in items if item.entry_id in keyword_ids],
                 "keyword",
                 (
                     "语义检索暂不可用，已显示关键词结果。请检查本地模型与索引；首次准备模型后需重启服务。"
@@ -99,14 +110,15 @@ def register_semantic_search(app, core, catalog, item_payload, facets, read_tags
                 {},
             )
 
-        found, mode, notice, evidence = await asyncio.to_thread(retrieve)
+        found, mode, notice, evidence, truncated, total = await asyncio.to_thread(retrieve)
         return {
             "items": [
                 {**item_payload(item), "search_evidence": evidence.get(item.entry_id, [])}
                 for item in found
             ],
             "facets": facets(all_items, overview),
-            "total": len(found),
+            "total": total,
+            "truncated": truncated,
             "limit": limit,
             "mode": mode,
             "notice": notice,

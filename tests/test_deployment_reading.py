@@ -163,13 +163,72 @@ def test_semantic_search_applies_scope_before_ranking_and_never_expands_empty_to
         result = client.get("/api/library/search", params={"q": "自然采光", "tag": "咖啡"}).json()
         assert result["mode"] == "semantic"
         assert [item["entry_id"] for item in result["items"]] == ["dy-123"]
+        assert result["truncated"] is False
+        assert result["total"] == 1
         assert result["items"][0]["search_evidence"][0]["timestamp_ms"] == 1200
         assert calls == [["dy-123"]]
         result = client.get(
             "/api/library/search", params={"q": "自然采光", "topic_id": topic_id}
         ).json()
         assert result["items"] == []
+        assert result["truncated"] is False
+        assert result["total"] == 0
         assert len(calls) == 1
+
+
+def test_semantic_search_reports_the_page_cap_without_a_score_floor(tmp_path, monkeypatch):
+    from douyin_wiki.models import Evidence
+    from tests.test_tags import source
+
+    config, service, _ = video_fixture(tmp_path)
+    for work_id in ("1001", "1002", "1003"):
+        source(service, work_id, ["咖啡"], managed=True)
+    service.embeddings.provider_name = "sentence-transformers:test"
+    monkeypatch.setattr(service.embeddings, "signature", lambda: "test")
+    mode = {"saturated": False}
+    seen = {}
+
+    def search(query, *, entry_ids, limit):
+        seen["ids"] = list(entry_ids)
+        seen["limit"] = limit
+        page = sorted(entry_id for entry_id in entry_ids if entry_id != "dy-123")[:2]
+        chosen = page if mode["saturated"] else list(entry_ids)
+        repeats = limit if mode["saturated"] else 1
+        rows = []
+        for _ in range(repeats):
+            for entry_id in chosen:
+                rows.append(
+                    Evidence(
+                        entry_id=entry_id,
+                        snippet="低分证据仍应出现。",
+                        timestamp_ms=1200,
+                        original_url="https://www.douyin.com/video/123",
+                        status="active",
+                        confidence=0.01,
+                        score=0.01,
+                    )
+                )
+                if mode["saturated"] and len(rows) >= limit:
+                    return rows
+        return rows
+
+    monkeypatch.setattr(service, "search_knowledge", search)
+    with local_client(create_app(config, service=service, start_watcher=False)) as client:
+        capped = client.get("/api/library/search", params={"q": "采光", "limit": 2}).json()
+        assert capped["mode"] == "semantic"
+        assert capped["truncated"] is True
+        assert capped["total"] == len(seen["ids"]) > 2
+        assert seen["limit"] == 6
+        assert len(capped["items"]) == 2
+        assert "显示前 2 条" in capped["notice"]
+        assert all(item["search_evidence"][0]["score"] == 0.01 for item in capped["items"])
+        mode["saturated"] = True
+        saturated = client.get("/api/library/search", params={"q": "采光", "limit": 2}).json()
+    assert saturated["truncated"] is True
+    assert saturated["total"] == 2
+    assert len(saturated["items"]) == 2
+    assert "显示前 2 条" in saturated["notice"]
+    assert {item["entry_id"] for item in saturated["items"]} == {"dy-1001", "dy-1002"}
 
 
 def test_legacy_frames_have_only_verified_filename_timestamps(tmp_path):
