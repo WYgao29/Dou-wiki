@@ -114,7 +114,7 @@ content_type: explanation
     assert all_items["total"] >= 2
     assert limited["limit"] == 1
     assert len(limited["items"]) == 1
-    assert limited["total"] == 1
+    assert limited["total"] == all_items["total"]
 
 
 def test_overview_alerts_unverified_video_channel(tmp_path) -> None:

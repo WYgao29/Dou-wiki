@@ -581,6 +581,7 @@ def create_app(
                 raise HTTPException(404, str(exc)) from exc
             entry_ids = set(detail["imported_entry_ids"])
             items = [item for item in items if item.entry_id in entry_ids]
+        total = len(items)
         if recent:
             items = items[:20]
         if limit is not None:
@@ -589,7 +590,7 @@ def create_app(
         return {
             "items": [_item_payload(item, query=q, fuzzy=fuzzy) for item in items],
             "facets": _library_facets(all_items, tags),
-            "total": len(items),
+            "total": total,
             "limit": limit,
             "version": catalog.version,
         }
