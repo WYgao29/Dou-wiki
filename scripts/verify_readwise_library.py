@@ -229,7 +229,7 @@ async def verify():
                 assert len(mutations) == before
                 assert await page.locator("#library-selection-bar").is_hidden()
                 await key("Enter")
-                await page.wait_for_selector("#article-view:not(.hidden)")
+                await page.wait_for_selector("#article-content .article-body")
                 assert "只读 Markdown" in await page.locator("#info-pane").inner_text()
                 assert not await page.locator("#info-pane .favorite-button").count()
                 await page.locator("#main-content").focus()
