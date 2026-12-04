@@ -283,6 +283,23 @@ async def test_browser_back_and_forward_restore_library_scroll():
         await page.go_back()
         await page.wait_for_function("() => !location.search.includes('section=recent')")
         await assert_restored()
+        await main.evaluate("node => { node.scrollTop = 200 }")
+        await page.wait_for_function(
+            "() => history.state && history.state.libraryScrollTop === 200"
+        )
+        await page.go_forward()
+        await page.wait_for_function("() => location.search.includes('section=recent')")
+        assert await main.evaluate("node => node.scrollTop") == 0
+        await page.go_back()
+        await page.wait_for_function("() => !location.search.includes('section=recent')")
+        await page.wait_for_function(
+            "() => state.libraryLoaded && state.pendingLibraryScope === null"
+        )
+        assert abs(await main.evaluate("node => node.scrollTop") - 200) <= 1
+        await main.evaluate("node => { node.scrollTop = 480 }")
+        await page.wait_for_function(
+            "() => history.state && history.state.libraryScrollTop === 480"
+        )
         await page.go_forward()
         await page.wait_for_function("() => location.search.includes('section=recent')")
         assert await main.evaluate("node => node.scrollTop") == 0

@@ -179,6 +179,18 @@ function rememberLibraryScroll() {
   history.replaceState({...current, libraryScrollTop: top}, "");
 }
 
+let libraryScrollWrite = 0;
+function noteLibraryScroll() {
+  if (state.panelPage !== "library") return;
+  const top = $("#main-content").scrollTop;
+  const write = ++libraryScrollWrite;
+  requestAnimationFrame(() => {
+    if (write !== libraryScrollWrite || state.panelPage !== "library") return;
+    if ($("#main-content").scrollTop !== top) return;
+    rememberLibraryScroll();
+  });
+}
+
 function applyHistoryLibraryScroll() {
   const saved = history.state?.libraryScrollTop;
   if (typeof saved !== "number") return;
@@ -3294,6 +3306,7 @@ function bindEvents() {
   });
   $("#main-content").addEventListener("scroll", () => {
     if (!$("#entry-menu").classList.contains("hidden")) closeEntryMenu(true);
+    noteLibraryScroll();
   }, {passive: true});
   $("#filter-toggle").addEventListener("click", () => {
     if ($("#filter-popover").classList.contains("hidden")) openFilterPopover();
