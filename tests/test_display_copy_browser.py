@@ -132,6 +132,22 @@ async def test_failed_parent_label_and_recent_empty_copy(tmp_path):
                 "还没有库内收藏。打开一篇资料，点「库内收藏」，视频会永久留在本机。"
             )
             await expect(page.locator("#empty-results h2")).to_have_text("没有匹配的资料")
+            await expect(page.locator("#empty-clear")).to_be_hidden()
+
+            await page.evaluate(
+                "state.favoritesJob = 'batch-demo'; renderLibraryEmptyState([]);"
+            )
+            await expect(page.locator("#empty-results-copy")).to_have_text(
+                "还没有库内收藏。打开一篇资料，点「库内收藏」，视频会永久留在本机。"
+            )
+            await expect(page.locator("#empty-results h2")).to_have_text("没有匹配的资料")
+            await expect(page.locator("#empty-clear")).to_be_visible()
+
+            await page.goto("http://testserver/?section=favorite&author=没有这位")
+            await expect(page.locator("#empty-results-copy")).to_have_text(
+                "当前筛选条件没有匹配文章。请调整或清除筛选。"
+            )
+            await expect(page.locator("#empty-results h2")).to_have_text("没有匹配的资料")
             await expect(page.locator("#empty-clear")).to_be_visible()
             await browser.close()
     assert not errors, errors

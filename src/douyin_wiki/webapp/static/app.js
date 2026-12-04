@@ -1023,18 +1023,18 @@ function renderLibraryEmptyState(items) {
   $("#empty-library").classList.toggle("hidden", items.length > 0 || hasCatalogItems);
   $("#empty-results").classList.toggle("hidden", items.length > 0 || !hasCatalogItems);
   if (items.length || !hasCatalogItems) return;
-  const favoriteOnly = state.section === "favorite" && !state.query
+  const bareSection = !state.query
     && !state.authors.length && !state.types.length && !state.tags.length
     && !state.sources.length && !state.inspirationOnly;
-  const recentOnly = state.section === "recent" && !state.query
-    && !state.authors.length && !state.types.length && !state.tags.length
-    && !state.sources.length && !state.inspirationOnly && !state.favoritesJob;
+  const favoriteOnly = state.section === "favorite" && bareSection;
+  const recentOnly = state.section === "recent" && bareSection && !state.favoritesJob;
+  const bareFavorite = favoriteOnly && !state.favoritesJob;
   const title = $("#empty-results h2");
   const copy = $("#empty-results-copy");
   const clear = $("#empty-clear");
   title.textContent = recentOnly ? "近 7 天没有新加入的资料" : "没有匹配的资料";
   copy.classList.toggle("hidden", recentOnly);
-  clear.classList.toggle("hidden", recentOnly);
+  clear.classList.toggle("hidden", recentOnly || bareFavorite);
   copy.textContent = recentOnly ? "" : favoriteOnly
     ? "还没有库内收藏。打开一篇资料，点「库内收藏」，视频会永久留在本机。"
     : state.query
