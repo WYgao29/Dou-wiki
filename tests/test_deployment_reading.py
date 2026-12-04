@@ -231,6 +231,72 @@ def test_semantic_search_reports_the_page_cap_without_a_score_floor(tmp_path, mo
     assert {item["entry_id"] for item in saturated["items"]} == {"dy-1001", "dy-1002"}
 
 
+def test_semantic_search_marks_a_duplicate_filled_short_page_as_truncated(
+    tmp_path, monkeypatch
+):
+    from douyin_wiki.models import Evidence
+    from tests.test_tags import source
+
+    config, service, _ = video_fixture(tmp_path)
+    for work_id in ("3001", "3002"):
+        source(service, work_id, ["咖啡"], managed=True)
+    service.embeddings.provider_name = "sentence-transformers:test"
+    monkeypatch.setattr(service.embeddings, "signature", lambda: "test")
+    mode = {"fill": True}
+
+    def search(query, *, entry_ids, limit):
+        count = limit if mode["fill"] else 1
+        return [
+            Evidence(
+                entry_id="dy-3001",
+                snippet="重复证据",
+                timestamp_ms=index,
+                original_url="https://www.douyin.com/video/3001",
+                status="active",
+                confidence=0.2,
+                score=0.2,
+            )
+            for index in range(count)
+        ]
+
+    monkeypatch.setattr(service, "search_knowledge", search)
+    with local_client(create_app(config, service=service, start_watcher=False)) as client:
+        saturated = client.get("/api/library/search", params={"q": "采光", "limit": 2}).json()
+        mode["fill"] = False
+        complete = client.get("/api/library/search", params={"q": "采光", "limit": 2}).json()
+    assert saturated["mode"] == "semantic"
+    assert saturated["truncated"] is True
+    assert saturated["total"] == 1
+    assert len(saturated["items"]) == 1
+    assert "显示前 1 条" in saturated["notice"]
+    assert complete["truncated"] is False
+    assert complete["total"] == 1
+    assert "显示前" not in complete["notice"]
+
+
+def test_keyword_fallback_truncates_only_past_the_packed_page(tmp_path, monkeypatch):
+    from tests.test_tags import source
+
+    config, service, _ = video_fixture(tmp_path)
+    for work_id in ("2001", "2002", "2003"):
+        source(service, work_id, ["咖啡"], managed=True)
+    service.embeddings.provider_name = "hashing:test"
+    monkeypatch.setattr(service.embeddings, "signature", lambda: "test")
+    with local_client(create_app(config, service=service, start_watcher=False)) as client:
+        short = client.get("/api/library/search", params={"q": "资料 2001", "limit": 2}).json()
+        packed = client.get("/api/library/search", params={"q": "资料", "limit": 2}).json()
+    assert short["mode"] == "keyword"
+    assert short["truncated"] is False
+    assert len(short["items"]) == 1
+    assert short["total"] == 1
+    assert "显示前" not in short["notice"]
+    assert packed["mode"] == "keyword"
+    assert packed["truncated"] is True
+    assert packed["total"] > 2
+    assert len(packed["items"]) == 2
+    assert "显示前 2 条" in packed["notice"]
+
+
 def test_legacy_frames_have_only_verified_filename_timestamps(tmp_path):
     config, service, video = video_fixture(tmp_path)
     root = video.parent / "frames"

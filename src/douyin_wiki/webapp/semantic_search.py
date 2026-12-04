@@ -93,8 +93,9 @@ def register_semantic_search(app, core, catalog, item_payload, facets, read_tags
                         shown, mode, notice, evidence, truncated, total = pack(
                             ordered, "semantic", semantic_notice, evidence
                         )
-                        # A full page taken from a saturated candidate window is still a slice.
-                        if not truncated and len(found) >= limit * 3 and len(shown) == limit:
+                        # A saturated candidate window can still hide later unique entries
+                        # behind duplicate evidence, even when this page is not full.
+                        if not truncated and len(found) >= limit * 3:
                             truncated = True
                             notice = f"{semantic_notice} 显示前 {len(shown)} 条。"
                         return shown, mode, notice, evidence, truncated, total
