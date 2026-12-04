@@ -51,7 +51,21 @@ def next_scan_retry(attempt: int, now: datetime | None = None) -> str | None:
 
 
 def _slot(day: date, clock: str, zone: ZoneInfo) -> datetime:
-    return datetime.combine(day, time.fromisoformat(clock), zone).astimezone(UTC)
+    """UTC instant for a local clock. A spring-forward gap uses the next valid minute."""
+    clock_time = time.fromisoformat(clock)
+    naive = datetime.combine(day, clock_time)
+    utc = naive.replace(tzinfo=zone).astimezone(UTC)
+    back = utc.astimezone(zone)
+    if (back.date(), back.hour, back.minute) == (naive.date(), naive.hour, naive.minute):
+        return utc
+    probe = naive.replace(second=0, microsecond=0)
+    for _ in range(3 * 60):
+        probe += timedelta(minutes=1)
+        candidate_utc = probe.replace(tzinfo=zone).astimezone(UTC)
+        landed = candidate_utc.astimezone(zone)
+        if (landed.date(), landed.hour, landed.minute) == (probe.date(), probe.hour, probe.minute):
+            return candidate_utc
+    raise JobStateError(f"{day.isoformat()} {clock} 在时区 {zone.key} 中没有对应时刻。")
 
 
 class CreatorDailyReports:

@@ -709,6 +709,22 @@ def test_pause_then_later_clock_keeps_the_previous_cutoff(daily):
     assert row["next_run_at"] == datetime(2026, 11, 26, 10, tzinfo=UTC).isoformat()
 
 
+def test_skipped_dst_hour_uses_the_next_valid_minute():
+    from zoneinfo import ZoneInfo
+
+    spring = daily_reports._slot(date(2026, 3, 8), "02:30", ZoneInfo("America/New_York"))
+    local = spring.astimezone(ZoneInfo("America/New_York"))
+    assert (local.hour, local.minute) == (3, 0)
+    assert local.utcoffset() == timedelta(hours=-4)
+    shanghai = daily_reports._slot(date(2026, 3, 8), "02:30", ZoneInfo("Asia/Shanghai"))
+    shanghai_local = shanghai.astimezone(ZoneInfo("Asia/Shanghai"))
+    assert (shanghai_local.hour, shanghai_local.minute) == (2, 30)
+    fall = daily_reports._slot(date(2026, 11, 1), "01:30", ZoneInfo("America/New_York"))
+    fall_local = fall.astimezone(ZoneInfo("America/New_York"))
+    assert (fall_local.hour, fall_local.minute) == (1, 30)
+    assert fall_local.utcoffset() == timedelta(hours=-4)
+
+
 async def test_rescheduling_before_first_report_checks_previous_new_cutoff(daily):
     service, feeds, now = daily
     now[0] = CUTOFF + timedelta(hours=3)
