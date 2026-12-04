@@ -1,5 +1,7 @@
 """Search explanations, recovery, evidence navigation and batch quality warnings."""
 
+from urllib.parse import parse_qs, urlsplit
+
 import pytest
 from playwright.async_api import expect
 
@@ -63,6 +65,122 @@ async def test_command_search_distinguishes_wait_error_retry_and_empty():
         await expect(status).to_have_text("没有找到匹配的文章或命令。")
         await query.press("Escape")
         await expect(page.locator("#sidebar-search")).to_be_focused()
+
+
+def _record_fuzzy_queries(page):
+    queries = []
+
+    def remember(request):
+        parts = urlsplit(request.url)
+        if parts.path != "/api/library":
+            return
+        params = parse_qs(parts.query)
+        if params.get("fuzzy") == ["true"]:
+            queries.extend(params.get("q", []))
+
+    page.on("request", remember)
+    return queries
+
+
+async def test_late_command_close_does_not_cancel_a_reopened_search():
+    async with browser_fixture() as (page, _topics, _gates):
+        queries = _record_fuzzy_queries(page)
+        observed = await page.evaluate(
+            """async () => {
+              const command = document.querySelector("#command-dialog");
+              const shortcuts = document.querySelector("#shortcuts-dialog");
+              const input = document.querySelector("#command-input");
+              const seen = {commandOpenAtClose: null, shortcutsClosed: false};
+              const pending = new Set(["command-dialog", "shortcuts-dialog"]);
+              const bothClosed = new Promise((resolve) => {
+                const onClose = (event) => {
+                  if (!pending.delete(event.target.id)) return;
+                  if (event.target.id === "command-dialog") {
+                    seen.commandOpenAtClose = event.target.open;
+                  }
+                  if (event.target.id === "shortcuts-dialog") seen.shortcutsClosed = true;
+                  if (!pending.size) resolve();
+                };
+                command.addEventListener("close", onClose);
+                shortcuts.addEventListener("close", onClose);
+              });
+              await openCommandMenu();
+              input.value = ">快捷键";
+              input.dispatchEvent(new InputEvent("input", {bubbles: true}));
+              document.querySelector("[data-command-id='shortcuts']").click();
+              shortcuts.close();
+              await openCommandMenu();
+              input.value = ">对话";
+              input.dispatchEvent(new InputEvent("input", {bubbles: true}));
+              const scheduled = {
+                status: state.commandStatus,
+                token: state.commandSearch,
+                open: command.open,
+                shortcutsOpen: shortcuts.open,
+              };
+              await bothClosed;
+              return {
+                seen,
+                scheduled,
+                after: {
+                  status: state.commandStatus,
+                  token: state.commandSearch,
+                  open: command.open,
+                  shortcutsOpen: shortcuts.open,
+                },
+              };
+            }"""
+        )
+        assert observed["seen"]["commandOpenAtClose"] is True
+        assert observed["seen"]["shortcutsClosed"] is True
+        assert observed["scheduled"]["status"] == "loading"
+        assert observed["scheduled"]["open"] is True
+        assert observed["scheduled"]["shortcutsOpen"] is False
+        assert observed["after"] == observed["scheduled"]
+        await expect(page.locator("#command-status")).to_have_text("没有找到匹配的文章或命令。")
+        await expect(page.locator("#command-status")).to_have_attribute("data-state", "ready")
+        assert await page.locator("#command-dialog").evaluate("dialog => dialog.open")
+        assert not await page.locator("#shortcuts-dialog").evaluate("dialog => dialog.open")
+        assert queries == ["对话"]
+
+
+async def test_closing_command_palette_cancels_unsent_search():
+    async with browser_fixture() as (page, _topics, _gates):
+        queries = _record_fuzzy_queries(page)
+        observed = await page.evaluate(
+            """async () => {
+              const command = document.querySelector("#command-dialog");
+              const shortcuts = document.querySelector("#shortcuts-dialog");
+              await openCommandMenu();
+              const input = document.querySelector("#command-input");
+              input.value = "未发出检索";
+              input.dispatchEvent(new InputEvent("input", {bubbles: true}));
+              const before = {status: state.commandStatus, token: state.commandSearch};
+              const closed = new Promise((resolve) => {
+                command.addEventListener("close", () => resolve(command.open), {once: true});
+              });
+              input.dispatchEvent(new KeyboardEvent("keydown", {
+                key: "Escape", bubbles: true, cancelable: true,
+              }));
+              const openAtClose = await closed;
+              return {
+                before,
+                openAtClose,
+                shortcutsOpen: shortcuts.open,
+                open: command.open,
+                status: state.commandStatus,
+                token: state.commandSearch,
+              };
+            }"""
+        )
+        assert observed["before"] == {"status": "loading", "token": observed["token"] - 1}
+        assert observed["openAtClose"] is False
+        assert observed["shortcutsOpen"] is False
+        assert observed["open"] is False
+        assert observed["status"] == "idle"
+        await page.wait_for_timeout(400)
+        assert await page.evaluate("state.commandStatus") == "idle"
+        assert queries == []
 
 
 async def test_command_search_ignores_a_failed_older_query():

@@ -3295,6 +3295,8 @@ function bindEvents() {
   $("#inspiration-dialog").addEventListener("close", () => state.lastDialogTrigger?.focus());
   $("#command-input").addEventListener("input", () => { state.commandIndex = 0; scheduleCommandSearch(); });
   $("#command-dialog").addEventListener("close", () => {
+    // close is queued. Reopening the palette can happen first and owns the new search.
+    if ($("#command-dialog").open) return;
     window.clearTimeout(state.commandTimer);
     state.commandSearch++;
     state.commandStatus = "idle";
