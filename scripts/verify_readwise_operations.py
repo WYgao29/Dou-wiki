@@ -484,6 +484,7 @@ async def verify(*, output_dir: Path | None = None):
                     )
                 ) == {
                     "imports",
+                    "creator-reports",
                     "jobs",
                     "tags",
                     "topics",

@@ -33,7 +33,8 @@ def audit_tokens():
     assert spacing == ["1", "2", "3", "4", "6", "8", "12", "16"], spacing
     sizes = sorted(set(re.findall(r"(?<![-\w])font-size:\s*([^;]+)", css)))
     allowed = {f"var(--fs-{n})" for n in [12, 13, 14, 16, 20, 28, 40, "reading"]}
-    assert set(sizes) <= allowed | {".875em"}, sizes
+    # 18px is the documented wordmark size. inherit keeps report prose off --fs-13.
+    assert set(sizes) <= allowed | {".875em", "18px", "inherit"}, sizes
     radii = sorted(set(re.findall(r"(?<![-\w])border-radius:\s*([^;]+)", css)))
     allowed_radii = {"0", "50%", "inherit", "var(--radius)", "var(--radius-sm)", "var(--radius-lg)"}
     assert set(radii) <= allowed_radii, radii
