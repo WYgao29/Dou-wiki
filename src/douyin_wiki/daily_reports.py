@@ -113,23 +113,34 @@ class CreatorDailyReports:
                     if (old["daily_time"], old["timezone"]) == (clock, zone.key):
                         start, due = old["window_start"], old["next_run_at"]
                 if due is None:
-                    day = now.astimezone(zone).date()
+                    today = now.astimezone(zone).date()
                     last = conn.execute(
                         "SELECT day,window_end FROM creator_daily_reports ORDER BY day DESC LIMIT 1"
                     ).fetchone()
-                    if _slot(day, clock, zone) < now:
-                        day += timedelta(days=1)
+                    clock_passed = _slot(today, clock, zone) < now
+                    day = today + timedelta(days=1) if clock_passed else today
                     if last:
                         day = max(day, date.fromisoformat(last["day"]) + timedelta(days=1))
                     due = _slot(day, clock, zone).isoformat()
                     start = _slot(day - timedelta(days=1), clock, zone).isoformat()
                     if last:
                         # The next calendar day still starts at the previous cutoff, including
-                        # after a pause that only moves the clock later. Days skipped while
-                        # paused are not backfilled.
-                        successor = date.fromisoformat(last["day"]) + timedelta(days=1) == day
+                        # after a pause that only moves the clock later. The same join applies
+                        # when today is the day after the last report and the new clock has
+                        # already passed, so the next run lands one day further out. Days
+                        # skipped while paused are not backfilled.
+                        last_day = date.fromisoformat(last["day"])
+                        successor = last_day + timedelta(days=1) == day
+                        past_clock_on_successor_day = (
+                            clock_passed
+                            and today == last_day + timedelta(days=1)
+                            and day == today + timedelta(days=1)
+                        )
                         continuous = bool(old and old["window_start"] == last["window_end"])
-                        if continuous or (successor and last["window_end"] < due):
+                        if continuous or (
+                            (successor or past_clock_on_successor_day)
+                            and last["window_end"] < due
+                        ):
                             start = last["window_end"]
                         else:
                             start = max(start, last["window_end"])
