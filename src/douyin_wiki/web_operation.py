@@ -291,7 +291,7 @@ class WebOperationService:
                 "id": event.id,
                 "status": event.status.value,
                 "state_label": present_job(
-                    job.model_copy(update={"status": event.status}),
+                    job.model_copy(update={"status": event.status, "result": event.result}),
                     analysis_mode=self.analysis_mode,
                 )["state_label"],
                 "result": event.result,

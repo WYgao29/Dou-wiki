@@ -7,6 +7,7 @@ from douyin_wiki.models import (
     AuthCheckResult,
     CaptureOptions,
     CaptureRequest,
+    GatewayContext,
     InspirationInput,
     JobStatus,
     ReviewIssue,
@@ -391,6 +392,38 @@ def test_failed_child_is_actionable_and_live_photo_cannot_be_retried(tmp_path) -
         assert 'job.status === "failed" && job.stage === "done"' in jobs_js
         assert "已失败" in jobs_js
         assert "失败需处理" in jobs_js
+
+
+def test_timeline_event_label_uses_that_events_result(tmp_path) -> None:
+    config, service = _web_fixture(tmp_path)
+    job = service.database.create_job(
+        CaptureRequest(
+            share_text="https://www.douyin.com/video/timeline",
+            gateway_context=GatewayContext(gateway="test", conversation_id="timeline"),
+        ),
+        status=JobStatus.MONITORING,
+    )
+    service.database.update_job(
+        job.id,
+        status=JobStatus.COMPLETED_WITH_WARNINGS,
+        result={"warnings": ["字幕有缺口"], "child_status_counts": {"completed": 1}},
+        unlock=True,
+    )
+    service.database.update_job(
+        job.id,
+        result={
+            "warnings": ["字幕有缺口"],
+            "child_job_ids": ["child-missing"],
+            "child_status_counts": {"completed": 1, "failed": 1},
+        },
+        unlock=True,
+    )
+    app = create_app(config, service=service, start_watcher=False)
+    with local_client(app) as client:
+        detail = client.get(f"/api/jobs/{job.id}").json()
+    assert detail["state_label"] == "完成 · 有失败"
+    assert [event["state_label"] for event in detail["timeline"]] == ["完成 · 有提示"]
+    assert detail["timeline"][0]["result"]["child_status_counts"] == {"completed": 1}
 
 
 def test_job_source_filter_includes_daily_report_and_collection(tmp_path) -> None:
