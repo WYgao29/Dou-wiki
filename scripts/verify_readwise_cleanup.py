@@ -47,7 +47,13 @@ def audit_tokens():
     assert all(.95 <= float(value) <= 1 for value in re.findall(r"scale\(([\d.]+)\)", css))
     declared = set(re.findall(r"(--[\w-]+)\s*:", css))
     used = set(re.findall(r"var\((--[\w-]+)", css))
-    dynamic = {"--filter-popover-top", "--filter-popover-left", "--popover-origin"}
+    # Selects set --select-label-width from the measured label; it is not a theme token.
+    dynamic = {
+        "--filter-popover-top",
+        "--filter-popover-left",
+        "--popover-origin",
+        "--select-label-width",
+    }
     assert not used - declared - dynamic, used - declared - dynamic
     return {"css_bytes": len(css.encode()), "spacing": spacing, "font_sizes": sizes, "radii": radii}
 
