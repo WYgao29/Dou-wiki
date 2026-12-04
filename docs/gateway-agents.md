@@ -266,7 +266,7 @@ Web 左侧「工作 → 博主日报」显示订阅状态、下一次检查时�
 
 ## 合集选择式批量采集
 
-用户提交合集分享文案或 `/collection/{mix_id}` 链接时，调用 `capture_douyin_collection` 并传递原会话 `gateway_context`。清点不下载视频，短链即使继续导航到第一集也保留原合集范围。
+用户提交合集分享文案或 `/collection/{mix_id}` 链接时，调用 `capture_douyin_collection` 并传递原会话 `gateway_context`。清点不下载视频，短链即使继续导航到第一集也保留原合集范围。合集短链或尚未展开的短链返回 408、429 或 5xx 时，解析失败并保留 HTTP 状态，用户可以稍后重试。
 
 1. 等父任务进入 `needs_selection`，调用 `get_collection_inventory` 读取全部清单；不传 page/limit 时不会截成第一页。展示名称、读取是否完整、作品编号及实际数量。
 2. 根据已有范围调用 `set_collection_work_selection`，`decision` 为 selected 或 skipped，ordinals、work_ids、all_works 三选一。用户明确要求全部入库时使用 `all_works=true`；部分导入先跳过其他可导入作品。编号为本轮 ordinal，不一定等于集数。

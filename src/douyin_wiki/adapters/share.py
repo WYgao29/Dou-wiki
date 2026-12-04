@@ -218,6 +218,8 @@ class DouyinShareResolver:
                     extract_douyin_url(current)
                     try:
                         response = await client.get(current, follow_redirects=False)
+                        if response.status_code in {408, 429} or response.is_server_error:
+                            response.raise_for_status()
                     except httpx.HTTPError as exc:
                         raise InvalidShareTextError(
                             "无法解析抖音合集短链", details={"url": current, "cause": str(exc)}
@@ -274,6 +276,8 @@ class DouyinShareResolver:
                 current = extract_douyin_url(current)
                 try:
                     response = await client.get(current, follow_redirects=False)
+                    if response.status_code in {408, 429} or response.is_server_error:
+                        response.raise_for_status()
                 except httpx.HTTPError as exc:
                     raise InvalidShareTextError(
                         "无法解析抖音短链", details={"url": current, "cause": str(exc)}

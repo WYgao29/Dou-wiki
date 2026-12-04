@@ -260,6 +260,30 @@ async def test_collection_invalid_port_is_rejected_as_share_error() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [408, 429, 500, 503])
+async def test_collection_and_unexpanded_short_link_keep_transient_status(status_code: int) -> None:
+    from douyin_wiki.adapters.creator import transient_creator_network_error
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(status_code)
+
+    resolver = DouyinShareResolver(transport=httpx.MockTransport(handler))
+    url = "https://v.douyin.com/abc123/"
+    with pytest.raises(InvalidShareTextError, match="无法解析抖音合集短链") as collection:
+        await resolver.resolve_collection(url)
+    assert isinstance(collection.value.__cause__, httpx.HTTPStatusError)
+    assert collection.value.__cause__.response.status_code == status_code
+    with pytest.raises(InvalidShareTextError, match="无法解析抖音短链") as classified:
+        await resolver.classify_target(url)
+    assert isinstance(classified.value.__cause__, httpx.HTTPStatusError)
+    assert transient_creator_network_error(collection.value)
+    assert transient_creator_network_error(classified.value)
+    with pytest.raises(InvalidShareTextError, match="无法解析抖音短链") as resolved:
+        await resolver.resolve(url)
+    assert transient_creator_network_error(resolved.value)
+
+
+@pytest.mark.asyncio
 async def test_collection_short_link_network_error_is_reported_as_share_error() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ReadTimeout("timed out", request=request)

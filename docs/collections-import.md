@@ -16,7 +16,7 @@ Agent 通过 `capture_douyin_collection` 提交 `https://www.douyin.com/collecti
 
 选择使用本轮 `ordinal`、稳定 `work_ids` 或 `all_works`，三者只能选一种；界面展示的集数 `episode_label` 可能与 ordinal 不同。部分导入时先将其他可导入作品标为 skipped，再选择目标作品。
 
-`get_collection_inventory` 不传 page/limit 返回全部清单；显式分页时 limit 为 1–1000。`retry_collection_import` 在确认前重试失败、需要登录或不完整清点，确认后只重试失败子任务。当前版本不支持的 Live Photo 失败留在待处理，不进入这批重试。完整清单需要重新读取时由 Agent 创建新批次。
+`get_collection_inventory` 不传 page/limit 返回全部清单；显式分页时 limit 为 1–1000。`retry_collection_import` 在确认前重试失败、需要登录或不完整清点，确认后只重试失败子任务。当前版本不支持的 Live Photo 失败留在待处理，不进入这批重试。完整清单需要重新读取时由 Agent 创建新批次。合集短链返回 408、429 或 5xx 时解析失败并保留 HTTP 状态，用户可以稍后重试。
 
 `collection add / inventory / select / confirm / retry / list / show / history` CLI 已停用，保留合法旧参数识别并返回非零说明。Web `POST /api/collections/inventory` 直接返回 `410`；已有清单的 GET、选择、确认、取消及重试继续可用。
 
