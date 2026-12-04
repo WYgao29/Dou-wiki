@@ -418,6 +418,18 @@ class WebOperationService:
                 stats["running"] += 1
         return stats
 
+    def _default_list_action_count(self) -> int:
+        """Actionable jobs the default /jobs list shows.
+
+        The sidebar badge opens that list. Failed children stay out of it, while the
+        「需要本人操作」 filter still includes them via requires_user_action.
+        """
+        return sum(
+            parent_job_id(job) is None and job_needs_user(job)
+            for job in self.core.list_jobs(limit=None)
+            if not job.artifacts.get("user_deleted")
+        )
+
     def job_counts(self) -> dict[str, int]:
         counts = self.core.database.job_status_counts()
         running = sum(counts.get(status.value, 0) for status in RUNNING_STATUSES)
@@ -435,6 +447,7 @@ class WebOperationService:
         auth = await self.auth_status()
         counts = self.job_counts()
         counts["requires_user_action"] = self.list_jobs(requires_user_action=True, limit=1)["total"]
+        counts["requires_user_action_visible"] = self._default_list_action_count()
         recent_jobs = [
             job
             for job in self.core.list_jobs(limit=8)

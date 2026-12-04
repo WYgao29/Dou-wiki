@@ -302,12 +302,14 @@ function setLibraryError(error) {
   $("#result-count").textContent = "载入失败";
 }
 
-function renderTodoBanners(count) {
-  const total = Number(count) || 0;
+function renderTodoBanners(actionable, visible) {
+  const total = Number(actionable) || 0;
+  const badgeTotal = visible == null ? total : (Number(visible) || 0);
   let badge = $("#jobs-nav .nav-count");
   if (!badge) { badge = window.Douku.node("span", null, "nav-count"); $("#jobs-nav").append(badge); }
-  badge.textContent = String(total); badge.classList.toggle("hidden", total === 0);
-  badge.setAttribute("aria-label", `${total} 个任务需要处理`);
+  badge.textContent = String(badgeTotal);
+  badge.classList.toggle("hidden", badgeTotal === 0);
+  badge.setAttribute("aria-label", `${badgeTotal} 个任务需要处理`);
   for (const id of ["library-todo", "imports-todo"]) {
     const node = document.getElementById(id);
     if (!node) continue;
@@ -332,7 +334,10 @@ async function refreshAuthChannelBanners() {
   if (!targets.length) return;
   try {
     const data = await window.Douku.api("/api/overview");
-    renderTodoBanners(data.jobs?.requires_user_action);
+    renderTodoBanners(
+      data.jobs?.requires_user_action,
+      data.jobs?.requires_user_action_visible,
+    );
     const video = data.auth?.channels?.video;
     const alert = (data.alerts || []).find((item) =>
       item.code === "video_auth_unverified" || item.code === "video_auth"

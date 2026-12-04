@@ -346,7 +346,27 @@ def test_failed_child_is_actionable_and_live_photo_cannot_be_retried(tmp_path) -
         assert child.id in {item["id"] for item in failed["items"]}
         overview = client.get("/api/overview").json()
         assert overview["jobs"]["requires_user_action"] == 1
+        assert overview["jobs"]["requires_user_action_visible"] == 0
         assert overview["jobs"]["failed"] >= 1
+        own = service.database.create_job(
+            CaptureRequest(share_text="https://www.douyin.com/video/2"),
+            status=JobStatus.FAILED,
+        )
+        overview = client.get("/api/overview").json()
+        assert overview["jobs"]["requires_user_action"] == 2
+        assert overview["jobs"]["requires_user_action_visible"] == 1
+        default_ids = {item["id"] for item in client.get("/api/jobs").json()["items"]}
+        assert own.id in default_ids
+        assert child.id not in default_ids
+        waiting_ids = {
+            item["id"]
+            for item in client.get("/api/jobs", params={"requires_user_action": True}).json()[
+                "items"
+            ]
+        }
+        assert {own.id, child.id} <= waiting_ids
+        app_js = client.get(f"/static/app.js?v={WEB_VERSION}").text
+        assert "requires_user_action_visible" in app_js
         detail = client.get(f"/api/jobs/{child.id}").json()
         assert detail["retryable"] is False
         assert detail["next_action"] is None
