@@ -22,6 +22,7 @@ const state = {
   focusedEntryId: "",
   lastOpenedEntryId: "",
   libraryScrollTop: 0,
+  restoreLibraryScroll: null,
   readerRequestId: 0,
   navigationRequestId: 0,
   libraryNavigationId: 0,
@@ -169,6 +170,24 @@ function writeStateToURL(mode = "replace") {
   const method = mode === "push" ? "pushState" : "replaceState";
   history[method]({}, "", currentLibraryURL());
 }
+
+function rememberLibraryScroll() {
+  if (state.panelPage !== "library") return;
+  const top = $("#main-content").scrollTop;
+  state.libraryScrollTop = top;
+  const current = history.state && typeof history.state === "object" ? history.state : {};
+  history.replaceState({...current, libraryScrollTop: top}, "");
+}
+
+function applyHistoryLibraryScroll() {
+  const saved = history.state?.libraryScrollTop;
+  if (typeof saved !== "number") return;
+  state.libraryScrollTop = saved;
+  state.restoreLibraryScroll = saved;
+  $("#main-content").scrollTop = saved;
+}
+
+window.Douku.rememberLibraryScroll = rememberLibraryScroll;
 
 function toast(message) {
   window.Douku.toast(message);
@@ -451,6 +470,10 @@ async function loadLibrary({showLoading = !state.libraryLoaded} = {}) {
     refreshAuthChannelBanners();
     renderFilters();
     renderLibrary();
+    if (typeof state.restoreLibraryScroll === "number" && state.panelPage === "library") {
+      $("#main-content").scrollTop = state.restoreLibraryScroll;
+      state.restoreLibraryScroll = null;
+    }
     fillInspirationTargets();
   } catch (error) {
     if (isCurrent()) setLibraryError(error);
@@ -1313,6 +1336,7 @@ function renderTopicsList() {
 }
 
 async function showTopics(push = true) {
+  if (push) rememberLibraryScroll();
   beginNavigation();
   state.currentEntry = "";
   state.currentArticleItem = null;
@@ -1517,6 +1541,7 @@ function openTrashBatchDialog(kind) {
 }
 
 async function showTrash(push = true) {
+  if (push) rememberLibraryScroll();
   beginNavigation();
   state.currentEntry = "";
   state.currentArticleItem = null;
@@ -1725,6 +1750,7 @@ function renderTopicData(value) {
 }
 
 async function openTopic(topicId, push = true, {sourceFocus = ""} = {}) {
+  if (push) rememberLibraryScroll();
   const navigationId = beginNavigation();
   const preserve = !push && state.currentTopic === topicId;
   const savedScroll = preserve ? $("#main-content").scrollTop : 0;
@@ -1842,6 +1868,7 @@ function makeArticleHeader(item) {
       const button = window.Douku.node("button", tag, "info-tag");
       button.type = "button";
       button.addEventListener("click", () => {
+        rememberLibraryScroll();
         state.tags = [tag]; showLibrary(false); renderFilters(); writeStateToURL("push");
       });
       tags.append(button);
@@ -2289,7 +2316,7 @@ async function openArticle(entryId, push = true, transitionSource = null, citati
   const animateNavigation = push && window.Douku.motionAllowed();
   beginNavigation();
   const root = $("#article-content");
-  if (state.panelPage === "library") state.libraryScrollTop = $("#main-content").scrollTop;
+  rememberLibraryScroll();
   const preserveReading = !push && state.panelPage === "article" && state.currentEntry === entryId && state.currentArticleItem;
   const requestId = ++state.readerRequestId;
   state.pendingArticleRequest = requestId;
@@ -2511,7 +2538,10 @@ function renderInfoPanel(item, {context = "library"} = {}) {
   const author = window.Douku.node("dd");
   const authorButton = window.Douku.node("button", item.author || "未知作者", "info-filter-link");
   authorButton.type = "button"; authorButton.disabled = !item.author;
-  authorButton.addEventListener("click", () => { state.authors = [item.author]; showLibrary(false); renderFilters(); writeStateToURL("push"); });
+  authorButton.addEventListener("click", () => {
+    rememberLibraryScroll();
+    state.authors = [item.author]; showLibrary(false); renderFilters(); writeStateToURL("push");
+  });
   author.append(authorButton); addDetail("博主", author);
   addDetail("类型", `${item.content_type_label || "其他"} · ${sourceLabel(item)}`);
   addDetail("发布", item.published_display || formatDate(item.published_at));
@@ -2519,7 +2549,10 @@ function renderInfoPanel(item, {context = "library"} = {}) {
   const tags = window.Douku.node("dd", null, "info-tags");
   (item.tags || []).forEach((tag) => {
     const button = window.Douku.node("button", tag, "info-tag"); button.type = "button";
-    button.addEventListener("click", () => { state.tags = [tag]; showLibrary(false); renderFilters(); writeStateToURL("push"); }); tags.append(button);
+    button.addEventListener("click", () => {
+      rememberLibraryScroll();
+      state.tags = [tag]; showLibrary(false); renderFilters(); writeStateToURL("push");
+    }); tags.append(button);
   });
   if (!tags.childNodes.length) tags.textContent = "—";
   addDetail("标签", tags);
@@ -3130,6 +3163,7 @@ function bindEvents() {
   const header = $("#jobs-view .view-header");
   if (filters && header) header.insertBefore(filters, $("#jobs-view .view-header-right"));
   $$(".nav-item[data-section]").forEach((node) => node.addEventListener("click", () => {
+    rememberLibraryScroll();
     state.section = node.dataset.section;
     state.authors = [];
     state.types = [];
@@ -3187,6 +3221,7 @@ function bindEvents() {
     const path = node.getAttribute("data-route") || node.getAttribute("href");
     if (!path || !path.startsWith("/")) return;
     event.preventDefault();
+    rememberLibraryScroll();
     window.Douku?.navigate(path);
   }));
   $$("[data-back='library']").forEach((node) => node.addEventListener("click", () => showLibrary()));
@@ -3243,6 +3278,7 @@ function bindEvents() {
   });
   $("#author-filter-search").addEventListener("input", renderFilters);
   $$("[data-source]").forEach((button) => button.addEventListener("click", () => {
+    rememberLibraryScroll();
     state.sources = button.dataset.source ? [button.dataset.source] : [];
     renderFilters(); renderLibrary(); writeStateToURL("push");
   }));
@@ -3394,6 +3430,7 @@ function bindEvents() {
       readStateFromURL();
       $("#search-input").value = state.query;
       showLibrary(false);
+      applyHistoryLibraryScroll();
       loadLibrary({showLoading: false});
     }
   });

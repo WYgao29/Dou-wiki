@@ -213,6 +213,7 @@
     || Douku.isOperationPath(path)
   );
   Douku.navigate = (path, push = true) => {
+    if (push) Douku.rememberLibraryScroll?.();
     if (push) history.pushState({}, "", path);
     const routePath = String(path).split("?")[0];
     window.dispatchEvent(new CustomEvent("douku:route", {detail: {path: routePath}}));

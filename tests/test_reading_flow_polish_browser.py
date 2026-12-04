@@ -245,3 +245,65 @@ async def test_indexed_summary_jumps_to_the_rendered_summary():
         summary = page.locator(".article-body p.is-search-evidence")
         await expect(summary).to_have_text("这是一条本地资料。")
         await expect(summary).to_be_focused()
+
+
+def _tall_library(config, _service):
+    root = config.vault_path / "wiki" / "sources"
+    for index in range(40):
+        (root / f"滚动资料_{index:02d}.md").write_text(
+            "---\n"
+            f"type: source\nvideo_id: 'scroll-{index}'\n"
+            f"title: 滚动资料 {index:02d}\nstatus: 正常\n"
+            "captured: '2020-01-01T00:00:00+08:00'\n"
+            "---\n"
+            f"# 滚动资料 {index:02d}\n\n用来把资料列表撑高。\n",
+            encoding="utf-8",
+        )
+
+
+async def test_browser_back_and_forward_restore_library_scroll():
+    async with browser_fixture(prepare=_tall_library) as (page, _topics, _gates):
+        await page.set_viewport_size({"width": 1440, "height": 640})
+        main = page.locator("#main-content")
+        await page.wait_for_function(
+            "() => document.querySelector('#main-content').scrollHeight > 2000"
+        )
+        await main.evaluate("node => { node.scrollTop = 480 }")
+
+        async def assert_restored():
+            await page.locator("#library-view:not(.hidden)").wait_for()
+            await page.wait_for_function(
+                "() => state.libraryLoaded && state.pendingLibraryScope === null"
+            )
+            assert abs(await main.evaluate("node => node.scrollTop") - 480) <= 1
+
+        await page.locator(".nav-item[data-section='recent']").click()
+        await page.wait_for_function("() => location.search.includes('section=recent')")
+        assert await main.evaluate("node => node.scrollTop") == 0
+        await page.go_back()
+        await page.wait_for_function("() => !location.search.includes('section=recent')")
+        await assert_restored()
+        await page.go_forward()
+        await page.wait_for_function("() => location.search.includes('section=recent')")
+        assert await main.evaluate("node => node.scrollTop") == 0
+        await page.go_back()
+        await page.wait_for_function("() => !location.search.includes('section=recent')")
+        await assert_restored()
+
+        await page.locator("#jobs-nav").click()
+        await page.locator("#jobs-view:not(.hidden)").wait_for()
+        await page.go_back()
+        await assert_restored()
+
+        await page.evaluate(
+            """() => document.querySelector(
+              "#library-results [data-entry-id='dy-123'] [data-entry-action='open']"
+            ).click()"""
+        )
+        await page.locator("#article-content .article-body").wait_for()
+        await page.go_back()
+        await assert_restored()
+        await page.go_forward()
+        await page.locator("#article-content .article-body").wait_for()
+        await page.go_back()
+        await assert_restored()
