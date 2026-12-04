@@ -172,6 +172,7 @@ class FavoritesService:
                 "can_retry": bool(
                     child
                     and child.status == JobStatus.FAILED
+                    and child.error_code != "live_photo_unsupported"
                     and not child.artifacts.get("user_deleted")
                     and row["selected"]
                     and can_import

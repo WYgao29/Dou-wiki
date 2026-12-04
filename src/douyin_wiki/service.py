@@ -349,6 +349,8 @@ class DouyinWikiService(
         job = self.database.get_job(job_id)
         if job.artifacts.get("user_deleted"):
             raise JobStateError("任务已删除")
+        if job.error_code == "live_photo_unsupported":
+            raise JobStateError("当前版本不支持 Live Photo，重试不会得到动态内容。")
         if can_retry_partial_scan(job) or (
             job.artifacts.get("creator_action") == "daily_report"
             and job.status == JobStatus.NEEDS_AUTH

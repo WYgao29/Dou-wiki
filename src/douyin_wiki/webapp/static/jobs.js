@@ -72,7 +72,12 @@
 
   function completionLine(job) {
     const warnings = Array.isArray(job.result?.warnings) ? job.result.warnings.filter(Boolean) : [];
-    if (job.status === "completed_with_warnings" && !warnings.length && (job.child_job_ids || []).length) {
+    const counts = job.result?.child_status_counts || {};
+    const failedChildren = Number(counts.failed || 0);
+    if (job.status === "completed_with_warnings" && failedChildren > 0) {
+      return `有 ${failedChildren} 个子任务失败，打开后可以查看。`;
+    }
+    if (job.status === "completed_with_warnings" && !warnings.length && Number(counts.completed_with_warnings || 0) > 0) {
       return "有提示在子任务里，打开后可以查看。";
     }
     if (job.status === "completed_with_warnings" && warnings.length) {
@@ -111,7 +116,9 @@
   function attentionGroup(job) {
     if (job.status === "awaiting_agent_analysis") return "agent";
     if (job.requires_user_action && job.status === "needs_selection") return "select";
-    if (job.requires_user_action && job.status === "failed") return "failed";
+    if (job.requires_user_action && job.status === "failed") {
+      return job.retryable === false ? "unsupported" : "failed";
+    }
     if (job.requires_user_action) return "attention";
     return "rest";
   }
@@ -320,7 +327,8 @@
       root.replaceChildren(D.emptyState("没有符合条件的任务", "提交导入后，任务会出现在这里。", null, null, "list-checks"));
       return;
     }
-    const items = [...data.items].sort((a, b) => attentionRank(a) - attentionRank(b));
+    const items = [...data.items].sort((a, b) => attentionRank(a) - attentionRank(b)
+      || attentionGroup(a).localeCompare(attentionGroup(b)));
     const groups = [];
     for (const job of items) {
       const key = attentionGroup(job);
@@ -332,6 +340,7 @@
       select: "待选择作品",
       attention: "需要本人操作",
       failed: "失败可重试",
+      unsupported: "失败需处理",
       agent: "等待 Agent",
       rest: "其他任务",
     };
@@ -411,11 +420,13 @@
           ? "正在读取收藏清单 · 已读 " + (job.batch?.summary?.discovered || 0) + " 件"
         : job.status === "needs_selection"
         ? `阶段 ${job.stage_label} · 等待你`
+        : job.status === "failed" && job.stage === "done"
+        ? "已失败"
         : `阶段 ${job.stage_label} · 进度 ${Math.round((job.progress || 0) * 100)}%`
     );
     progress.className = "job-progress-copy";
     const track = D.node("div", null, "progress-track");
-    track.hidden = job.status === "cancelled";
+    track.hidden = job.status === "cancelled" || (job.status === "failed" && job.stage === "done");
     track.classList.toggle("is-indeterminate", job.kind === "favorites_import" && ["queued", "inventorying"].includes(job.status));
     const fill = D.node("span"); fill.style.width = `${Math.min(100, Math.max(0, job.progress * 100))}%`; track.append(fill);
     const modelProgress = D.node("p", "", "hint-copy");

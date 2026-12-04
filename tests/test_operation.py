@@ -15,6 +15,7 @@ from douyin_wiki.operation import (
     next_action_for,
     present_job,
     requires_user_action,
+    retryable,
     sanitize_public_payload,
     stage_for_status,
     worker_is_fresh,
@@ -177,6 +178,26 @@ def test_display_title_strips_hashtags_before_truncation() -> None:
         request=CaptureRequest(share_text="#ai新星计划\n春季穿搭 #ootd\nhttps://v.douyin.com/abc/"),
     )
     assert job_display_title(caption) == "单条采集 · 春季穿搭"
+
+
+def test_live_photo_failure_stays_actionable_without_a_retry() -> None:
+    job = _job(
+        JobStatus.FAILED,
+        progress=0.15,
+        error_code="live_photo_unsupported",
+        error_message="检测到 Live Photo，当前版本暂不支持动态内容",
+    )
+    assert requires_user_action(job) is True
+    assert retryable(job) is False
+    assert next_action_for(job, analysis_mode="gateway") is None
+    presented = present_job(job, analysis_mode="gateway")
+    assert presented["stage"] == "done"
+    assert presented["stage_label"] == "完成"
+    assert presented["retryable"] is False
+    assert presented["progress"] == 0.15
+    ordinary = _job(JobStatus.FAILED, error_message="模拟失败")
+    assert retryable(ordinary) is True
+    assert next_action_for(ordinary, analysis_mode="gateway")["label"] == "重试失败任务"
 
 
 def test_dismissed_failure_is_not_waiting_on_the_user() -> None:

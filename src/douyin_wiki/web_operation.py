@@ -246,7 +246,10 @@ class WebOperationService:
         jobs = [
             job for job in self.core.list_jobs(limit=None) if not job.artifacts.get("user_deleted")
         ]
-        if parents_only:
+        # Failed children and anything waiting on the user stay visible. The default
+        # list still shows only parent rows.
+        hide_children = parents_only and requires_user_action is not True and status != "failed"
+        if hide_children:
             jobs = [job for job in jobs if parent_job_id(job) is None]
         if kind:
             jobs = [job for job in jobs if job.kind == kind]

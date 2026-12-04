@@ -304,6 +304,66 @@ def test_job_center_lists_parents_with_names_and_can_dismiss_failures(tmp_path) 
     assert "已忽略" in scripts["jobs.js"]
 
 
+def test_failed_child_is_actionable_and_live_photo_cannot_be_retried(tmp_path) -> None:
+    config, service = _web_fixture(tmp_path)
+    parent = service.database.create_job(
+        CaptureRequest(share_text="https://www.douyin.com/user/batch"),
+        kind="creator_import",
+        status=JobStatus.COMPLETED_WITH_WARNINGS,
+        progress=1,
+    )
+    child = service.database.create_job(
+        CaptureRequest(share_text="https://www.douyin.com/video/1"),
+        status=JobStatus.FAILED,
+        progress=0.15,
+        artifacts={"creator_context": {"parent_job_id": parent.id, "id": "c1", "work_id": "w1"}},
+    )
+    service.database.update_job(
+        child.id,
+        error_code="live_photo_unsupported",
+        error_message="检测到 Live Photo，当前版本暂不支持动态内容",
+        unlock=True,
+    )
+    service.database.update_job(
+        parent.id,
+        result={
+            "warnings": [],
+            "child_job_ids": [child.id],
+            "child_status_counts": {"completed": 39, "failed": 1},
+            "creator_name": "咕咕",
+        },
+        unlock=True,
+    )
+    app = create_app(config, service=service, start_watcher=False)
+    with local_client(app) as client:
+        listing = client.get("/api/jobs").json()
+        ids = {item["id"] for item in listing["items"]}
+        assert parent.id in ids
+        assert child.id not in ids
+        waiting = client.get("/api/jobs", params={"requires_user_action": True}).json()
+        assert {item["id"] for item in waiting["items"]} == {child.id}
+        failed = client.get("/api/jobs", params={"status": "failed"}).json()
+        assert child.id in {item["id"] for item in failed["items"]}
+        overview = client.get("/api/overview").json()
+        assert overview["jobs"]["requires_user_action"] == 1
+        assert overview["jobs"]["failed"] >= 1
+        detail = client.get(f"/api/jobs/{child.id}").json()
+        assert detail["retryable"] is False
+        assert detail["next_action"] is None
+        assert detail["stage"] == "done"
+        assert detail["stage_label"] == "完成"
+        assert detail["progress"] == 0.15
+        assert detail["requires_user_action"] is True
+        rejected = client.post(f"/api/jobs/{child.id}/retry")
+        assert rejected.status_code == 409
+        assert "Live Photo" in rejected.json()["detail"]
+        jobs_js = client.get(f"/static/jobs.js?v={WEB_VERSION}").text
+        assert "有 ${failedChildren} 个子任务失败" in jobs_js
+        assert 'job.status === "failed" && job.stage === "done"' in jobs_js
+        assert "已失败" in jobs_js
+        assert "失败需处理" in jobs_js
+
+
 def test_video_probe_url_uses_library_work_not_creator_profile(tmp_path) -> None:
     from douyin_wiki.web_operation import WebOperationService, _probe_work_url
 

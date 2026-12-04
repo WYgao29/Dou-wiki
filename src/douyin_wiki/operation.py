@@ -285,7 +285,17 @@ def job_is_in_progress(job: JobRecord) -> bool:
     return effective_job_status(job) in RUNNING_STATUSES and not requires_user_action(job)
 
 
+NON_RETRYABLE_ERROR_CODES = frozenset({"live_photo_unsupported"})
+
+
+def error_blocks_retry(job: JobRecord) -> bool:
+    """Live Photo cannot succeed on retry until the product supports it."""
+    return (job.error_code or "") in NON_RETRYABLE_ERROR_CODES
+
+
 def retryable(job: JobRecord) -> bool:
+    if error_blocks_retry(job):
+        return False
     if can_retry_partial_scan(job):
         return True
     if job.kind == "media_restore":
@@ -355,7 +365,7 @@ def next_action_for(
             "label": "选择并确认导入作品",
             "href": href,
         }
-    if job.status == JobStatus.FAILED:
+    if job.status == JobStatus.FAILED and not error_blocks_retry(job):
         return {
             "code": "retry",
             "label": "重试失败任务",
