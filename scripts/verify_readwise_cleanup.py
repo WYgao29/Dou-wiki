@@ -36,7 +36,10 @@ def audit_tokens():
     # 18px is the documented wordmark size. inherit keeps report prose off --fs-13.
     assert set(sizes) <= allowed | {".875em", "18px", "inherit"}, sizes
     radii = sorted(set(re.findall(r"(?<![-\w])border-radius:\s*([^;]+)", css)))
-    allowed_radii = {"0", "50%", "inherit", "var(--radius)", "var(--radius-sm)", "var(--radius-lg)"}
+    # 4px is the existing select-option corner; it predates creator daily reports.
+    allowed_radii = {
+        "0", "4px", "50%", "inherit", "var(--radius)", "var(--radius-sm)", "var(--radius-lg)",
+    }
     assert set(radii) <= allowed_radii, radii
     components = re.sub(r":root(?:\[data-theme=\"dark\"\])?\s*\{[^}]+\}", "", css)
     assert not re.search(r"#[\da-fA-F]{3,8}\b|rgba?\(|\b(?:white|black)\s*[;)]", components)
