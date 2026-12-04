@@ -110,7 +110,12 @@ class CreatorDailyReports:
                     due = _slot(day, clock, zone).isoformat()
                     start = _slot(day - timedelta(days=1), clock, zone).isoformat()
                     if last:
-                        if old and old["window_start"] == last["window_end"]:
+                        # The next calendar day still starts at the previous cutoff, including
+                        # after a pause that only moves the clock later. Days skipped while
+                        # paused are not backfilled.
+                        successor = date.fromisoformat(last["day"]) + timedelta(days=1) == day
+                        continuous = bool(old and old["window_start"] == last["window_end"])
+                        if continuous or (successor and last["window_end"] < due):
                             start = last["window_end"]
                         else:
                             start = max(start, last["window_end"])

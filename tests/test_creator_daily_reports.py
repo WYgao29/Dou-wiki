@@ -681,6 +681,34 @@ async def test_automatic_selection_leaves_manual_skip_intact(daily):
     assert service.confirm_creator_import(manual.id).result["child_job_ids"] == []
 
 
+def test_pause_then_later_clock_keeps_the_previous_cutoff(daily):
+    service, _, now = daily
+    reports = service.daily_reports
+    now[0] = datetime(2026, 11, 25, 0, tzinfo=UTC)
+    reports.configure([ALICE], "09:00")
+    window_end = datetime(2026, 11, 25, 1, tzinfo=UTC)
+    with service.database.connect() as conn:
+        conn.execute(
+            "INSERT INTO creator_daily_reports"
+            "(day,window_start,window_end,timezone,status,dirty) VALUES (?,?,?,?, 'completed', 0)",
+            (
+                "2026-11-25",
+                (window_end - timedelta(days=1)).isoformat(),
+                window_end.isoformat(),
+                "Asia/Shanghai",
+            ),
+        )
+    now[0] = datetime(2026, 11, 25, 3, tzinfo=UTC)
+    assert not reports.configure([])["enabled"]
+    reports.configure([ALICE], "18:00")
+    with service.database.connect() as conn:
+        row = conn.execute(
+            "SELECT window_start, next_run_at FROM creator_daily_schedule"
+        ).fetchone()
+    assert row["window_start"] == window_end.isoformat()
+    assert row["next_run_at"] == datetime(2026, 11, 26, 10, tzinfo=UTC).isoformat()
+
+
 async def test_rescheduling_before_first_report_checks_previous_new_cutoff(daily):
     service, feeds, now = daily
     now[0] = CUTOFF + timedelta(hours=3)
