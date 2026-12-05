@@ -95,6 +95,36 @@ def test_expired_video_retains_only_snapshotted_frames(tmp_path, monkeypatch, ke
     assert service.database.get_entry(entry.id).media_status == "removed"
 
 
+def test_recent_search_skips_notes_without_captured_time(tmp_path):
+    config, service, _ = video_fixture(tmp_path)
+    undated = config.vault_path / "wiki" / "sources" / "无日期_7123456789012345.md"
+    undated.write_text(
+        "---\ntype: source\ntitle: 无采集时间\n---\n# 无采集时间\n\n自然采光让房间更亮。\n",
+        encoding="utf-8",
+    )
+    captured = utc_now().astimezone().isoformat()
+    recent = config.vault_path / "wiki" / "sources" / "近日_7123456789012346.md"
+    recent.write_text(
+        "---\n"
+        "type: source\n"
+        "title: 近日资料\n"
+        f"captured: '{captured}'\n"
+        "---\n# 近日资料\n\n自然采光让房间更亮。\n",
+        encoding="utf-8",
+    )
+    with local_client(create_app(config, service=service, start_watcher=False)) as client:
+        recent_page = client.get(
+            "/api/library/search", params={"q": "自然采光", "section": "recent"}
+        )
+        assert recent_page.status_code == 200
+        recent_ids = [item["entry_id"] for item in recent_page.json()["items"]]
+        assert "dy-7123456789012345" not in recent_ids
+        assert recent_ids == ["dy-7123456789012346"]
+        everything = client.get("/api/library/search", params={"q": "自然采光", "section": "all"})
+    assert everything.status_code == 200
+    assert "dy-7123456789012345" in [item["entry_id"] for item in everything.json()["items"]]
+
+
 def test_semantic_search_unavailable_returns_keyword_results_with_notice(tmp_path):
     config, service, _ = video_fixture(tmp_path)
     with local_client(create_app(config, service=service, start_watcher=False)) as client:

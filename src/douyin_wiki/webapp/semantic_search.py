@@ -38,7 +38,13 @@ def register_semantic_search(app, core, catalog, item_payload, facets, read_tags
             and (not inspiration_only or item.inspirations)
             and (section != "favorite" or item.favorite)
             and (section != "inspiration" or item.inspirations)
-            and (section != "recent" or item.captured_at >= utc_now() - timedelta(days=7))
+            and (
+                section != "recent"
+                or (
+                    item.captured_at is not None
+                    and item.captured_at >= utc_now() - timedelta(days=7)
+                )
+            )
         ]
         try:
             if favorites_job:
