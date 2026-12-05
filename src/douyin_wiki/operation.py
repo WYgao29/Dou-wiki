@@ -414,6 +414,41 @@ def next_action_for(
     return None
 
 
+_NOT_CREATOR_HOME_MARKERS = (
+    "请粘贴抖音博主主页链接",
+    "这个链接不是博主主页",
+    "分享文本中没有找到有效的抖音链接",
+    "请提供博主主页或完整的抖音分享短链",
+)
+_CREATOR_LINK_NEXT_STEP = "下一步：换一条博主主页链接，或到「导入博主」重新粘贴。"
+_TRANSIENT_NETWORK_MARKERS = (
+    "timeout",
+    "timed out",
+    "timed_out",
+    "connection",
+    "network",
+    "网络",
+    "连接",
+    "超时",
+    "err_internet_disconnected",
+    "err_name_not_resolved",
+    "err_http2_protocol_error",
+)
+
+
+def _creator_import_failure_message(job: JobRecord) -> str:
+    reason = job.error_message or "任务失败，可在确认原因后重试。"
+    if any(marker in reason for marker in _NOT_CREATOR_HOME_MARKERS):
+        return f"{reason} {_CREATOR_LINK_NEXT_STEP}"
+    lowered = reason.lower()
+    can_retry = job.error_code in {"invalid_share_text", "creator_scan_network"} or any(
+        marker in lowered for marker in _TRANSIENT_NETWORK_MARKERS
+    )
+    if can_retry and "重试" not in reason:
+        return f"{reason} 可以重试。"
+    return reason
+
+
 def message_for_user(
     job: JobRecord,
     *,
@@ -426,8 +461,7 @@ def message_for_user(
     if job.artifacts.get("creator_action") == "daily_report" and job.status == JobStatus.FAILED:
         return job.error_message or "本期主页检查失败。"
     if job.status == JobStatus.FAILED and job.kind == "creator_import":
-        reason = job.error_message or "任务失败，可在确认原因后重试。"
-        return f"{reason} 下一步：换一条博主主页链接，或到「导入博主」重新粘贴。"
+        return _creator_import_failure_message(job)
     if job.error_message and job.status in {JobStatus.FAILED, JobStatus.NEEDS_AUTH}:
         return job.error_message
     if job.status == JobStatus.NEEDS_AUTH:

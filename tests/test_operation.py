@@ -279,8 +279,91 @@ def test_failed_children_relabel_the_parent_without_changing_status() -> None:
 
 
 def test_failed_creator_message_names_the_next_step() -> None:
-    job = _job(JobStatus.FAILED, kind="creator_import", error_message="无法解析")
+    job = _job(
+        JobStatus.FAILED,
+        kind="creator_import",
+        error_code="invalid_share_text",
+        error_message="请粘贴抖音博主主页链接；这个链接不是博主主页",
+    )
     message = message_for_user(job, analysis_mode="provider")
-    assert message.startswith("无法解析")
+    assert message.startswith("请粘贴抖音博主主页链接")
     assert "导入博主" in message
     assert "重新粘贴" in message
+
+
+def test_creator_import_failure_copy_matches_the_retry_action() -> None:
+    short_link = _job(
+        JobStatus.FAILED,
+        kind="creator_import",
+        error_code="invalid_share_text",
+        error_message="无法解析抖音短链",
+    )
+    message = message_for_user(short_link, analysis_mode="gateway")
+    assert message == "无法解析抖音短链 可以重试。"
+    assert "换一条博主主页链接" not in message
+    assert next_action_for(short_link, analysis_mode="gateway")["code"] == "retry"
+
+    daily = _job(
+        JobStatus.FAILED,
+        kind="creator_import",
+        error_code="invalid_share_text",
+        error_message="无法解析抖音短链",
+        artifacts={"creator_action": "daily_report"},
+    )
+    assert message_for_user(daily, analysis_mode="gateway") == "无法解析抖音短链"
+
+    for text in (
+        "请粘贴抖音博主主页链接；这个链接不是博主主页",
+        "请粘贴抖音博主主页链接，或 v.douyin.com 短链",
+        "分享文本中没有找到有效的抖音链接",
+    ):
+        wrong = _job(
+            JobStatus.FAILED,
+            kind="creator_import",
+            error_code="invalid_share_text",
+            error_message=text,
+        )
+        assert message_for_user(wrong, analysis_mode="gateway") == (
+            f"{text} 下一步：换一条博主主页链接，或到「导入博主」重新粘贴。"
+        )
+
+    network = _job(
+        JobStatus.FAILED,
+        kind="creator_import",
+        error_code="internal_error",
+        error_message="ConnectTimeout: timed out",
+    )
+    assert (
+        message_for_user(network, analysis_mode="gateway")
+        == "ConnectTimeout: timed out 可以重试。"
+    )
+
+    scan = _job(
+        JobStatus.FAILED,
+        kind="creator_import",
+        error_code="creator_scan_network",
+        error_message="读取博主主页时网络连接中断",
+    )
+    assert (
+        message_for_user(scan, analysis_mode="gateway")
+        == "读取博主主页时网络连接中断 可以重试。"
+    )
+
+    unavailable = _job(
+        JobStatus.FAILED,
+        kind="creator_import",
+        error_code="video_unavailable",
+        error_message="无法从该作品识别稳定的博主主页",
+    )
+    assert (
+        message_for_user(unavailable, analysis_mode="gateway")
+        == "无法从该作品识别稳定的博主主页"
+    )
+
+    other = _job(
+        JobStatus.FAILED,
+        kind="creator_import",
+        error_code="internal_error",
+        error_message="数据库写入失败",
+    )
+    assert message_for_user(other, analysis_mode="gateway") == "数据库写入失败"
