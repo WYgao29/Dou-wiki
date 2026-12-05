@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -472,3 +473,99 @@ async def test_direct_capture_of_known_creator_uses_creator_folder(creator_servi
     assert not (service.config.vault_path / "raw" / "assets" / work_id).exists()
     work = service.database.get_creator_work(creator.id, work_id)
     assert work.decision == CreatorWorkDecision.IMPORTED
+
+
+@pytest.mark.asyncio
+async def test_late_creator_selection_keeps_confirmed_child_jobs(
+    creator_service, monkeypatch
+) -> None:
+    """A selection that overlaps confirmation must not erase the parent's child jobs."""
+    from douyin_wiki.errors import JobStateError
+    from douyin_wiki.web_operation import WebOperationService
+    from douyin_wiki.webapp.app import create_app
+    from tests.support.web import local_client
+
+    service, _, _ = creator_service
+    parent = service.capture_douyin_creator("https://www.douyin.com/user/example-sec-uid")
+    await service.process_claimed_job(service.database.claim_next_job())
+    service.set_creator_work_selection(parent.id, CreatorWorkDecision.SELECTED, ordinals=[1, 2])
+    second_id = service.get_creator_inventory(parent.id)["items"][1]["work"]["work_id"]
+
+    entered = threading.Event()
+    release = threading.Event()
+    original_update = service.database.update_job
+    selection_thread = {}
+
+    def update_job(job_id, **kwargs):
+        result = kwargs.get("result")
+        if (
+            threading.current_thread() is selection_thread.get("thread")
+            and isinstance(result, dict)
+            and "selection" in result
+            and "child_job_ids" not in result
+        ):
+            entered.set()
+            assert release.wait(20), "确认没有在选择写回前完成"
+        return original_update(job_id, **kwargs)
+
+    monkeypatch.setattr(service.database, "update_job", update_job)
+    outcome: dict[str, object] = {}
+
+    def select() -> None:
+        try:
+            outcome["selection"] = service.set_creator_work_selection(
+                parent.id, CreatorWorkDecision.SKIPPED, ordinals=[2]
+            )
+        except JobStateError as exc:
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=select, name="creator-selection")
+    selection_thread["thread"] = worker
+    worker.start()
+    paused = entered.wait(2)
+    if paused:
+        confirmed = service.confirm_creator_import(parent.id)
+        release.set()
+    else:
+        worker.join(20)
+        confirmed = service.confirm_creator_import(parent.id)
+    worker.join(20)
+    assert not worker.is_alive()
+    if "error" in outcome:
+        assert isinstance(outcome["error"], JobStateError)
+
+    confirmed_ids = list(confirmed.result["child_job_ids"])
+    assert confirmed_ids
+    final = service.database.get_job(parent.id)
+    assert list(final.result.get("child_job_ids") or []) == confirmed_ids
+    with service.database.connect() as conn:
+        linked = [
+            row[0]
+            for row in conn.execute(
+                "SELECT child_job_id FROM creator_run_items "
+                "WHERE job_id=? AND child_job_id IS NOT NULL",
+                (parent.id,),
+            )
+        ]
+    assert set(linked) == set(confirmed_ids)
+    service.refresh_creator_parent(parent.id)
+    refreshed = service.database.get_job(parent.id)
+    assert refreshed.status == JobStatus.MONITORING
+    assert list(refreshed.result.get("child_job_ids") or []) == confirmed_ids
+    detail = WebOperationService(service).get_job(parent.id)
+    assert [child["id"] for child in detail["children"]] == confirmed_ids
+
+    app = create_app(
+        service.config,
+        config_path=service.config.vault_path / "unused-config.toml",
+        service=service,
+        start_watcher=False,
+    )
+    with local_client(app) as client:
+        denied = client.post(
+            f"/api/creator-imports/{parent.id}/selection",
+            json={"decision": "skipped", "work_ids": [second_id]},
+        )
+        assert denied.status_code == 409
+        listed = client.get(f"/api/jobs/{parent.id}").json()
+    assert [child["id"] for child in listed["children"]] == confirmed_ids

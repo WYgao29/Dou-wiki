@@ -169,20 +169,10 @@
       input.addEventListener("change", async () => {
         if (selectionBusy) return;
         const decision = input.checked ? "selected" : "skipped";
-        selectionBusy = true;
-        root.querySelectorAll("input").forEach((node) => { node.disabled = true; });
-        try {
-          await D.api(`/api/creator-imports/${encodeURIComponent(jobId)}/selection`, {
-            method: "POST", body: JSON.stringify({decision, work_ids: input.selectionWorkIds || [work.work_id]}),
-          });
-        } catch (error) { D.toast(error.message); }
-        finally {
-          selectionBusy = false;
-          try { await loadInventory(); } catch (error) { renderInventory(); D.toast(error.message); }
-          const focused = [...root.querySelectorAll("input[data-work]")].find((node) => node.dataset.work === root.dataset.focusWork);
-          if (document.activeElement === document.body) focused?.focus({preventScroll: true});
-          schedule();
-        }
+        await saveSelection({decision, work_ids: input.selectionWorkIds || [work.work_id]});
+        const focused = [...root.querySelectorAll("input[data-work]")].find((node) => node.dataset.work === root.dataset.focusWork);
+        if (document.activeElement === document.body) focused?.focus({preventScroll: true});
+        schedule();
       });
       const published = work.published_at ? beijingStamp(work.published_at).replace("（北京时间）", "").trim() : "";
       const duration = clockFromSeconds(work.duration_seconds);
@@ -261,16 +251,38 @@
     page = 1;
     loadInventory().then(schedule).catch((error) => D.toast(error.message));
   });
+  function lockSelectionControls() {
+    selectionBusy = true;
+    D.$("creator-items")?.querySelectorAll("input").forEach((node) => { node.disabled = true; });
+    ["creator-confirm", "creator-select-all", "creator-exclude-all"].forEach((id) => {
+      const node = D.$(id);
+      if (node) node.disabled = true;
+    });
+  }
+
+  async function saveSelection(body) {
+    if (selectionBusy || !jobId) return;
+    lockSelectionControls();
+    try {
+      await D.api(`/api/creator-imports/${encodeURIComponent(jobId)}/selection`, {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+    } catch (error) {
+      D.toast(error.message);
+    } finally {
+      selectionBusy = false;
+    }
+    try { await loadInventory(); }
+    catch (error) { renderInventory(); D.toast(error.message); }
+  }
+
   async function postBulkDecision(decision) {
     if (!jobId) {
       D.toast("先开始清点，再改选择");
       return;
     }
-    await D.api(`/api/creator-imports/${encodeURIComponent(jobId)}/selection`, {
-      method: "POST",
-      body: JSON.stringify({decision}),
-    });
-    await loadInventory();
+    await saveSelection({decision});
   }
   D.$("creator-select-all")?.addEventListener("click", () => {
     postBulkDecision("selected").catch((error) => D.toast(error.message));
@@ -279,6 +291,7 @@
     postBulkDecision("skipped").catch((error) => D.toast(error.message));
   });
   D.$("creator-confirm")?.addEventListener("click", async () => {
+    if (selectionBusy || D.$("creator-confirm").disabled) return;
     const job = await D.api(`/api/creator-imports/${encodeURIComponent(jobId)}/confirm`, {
       method: "POST",
       body: JSON.stringify({accept_partial: D.$("creator-partial").checked}),

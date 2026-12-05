@@ -2177,40 +2177,70 @@ class Database:
         ordinals: list[int] | None = None,
         work_ids: list[str] | None = None,
     ) -> int:
+        """Mark works and merge the selection summary while the job is still waiting.
+
+        Status, decisions, and the parent result are updated in one immediate
+        transaction. The result write keeps every other key and only replaces
+        ``selection``, using the ``updated_at`` read in that transaction.
+        """
         if decision not in {CreatorWorkDecision.SELECTED, CreatorWorkDecision.SKIPPED}:
             raise JobStateError("作品只能标记为“已选入库”或“未入库”")
-        if (ordinals is not None or work_ids is not None) and not (ordinals or work_ids):
-            return 0
-        clauses = ["job_id=?"]
-        params: list[Any] = [job_id]
-        if ordinals:
-            placeholders = ",".join("?" for _ in ordinals)
-            clauses.append(f"ordinal IN ({placeholders})")
-            params.extend(ordinals)
-        if work_ids:
-            placeholders = ",".join("?" for _ in work_ids)
-            clauses.append(f"work_id IN ({placeholders})")
-            params.extend(work_ids)
-        if ordinals is None and work_ids is None:
-            clauses.append("1=1")
+        selective = ordinals is not None or work_ids is not None
+        empty_selector = selective and not (ordinals or work_ids)
         with self.connect() as conn:
-            rows = conn.execute(
-                f"SELECT creator_id, work_id FROM creator_run_items WHERE {' AND '.join(clauses)}",
-                params,
-            ).fetchall()
-            for row in rows:
-                current = conn.execute(
-                    """SELECT decision FROM creator_works
-                       WHERE creator_id=? AND work_id=?""",
-                    (row["creator_id"], row["work_id"]),
-                ).fetchone()
-                if current and current["decision"] != CreatorWorkDecision.IMPORTED.value:
-                    conn.execute(
-                        """UPDATE creator_works SET decision=?
+            conn.execute("BEGIN IMMEDIATE")
+            parent_row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if parent_row is None:
+                raise JobStateError(f"job not found: {job_id}")
+            parent = self._job_from_row(parent_row)
+            if parent.kind != "creator_import" or parent.status != JobStatus.NEEDS_SELECTION:
+                raise JobStateError("只有处于“待选择作品”状态的博主任务可以修改选择")
+            changed = 0
+            if not empty_selector:
+                clauses = ["job_id=?"]
+                params: list[Any] = [job_id]
+                if ordinals:
+                    placeholders = ",".join("?" for _ in ordinals)
+                    clauses.append(f"ordinal IN ({placeholders})")
+                    params.extend(ordinals)
+                if work_ids:
+                    placeholders = ",".join("?" for _ in work_ids)
+                    clauses.append(f"work_id IN ({placeholders})")
+                    params.extend(work_ids)
+                rows = conn.execute(
+                    "SELECT creator_id, work_id FROM creator_run_items "
+                    f"WHERE {' AND '.join(clauses)}",
+                    params,
+                ).fetchall()
+                changed = len(rows)
+                for row in rows:
+                    current = conn.execute(
+                        """SELECT decision FROM creator_works
                            WHERE creator_id=? AND work_id=?""",
-                        (decision.value, row["creator_id"], row["work_id"]),
-                    )
-        return len(rows)
+                        (row["creator_id"], row["work_id"]),
+                    ).fetchone()
+                    if current and current["decision"] != CreatorWorkDecision.IMPORTED.value:
+                        conn.execute(
+                            """UPDATE creator_works SET decision=?
+                               WHERE creator_id=? AND work_id=?""",
+                            (decision.value, row["creator_id"], row["work_id"]),
+                        )
+            summary = self._creator_inventory_summary_conn(conn, job_id)
+            result = {**parent.result, "selection": summary}
+            wrote = conn.execute(
+                """UPDATE jobs SET result_json=?, updated_at=?
+                   WHERE id=? AND status=? AND updated_at=?""",
+                (
+                    json.dumps(result, ensure_ascii=False),
+                    iso_now(),
+                    job_id,
+                    JobStatus.NEEDS_SELECTION.value,
+                    parent_row["updated_at"],
+                ),
+            ).rowcount
+            if not wrote:
+                raise JobStateError("任务已被其他操作更新，请重新读取后再操作")
+        return changed
 
     def create_creator_run_items(self, job_id: str, creator_id: str, work_ids: list[str]) -> None:
         with self.connect() as conn:

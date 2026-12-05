@@ -121,16 +121,19 @@ class ImportMixin:
         ordinals: list[int] | None = None,
         work_ids: list[str] | None = None,
     ) -> dict[str, Any]:
-        job = self.database.get_job(job_id)
-        if job.kind != "creator_import" or job.status != JobStatus.NEEDS_SELECTION:
-            raise JobStateError("只有处于“待选择作品”状态的博主任务可以修改选择")
-        changed = self.database.set_creator_run_selection(
-            job_id, decision, ordinals=ordinals, work_ids=work_ids
-        )
-        summary = self.database.creator_inventory_summary(job_id)
-        self.database.update_job(job_id, result={**job.result, "selection": summary})
-        self.refresh_creator_documents(str(job.artifacts["creator_id"]), action="selection")
-        return {"job_id": job_id, "changed": changed, "selection": summary}
+        # Confirmation takes the same lock, so a late selection cannot publish
+        # a result snapshot that predates the child jobs.
+        with self.vault.entry_operations_locked():
+            changed = self.database.set_creator_run_selection(
+                job_id, decision, ordinals=ordinals, work_ids=work_ids
+            )
+            job = self.database.get_job(job_id)
+            self.refresh_creator_documents(str(job.artifacts["creator_id"]), action="selection")
+            return {
+                "job_id": job_id,
+                "changed": changed,
+                "selection": job.result["selection"],
+            }
 
     def confirm_creator_import(self, job_id: str, *, accept_partial: bool = False) -> JobRecord:
         with self.vault.entry_operations_locked():
