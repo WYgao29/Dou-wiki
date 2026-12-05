@@ -244,6 +244,60 @@ async def test_video_auth_primary_path_ready_ignores_yt_dlp(
 
 
 @pytest.mark.asyncio
+async def test_video_auth_range_probe_stops_without_following_redirects(tmp_path: Path) -> None:
+    downloader = YtDlpDownloader(MediaSettings(), tmp_path / "browser")
+    requested: list[str] = []
+    written = {"bytes": 0}
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+        except asyncio.IncompleteReadError:
+            writer.close()
+            return
+        path = head.decode("latin1").split(" ", 2)[1]
+        requested.append(path)
+        if path.startswith("/media"):
+            writer.write(
+                b"HTTP/1.1 302 Found\r\nLocation: /secret\r\n"
+                b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            await writer.drain()
+        else:
+            # Declare a 1MB body, send a little, then see if the client stops.
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\n"
+                b"Connection: close\r\n\r\n" + (b"x" * 8192)
+            )
+            await writer.drain()
+            written["bytes"] += 8192
+            try:
+                extra = await asyncio.wait_for(reader.read(1), timeout=1)
+            except TimeoutError:
+                extra = b"still-open"
+            if extra != b"":
+                written["bytes"] = 1024 * 1024
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except (BrokenPipeError, ConnectionResetError, RuntimeError):
+            return
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        redirect = await downloader._range_probe_note(f"http://127.0.0.1:{port}/media")
+        huge = await downloader._range_probe_note(f"http://127.0.0.1:{port}/huge")
+    finally:
+        server.close()
+        await server.wait_closed()
+    assert redirect == "开头一段返回 HTTP 302。结论仍按已拿到的媒体地址。"
+    assert requested == ["/media", "/huge"]
+    assert huge == "已下载开头 4096 字节。"
+    assert written["bytes"] < 64 * 1024
+
+
+@pytest.mark.asyncio
 async def test_video_auth_primary_path_login_failure_ignores_yt_dlp(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

@@ -866,20 +866,30 @@ class YtDlpDownloader:
                 "AppleWebKit/537.36 Chrome/140.0 Safari/537.36"
             ),
         }
+        received = 0
+        status_code = 0
         try:
             async with httpx.AsyncClient(
-                follow_redirects=True, timeout=15, headers=headers
-            ) as client:
-                response = await client.get(media_url)
+                follow_redirects=False, timeout=15, headers=headers
+            ) as client, client.stream("GET", media_url) as response:
+                status_code = response.status_code
+                if status_code in {200, 206}:
+                    async for chunk in response.aiter_bytes(chunk_size=4096):
+                        if not chunk:
+                            continue
+                        remaining = 4096 - received
+                        received += len(chunk[:remaining])
+                        if received >= 4096:
+                            break
         except httpx.HTTPError as exc:
             return (
                 "开头一段未能下载"
                 f"（{type(exc).__name__}）。结论仍按已拿到的媒体地址。"
             )
-        if response.status_code in {200, 206} and response.content:
-            return f"已下载开头 {len(response.content)} 字节。"
+        if status_code in {200, 206} and received:
+            return f"已下载开头 {received} 字节。"
         return (
-            f"开头一段返回 HTTP {response.status_code}。"
+            f"开头一段返回 HTTP {status_code}。"
             "结论仍按已拿到的媒体地址。"
         )
 
