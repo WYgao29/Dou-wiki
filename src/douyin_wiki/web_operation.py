@@ -859,18 +859,14 @@ class WebOperationService:
         }
         if not confirmed:
             return {"preview": True, "executed": False, **preview}
-        if job.kind == "favorites_import":
-            with self.core.database.connect() as conn:
-                conn.execute("DELETE FROM favorites_items WHERE parent_id=?", (job_id,))
-                conn.execute("DELETE FROM favorites_runs WHERE parent_id=?", (job_id,))
-        if job.artifacts.get("creator_action") == "daily_report":
-            self.core.database.delete_job_record(job_id, expected_updated_at=job.updated_at)
-        else:
-            self.core.database.delete_job_record(job_id)
+        self.core.database.delete_idle_jobs(
+            [(job_id, job.updated_at)],
+            blocked_statuses={status.value for status in RUNNING_STATUSES},
+        )
         return {"preview": False, "executed": True, **preview}
 
     def clear_favorites_cache(self, *, confirmed: bool) -> dict[str, Any]:
-        removable: list[str] = []
+        removable: list[tuple[str, Any]] = []
         for job_id in self.core.favorites.store.parent_ids(limit=200):
             job = self.core.database.get_job(job_id)
             run = self.core.favorites.store.load(job_id)
@@ -881,7 +877,7 @@ class WebOperationService:
                 continue
             if run["confirmed"]:
                 continue
-            removable.append(job_id)
+            removable.append((job_id, job.updated_at))
         preview = {
             "will_delete": ["未确认的本地收藏目录和作品清单缓存"],
             "will_keep": ["已入库知识资料", "抖音平台收藏", "已确认并仍在执行的导入批次"],
@@ -889,11 +885,12 @@ class WebOperationService:
         }
         if not confirmed:
             return {"preview": True, "executed": False, **preview}
-        for job_id in removable:
-            with self.core.database.connect() as conn:
-                conn.execute("DELETE FROM favorites_items WHERE parent_id=?", (job_id,))
-                conn.execute("DELETE FROM favorites_runs WHERE parent_id=?", (job_id,))
-            self.core.database.delete_job_record(job_id)
+        if removable:
+            self.core.database.delete_idle_jobs(
+                removable,
+                blocked_statuses={status.value for status in RUNNING_STATUSES},
+                require_unconfirmed_favorites=True,
+            )
         return {"preview": False, "executed": True, **preview}
 
 

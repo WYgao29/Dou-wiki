@@ -829,6 +829,38 @@ class Database:
             archive_daily_source(conn, job_id)
             conn.execute("DELETE FROM jobs WHERE id=?", (job_id,))
 
+    def delete_idle_jobs(
+        self,
+        jobs: Collection[tuple[str, datetime]],
+        *,
+        blocked_statuses: Collection[str],
+        require_unconfirmed_favorites: bool = False,
+    ) -> None:
+        """Delete idle import rows after re-checking status in one write transaction."""
+        from .daily_report_store import archive_daily_source
+
+        blocked = set(blocked_statuses)
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for job_id, expected_updated_at in jobs:
+                row = conn.execute(
+                    "SELECT status, updated_at FROM jobs WHERE id=?", (job_id,)
+                ).fetchone()
+                if row is None or parse_datetime(row["updated_at"]) != expected_updated_at:
+                    raise JobStateError("任务状态已改变，请重新读取后再操作")
+                if row["status"] in blocked:
+                    raise JobStateError("进行中的导入批次不能删除")
+                if require_unconfirmed_favorites:
+                    run = conn.execute(
+                        "SELECT confirmed FROM favorites_runs WHERE parent_id=?", (job_id,)
+                    ).fetchone()
+                    if run is None or run["confirmed"]:
+                        raise JobStateError("任务状态已改变，请重新读取后再操作")
+                conn.execute("DELETE FROM favorites_items WHERE parent_id=?", (job_id,))
+                conn.execute("DELETE FROM favorites_runs WHERE parent_id=?", (job_id,))
+                archive_daily_source(conn, job_id)
+                conn.execute("DELETE FROM jobs WHERE id=?", (job_id,))
+
     def request_cancel(self, job_id: str) -> JobRecord:
         """Cancel a queued job immediately, or ask a running job to stop at a safe point."""
         active = CANCELLABLE_JOB_STATUSES

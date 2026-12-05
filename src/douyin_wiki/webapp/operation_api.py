@@ -547,7 +547,12 @@ def register_operation_routes(
 
     @app.post("/api/favorites/cache/clear")
     async def clear_favorites_cache(body: ConfirmBody):
-        result = await asyncio.to_thread(operations.clear_favorites_cache, confirmed=body.confirmed)
+        try:
+            result = await asyncio.to_thread(
+                operations.clear_favorites_cache, confirmed=body.confirmed
+            )
+        except JobStateError as exc:
+            raise _http_error(exc) from exc
         if body.confirmed:
             await notifier.publish("jobs")
         return result

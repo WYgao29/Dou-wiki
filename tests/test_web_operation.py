@@ -553,6 +553,71 @@ def test_delete_import_history_keeps_entries(tmp_path) -> None:
         assert client.get(f"/api/articles/{entry_id}").status_code == 200
 
 
+def test_delete_import_history_rejects_a_status_change(tmp_path, monkeypatch) -> None:
+    config, service = _web_fixture(tmp_path)
+    parent = service.database.create_job(
+        CaptureRequest(share_text="https://www.douyin.com/user/abc"),
+        kind="creator_import",
+        status=JobStatus.FAILED,
+        progress=1,
+    )
+    original = service.get_job
+
+    def get_job(job_id):
+        job = original(job_id)
+        if job_id == parent.id and job.status == JobStatus.FAILED:
+            service.database.update_job(job_id, status=JobStatus.QUEUED, progress=0)
+        return job
+
+    monkeypatch.setattr(service, "get_job", get_job)
+    app = create_app(config, service=service, start_watcher=False)
+    with local_client(app) as client:
+        response = client.request(
+            "DELETE", f"/api/imports/{parent.id}", json={"confirmed": True}
+        )
+    assert response.status_code == 409
+    assert service.database.get_job(parent.id).status == JobStatus.QUEUED
+
+
+def test_clear_favorites_cache_rejects_confirmation_without_a_new_timestamp(
+    tmp_path, monkeypatch
+) -> None:
+    config, service = _web_fixture(tmp_path)
+    parent = service.database.create_job(
+        CaptureRequest(share_text="https://www.douyin.com/user/self?showTab=favorite_collection"),
+        kind="favorites_import",
+        status=JobStatus.FAILED,
+        progress=1,
+    )
+    with service.database.connect() as conn:
+        conn.execute(
+            "INSERT INTO favorites_runs(parent_id, options_json, confirmed) VALUES (?,?,0)",
+            (parent.id, "{}"),
+        )
+    original = service.favorites.store.load
+
+    def load(job_id):
+        run = original(job_id)
+        if job_id == parent.id and not run["confirmed"]:
+            with service.database.connect() as conn:
+                conn.execute(
+                    "UPDATE favorites_runs SET confirmed=1 WHERE parent_id=?", (job_id,)
+                )
+        return run
+
+    monkeypatch.setattr(service.favorites.store, "load", load)
+    app = create_app(config, service=service, start_watcher=False)
+    with local_client(app) as client:
+        response = client.post("/api/favorites/cache/clear", json={"confirmed": True})
+    assert response.status_code == 409
+    assert service.database.get_job(parent.id).id == parent.id
+    with service.database.connect() as conn:
+        confirmed = conn.execute(
+            "SELECT confirmed FROM favorites_runs WHERE parent_id=?", (parent.id,)
+        ).fetchone()["confirmed"]
+    assert confirmed == 1
+
+
 def test_review_and_gateway_payloads(tmp_path) -> None:
     config, service = _web_fixture(tmp_path)
     job = service.capture_douyin(
