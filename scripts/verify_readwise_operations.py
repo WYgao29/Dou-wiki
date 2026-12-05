@@ -289,10 +289,10 @@ async def verify(*, output_dir: Path | None = None):
                 await wait_count("#favorites-selected-count", "将导入 3 件")
                 await wait_count("#favorites-save-hint", "选择已保存")
                 last = next(m for m in reversed(mutations) if m["path"].endswith("/selection"))
-                assert json.loads(last["body"])["work_ids"] == [
-                    work_ids[0],
-                    work_ids[1],
-                    work_ids[3],
+                assert json.loads(last["body"])["changes"] == [
+                    {"work_id": work_ids[0], "selected": True},
+                    {"work_id": work_ids[1], "selected": True},
+                    {"work_id": work_ids[3], "selected": True},
                 ], last
                 assert await page.locator("#favorites-confirm").is_disabled()
                 await page.check("#favorites-partial")
