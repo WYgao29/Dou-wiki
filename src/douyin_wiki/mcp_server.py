@@ -499,7 +499,10 @@ def search_knowledge(
     limit: int = 10,
     entry_ids: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """混合检索作品知识，返回原链接，以及视频时间戳或图文图片编号。"""
+    """混合检索作品知识，返回原链接，以及视频时间戳或图文图片编号。
+
+    传入 entry_ids 时不设余弦下限。不传 entry_ids 时，纯向量相似度低于 0.32 的片段不会返回。
+    """
     return _payload(
         _service().search_knowledge(
             query,
@@ -546,7 +549,7 @@ def search_topic(
     include_stale: bool = False,
     limit: int = 10,
 ) -> list[dict[str, Any]]:
-    """只在专题当前启用来源内检索；不会回退到全库。"""
+    """只在专题当前启用来源内检索；不会回退到全库，也不设余弦下限。"""
     return _payload(
         _service().search_topic(topic_id, query, include_stale=include_stale, limit=limit)
     )

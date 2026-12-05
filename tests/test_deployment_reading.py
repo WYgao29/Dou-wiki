@@ -1,14 +1,16 @@
 """Materials, retention snapshots and search boundaries from deployment feedback."""
 
+import math
 import shutil
 import sqlite3
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from douyin_wiki.errors import ExternalToolError
-from douyin_wiki.models import CaptureOptions, RetentionPolicy
+from douyin_wiki.models import CaptureOptions, EntryRecord, RetentionPolicy
+from douyin_wiki.search import KnowledgeSearch
 from douyin_wiki.time_utils import utc_now
 from douyin_wiki.webapp.app import create_app
 from douyin_wiki.worker import Worker
@@ -204,6 +206,61 @@ def test_semantic_search_applies_scope_before_ranking_and_never_expands_empty_to
         assert result["truncated"] is False
         assert result["total"] == 0
         assert len(calls) == 1
+
+
+def test_knowledge_search_keeps_scoped_weak_vector_hits(service, monkeypatch):
+    now = datetime.now(UTC)
+    entry = EntryRecord(
+        id="dy-weak",
+        video_id="weak1",
+        title="弱命中",
+        original_url="https://www.douyin.com/video/weak1",
+        canonical_url="https://www.douyin.com/video/weak1",
+        raw_path="raw/weak.md",
+        source_path="wiki/sources/weak.md",
+        status="active",
+        media_status="present",
+        retention=RetentionPolicy.KEEP,
+        created_at=now,
+        updated_at=now,
+    )
+    service.database.upsert_entry(entry, {"metadata": {"title": "弱命中"}, "analysis": {}})
+    service.database.replace_chunks(
+        entry.id,
+        [
+            {
+                "id": "chunk-transcript",
+                "kind": "transcript",
+                "text": "自然采光让房间更亮",
+                "embedding": [1.0, 0.0],
+                "purposes_text": "",
+            }
+        ],
+    )
+    search = KnowledgeSearch(service.database, service.embeddings)
+
+    def hits(vector, entry_ids=None):
+        monkeypatch.setattr(service.embeddings, "embed", lambda texts, **kwargs: [vector])
+        return search.search("qqqvquerytoken", entry_ids=entry_ids, limit=10)
+
+    weak = [0.45, math.sqrt(1 - 0.45 * 0.45)]
+    assert [item.entry_id for item in hits(weak, [entry.id])] == [entry.id]
+    assert hits([0.20, math.sqrt(1 - 0.04)]) == []
+    assert [item.entry_id for item in hits(weak)] == [entry.id]
+
+    service.database.replace_chunks(
+        entry.id,
+        [
+            {
+                "id": "chunk-atom",
+                "kind": "knowledge_atom",
+                "text": "完全无关的原子正文",
+                "embedding": [1.0, 0.0],
+                "purposes_text": "",
+            }
+        ],
+    )
+    assert hits([0.0, 1.0], [entry.id]) == []
 
 
 def test_semantic_search_reports_the_page_cap_without_a_score_floor(tmp_path, monkeypatch):
