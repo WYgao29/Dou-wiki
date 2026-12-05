@@ -55,7 +55,10 @@ def register_semantic_search(app, core, catalog, item_payload, facets, read_tags
                 )
                 items = [item for item in items if item.entry_id in selected]
             if topic_id:
-                topic = await asyncio.to_thread(core.database.get_topic, topic_id)
+                try:
+                    topic = await asyncio.to_thread(core.database.get_topic, topic_id)
+                except KeyError as exc:
+                    raise HTTPException(404, str(exc)) from exc
                 selected = {item.entry_id for item in topic.sources if item.enabled}
                 items = [item for item in items if item.entry_id in selected]
         except DouyinWikiError as exc:

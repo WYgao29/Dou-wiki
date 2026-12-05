@@ -209,6 +209,22 @@ def test_semantic_search_applies_scope_before_ranking_and_never_expands_empty_to
         assert len(calls) == 1
 
 
+def test_library_search_unknown_topic_is_not_found(tmp_path):
+    config, service, _ = video_fixture(tmp_path)
+    app = create_app(
+        config,
+        config_path=config.vault_path / "unused-config.toml",
+        service=service,
+        start_watcher=False,
+    )
+    with local_client(app) as client:
+        response = client.get(
+            "/api/library/search", params={"q": "任意词", "topic_id": "不存在"}
+        )
+    assert response.status_code == 404
+    assert "专题不存在" in response.json()["detail"]
+
+
 def test_knowledge_search_keeps_scoped_weak_vector_hits(service, monkeypatch):
     now = datetime.now(UTC)
     entry = EntryRecord(
