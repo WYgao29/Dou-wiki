@@ -49,6 +49,7 @@ const state = {
   query: "",
   searchMode: "keyword",
   searchTruncated: false,
+  searchNotice: "",
   libraryLoadedScope: null,
   pendingLibraryScope: null,
   commandArticles: [],
@@ -475,10 +476,8 @@ async function loadLibrary({showLoading = !state.libraryLoaded} = {}) {
     state.libraryLoadedQuery = query;
     state.libraryLoadedScope = semanticScopeKey();
     state.searchTruncated = Boolean(semantic && data.truncated);
+    state.searchNotice = semantic ? data.notice || "" : "";
     state.pendingLibraryScope = null;
-    const capability = $("#search-capability");
-    capability.textContent = semantic ? data.notice || "" : "";
-    capability.classList.toggle("hidden", !capability.textContent);
     refreshAuthChannelBanners();
     renderFilters();
     renderLibrary();
@@ -1130,6 +1129,12 @@ function renderLibrary() {
   $("#result-count").textContent = state.searchTruncated
     ? `显示前 ${items.length} 条`
     : String(items.length);
+  const capability = $("#search-capability");
+  const sortLimited = state.searchMode === "semantic" && state.searchTruncated
+    && state.sort !== "relevance";
+  const notice = state.searchMode === "semantic" ? state.searchNotice || "" : "";
+  capability.textContent = [notice, sortLimited ? "只对当前显示的结果排序" : ""].filter(Boolean).join(" ");
+  capability.classList.toggle("hidden", !capability.textContent);
   $("#library-status").classList.add("hidden");
   $("#library-error").classList.add("hidden");
   const root = $("#library-results");

@@ -244,3 +244,44 @@ async def test_search_cards_show_coarse_ranges_and_keep_exact_evidence():
                 "相关证据 · 没有时间的摘要",
             ]
         )
+
+
+async def test_truncated_semantic_sort_says_it_orders_only_the_visible_page():
+    async with browser_fixture() as (page, _topics, _gates):
+        item = await page.evaluate("state.items.find(item => item.entry_id === 'dy-123')")
+        notice = "语义检索覆盖已入库资料 显示前 2 条。"
+        payload = {
+            "items": [
+                {**item, "entry_id": "dy-b", "title": "乙文章"},
+                {**item, "entry_id": "dy-a", "title": "甲文章"},
+            ],
+            "facets": {"tags": ["咖啡"], "tag_details": [{"name": "咖啡", "count": 2}]},
+            "notice": notice,
+            "truncated": True,
+            "total": 4,
+        }
+
+        async def response(route):
+            await route.fulfill(
+                status=200, content_type="application/json", body=json.dumps(payload),
+            )
+
+        await page.route("**/api/library/search**", response)
+        await page.locator("#search-mode").select_option("semantic")
+        await page.locator("#search-input").fill("采光")
+        capability = page.locator("#search-capability")
+        await expect(capability).to_have_text(notice)
+        assert "只对当前显示的结果排序" not in await capability.inner_text()
+        await page.locator("#sort-select").select_option("title_asc")
+        await expect(capability).to_contain_text("只对当前显示的结果排序")
+        await expect(capability).to_contain_text("显示前 2 条")
+        await expect(page.locator("#library-results h2")).to_have_text(["甲文章", "乙文章"])
+        await page.locator("#sort-select").select_option("author_asc")
+        assert (await capability.inner_text()).count("只对当前显示的结果排序") == 1
+        await page.locator("#sort-select").select_option("relevance")
+        await expect(capability).to_have_text(notice)
+        await page.evaluate("state.tags = ['咖啡']; renderLibrary();")
+        await expect(capability).to_have_text(notice)
+        await page.locator("#sort-select").select_option("title_asc")
+        await expect(page.locator("#result-count")).to_be_hidden()
+        await expect(capability).to_contain_text("只对当前显示的结果排序")
