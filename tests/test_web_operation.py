@@ -394,6 +394,154 @@ def test_failed_child_is_actionable_and_live_photo_cannot_be_retried(tmp_path) -
         assert "失败需处理" in jobs_js
 
 
+def test_web_job_list_pages_in_sql_without_loading_every_row(tmp_path, monkeypatch) -> None:
+    config, service = _web_fixture(tmp_path)
+    original = service.list_jobs
+
+    def list_jobs(*args, **kwargs):
+        limit = kwargs["limit"] if "limit" in kwargs else (args[1] if len(args) > 1 else 50)
+        if limit is None:
+            raise AssertionError("网页任务列表不应再一次装入全部任务")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(service, "list_jobs", list_jobs)
+
+    def make(stamp: str, **kwargs):
+        share_text = kwargs.pop("share_text")
+        job = service.database.create_job(CaptureRequest(share_text=share_text), **kwargs)
+        with service.database.connect() as conn:
+            conn.execute(
+                "UPDATE jobs SET created_at=?, updated_at=? WHERE id=?",
+                (stamp, stamp, job.id),
+            )
+        return job.id
+
+    deleted = make(
+        "2026-03-01T00:00:10+00:00",
+        share_text="https://www.douyin.com/video/deleted",
+        status=JobStatus.FAILED,
+        artifacts={"user_deleted": True},
+    )
+    blank_parent = make(
+        "2026-03-01T00:00:09+00:00",
+        share_text="https://www.douyin.com/video/blank-parent",
+        status=JobStatus.COMPLETED,
+        progress=1,
+        artifacts={"creator_context": {"parent_job_id": "", "id": "c0", "work_id": "w0"}},
+    )
+    owner = make(
+        "2026-03-01T00:00:08+00:00",
+        share_text="https://www.douyin.com/video/owner",
+        status=JobStatus.DOWNLOADING,
+        progress=0.4,
+    )
+    follower = make(
+        "2026-03-01T00:00:07+00:00",
+        share_text="https://www.douyin.com/video/follower",
+        status=JobStatus.MONITORING,
+        artifacts={"shared_capture_job_id": owner},
+    )
+    service.database.update_job(
+        follower,
+        result={"shared_capture_job_id": owner, "shared_job_status": "queued"},
+        unlock=True,
+    )
+    with service.database.connect() as conn:
+        conn.execute(
+            "UPDATE jobs SET created_at=?, updated_at=? WHERE id=?",
+            ("2026-03-01T00:00:07+00:00", "2026-03-01T00:00:07+00:00", follower),
+        )
+    active = make(
+        "2026-03-01T00:00:06+00:00",
+        share_text="https://www.douyin.com/user/active",
+        kind="creator_import",
+        status=JobStatus.ANALYZING,
+    )
+    completed = make(
+        "2026-03-01T00:00:05+00:00",
+        share_text="https://www.douyin.com/user/done",
+        kind="creator_import",
+        status=JobStatus.COMPLETED,
+        progress=1,
+    )
+    warned = make(
+        "2026-03-01T00:00:04+00:00",
+        share_text="https://www.douyin.com/user/warned",
+        kind="creator_import",
+        status=JobStatus.COMPLETED_WITH_WARNINGS,
+        progress=1,
+    )
+    dismissed = make(
+        "2026-03-01T00:00:03+00:00",
+        share_text="https://www.douyin.com/user/dismissed",
+        kind="creator_import",
+        status=JobStatus.FAILED,
+        artifacts={"user_dismissed": True},
+    )
+    extra = make(
+        "2026-03-01T00:00:02+00:00",
+        share_text="https://www.douyin.com/video/extra",
+        status=JobStatus.COMPLETED,
+        progress=1,
+    )
+    failed_child = make(
+        "2026-03-01T00:00:01+00:00",
+        share_text="https://www.douyin.com/video/failed-child",
+        status=JobStatus.FAILED,
+        artifacts={"creator_context": {"parent_job_id": completed, "id": "c1", "work_id": "w1"}},
+    )
+    queued_child = make(
+        "2026-03-01T00:00:00+00:00",
+        share_text="https://www.douyin.com/video/queued-child",
+        status=JobStatus.QUEUED,
+        artifacts={"creator_context": {"parent_job_id": completed, "id": "c2", "work_id": "w2"}},
+    )
+    visible = [blank_parent, owner, follower, active, completed, warned, dismissed, extra]
+    app = create_app(config, service=service, start_watcher=False)
+    with local_client(app) as client:
+        listing = client.get("/api/jobs", params={"page": 1, "limit": 2}).json()
+        assert listing["total"] == len(visible)
+        assert listing["has_more"] is True
+        assert listing["page"] == 1
+        assert [item["id"] for item in listing["items"]] == visible[:2]
+        second = client.get("/api/jobs", params={"page": 2, "limit": 2}).json()
+        assert [item["id"] for item in second["items"]] == visible[2:4]
+        assert second["has_more"] is True
+        assert deleted not in {item["id"] for item in client.get("/api/jobs").json()["items"]}
+        waiting = client.get("/api/jobs", params={"requires_user_action": True}).json()
+        assert [item["id"] for item in waiting["items"]] == [failed_child]
+        assert waiting["total"] == 1
+        active_rows = client.get("/api/jobs", params={"status": "in_progress"}).json()
+        assert [item["id"] for item in active_rows["items"]] == [owner, follower, active]
+        followed = next(item for item in active_rows["items"] if item["id"] == follower)
+        assert followed["status"] == "monitoring"
+        assert followed["stage"] == "download"
+        assert followed["progress"] == 0.4
+        queued_rows = client.get(
+            "/api/jobs", params={"status": "queued", "parents_only": False}
+        ).json()
+        assert [item["id"] for item in queued_rows["items"]] == [queued_child]
+        assert client.get("/api/jobs", params={"status": "queued"}).json()["total"] == 0
+        downloading = client.get("/api/jobs", params={"status": "downloading"}).json()
+        assert [item["id"] for item in downloading["items"]] == [owner]
+        done = client.get("/api/jobs", params={"status": "completed"}).json()
+        assert [item["id"] for item in done["items"]] == [blank_parent, completed, warned, extra]
+        exact = client.get("/api/jobs", params={"status": "completed_with_warnings"}).json()
+        assert [item["id"] for item in exact["items"]] == [warned]
+        failed_rows = client.get("/api/jobs", params={"status": "failed"}).json()
+        assert [item["id"] for item in failed_rows["items"]] == [dismissed, failed_child]
+        creators = client.get("/api/jobs", params={"kind": "creator_import"}).json()
+        assert [item["id"] for item in creators["items"]] == [active, completed, warned, dismissed]
+        everyone = client.get("/api/jobs", params={"parents_only": False, "limit": 20}).json()
+        assert failed_child in {item["id"] for item in everyone["items"]}
+        assert queued_child in {item["id"] for item in everyone["items"]}
+        assert deleted not in {item["id"] for item in everyone["items"]}
+        overview = client.get("/api/overview").json()
+        assert overview["jobs"]["requires_user_action"] == 1
+        assert overview["jobs"]["requires_user_action_visible"] == 0
+        assert client.get("/api/jobs", params={"status": "nope"}).status_code == 422
+
+
 def test_timeline_event_label_uses_that_events_result(tmp_path) -> None:
     config, service = _web_fixture(tmp_path)
     job = service.database.create_job(

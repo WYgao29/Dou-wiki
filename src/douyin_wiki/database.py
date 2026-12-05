@@ -752,6 +752,148 @@ class Database:
             row = conn.execute(query, params).fetchone()
         return int(row["total"] if row else 0)
 
+    def query_operation_jobs(
+        self,
+        *,
+        kind: str | None = None,
+        status: str | None = None,
+        in_progress: bool = False,
+        completed_group: bool = False,
+        requires_user_action: bool | None = None,
+        hide_children: bool = False,
+        offset: int = 0,
+        limit: int = 50,
+    ) -> tuple[list[JobRecord], int]:
+        """Filter and page the web task list. Effective status follows a live owner."""
+        source, source_params = self._operation_job_source_sql()
+        where, where_params = self._operation_job_where_sql(
+            kind=kind,
+            status=status,
+            in_progress=in_progress,
+            completed_group=completed_group,
+            requires_user_action=requires_user_action,
+            hide_children=hide_children,
+        )
+        params = [*source_params, *where_params]
+        count_sql = f"SELECT COUNT(*) AS total FROM ({source}) AS filtered WHERE {where}"
+        with self.connect() as conn:
+            conn.execute("BEGIN")
+            total = int(conn.execute(count_sql, params).fetchone()["total"])
+            rows: list[sqlite3.Row] = []
+            if limit:
+                page_sql = (
+                    f"SELECT filtered.* FROM ({source}) AS filtered WHERE {where} "
+                    "ORDER BY filtered.created_at DESC LIMIT ?"
+                )
+                page_params = [*params, limit]
+                if offset:
+                    page_sql += " OFFSET ?"
+                    page_params.append(offset)
+                rows = conn.execute(page_sql, page_params).fetchall()
+        return [self._job_from_row(row) for row in rows], total
+
+    @staticmethod
+    def _operation_job_source_sql() -> tuple[str, list[Any]]:
+        # A monitoring shared capture uses its owner's live status until that owner finishes.
+        # Terminal, missing, and unknown owner states stay on the caller's own status.
+        live_owner = tuple(
+            item.value
+            for item in JobStatus
+            if item
+            not in {
+                JobStatus.COMPLETED,
+                JobStatus.COMPLETED_WITH_WARNINGS,
+                JobStatus.FAILED,
+                JobStatus.CANCELLED,
+            }
+        )
+        placeholders = ",".join("?" * len(live_owner))
+        source = f"""
+            SELECT jobs.*,
+                   CASE
+                     WHEN jobs.kind = 'capture'
+                      AND jobs.status = ?
+                      AND COALESCE(json_extract(jobs.artifacts_json, '$.user_deleted'), 0) = 0
+                      AND COALESCE(json_extract(jobs.artifacts_json, '$.cancel_requested'), 0) = 0
+                      AND NULLIF(
+                            json_extract(jobs.artifacts_json, '$.shared_capture_job_id'), ''
+                          ) IS NOT NULL
+                      AND owner.status IN ({placeholders})
+                     THEN owner.status
+                     ELSE jobs.status
+                   END AS effective_status
+            FROM jobs
+            LEFT JOIN jobs AS owner
+              ON owner.id = json_extract(jobs.artifacts_json, '$.shared_capture_job_id')
+        """
+        return source, [JobStatus.MONITORING.value, *live_owner]
+
+    @staticmethod
+    def _operation_job_where_sql(
+        *,
+        kind: str | None,
+        status: str | None,
+        in_progress: bool,
+        completed_group: bool,
+        requires_user_action: bool | None,
+        hide_children: bool,
+    ) -> tuple[str, list[Any]]:
+        # Keep these sets aligned with operation.job_is_in_progress and requires_user_action.
+        in_progress_statuses = (
+            JobStatus.RESOLVING.value,
+            JobStatus.INVENTORYING.value,
+            JobStatus.DISPATCHING.value,
+            JobStatus.MONITORING.value,
+            JobStatus.DOWNLOADING.value,
+            JobStatus.EXTRACTING.value,
+            JobStatus.TRANSCRIBING.value,
+            JobStatus.ANALYZING.value,
+        )
+        action_statuses = (
+            JobStatus.NEEDS_AUTH.value,
+            JobStatus.NEEDS_REVIEW.value,
+            JobStatus.WAITING_CONFIRMATION.value,
+            JobStatus.NEEDS_SELECTION.value,
+            JobStatus.FAILED.value,
+        )
+        clauses = ["COALESCE(json_extract(filtered.artifacts_json, '$.user_deleted'), 0) = 0"]
+        params: list[Any] = []
+        if hide_children:
+            clauses.append(
+                """COALESCE(
+                    NULLIF(json_extract(filtered.artifacts_json,
+                                        '$.creator_context.parent_job_id'), ''),
+                    NULLIF(json_extract(filtered.artifacts_json,
+                                        '$.favorites_context.parent_job_id'), ''),
+                    NULLIF(json_extract(filtered.artifacts_json,
+                                        '$.collection_context.parent_job_id'), '')
+                ) IS NULL"""
+            )
+        if kind:
+            clauses.append("filtered.kind = ?")
+            params.append(kind)
+        if in_progress:
+            placeholders = ",".join("?" * len(in_progress_statuses))
+            clauses.append(f"filtered.effective_status IN ({placeholders})")
+            params.extend(in_progress_statuses)
+        elif completed_group:
+            clauses.append("filtered.status IN (?, ?)")
+            params.extend(
+                (JobStatus.COMPLETED.value, JobStatus.COMPLETED_WITH_WARNINGS.value)
+            )
+        elif status:
+            clauses.append("filtered.status = ?")
+            params.append(status)
+        if requires_user_action is not None:
+            placeholders = ",".join("?" * len(action_statuses))
+            actionable = (
+                f"filtered.effective_status IN ({placeholders}) "
+                "AND COALESCE(json_extract(filtered.artifacts_json, '$.user_dismissed'), 0) = 0"
+            )
+            clauses.append(actionable if requires_user_action else f"NOT ({actionable})")
+            params.extend(action_statuses)
+        return " AND ".join(clauses), params
+
     @staticmethod
     def _job_filter_sql(
         *,

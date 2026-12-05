@@ -18,17 +18,13 @@ from .operation import (
     analysis_presentation,
     child_job_ids,
     chinese_conclusion,
-    effective_job_status,
     job_display_title,
-    job_is_in_progress,
-    parent_job_id,
     present_auth_check,
     present_job,
     sanitize_public_payload,
     shared_capture_job_id,
     worker_is_fresh,
 )
-from .operation import requires_user_action as job_needs_user
 from .setup import doctor
 from .time_utils import beijing_iso, format_beijing, parse_datetime
 from .web_auth import WebAuthManager
@@ -243,44 +239,56 @@ class WebOperationService:
                 JobStatus(status)
             except ValueError as exc:
                 raise ValueError("不支持的任务状态") from exc
-        jobs = [
-            job for job in self.core.list_jobs(limit=None) if not job.artifacts.get("user_deleted")
-        ]
+        self._refresh_operation_jobs()
         # Failed children and anything waiting on the user stay visible. The default
         # list still shows only parent rows.
         hide_children = parents_only and requires_user_action is not True and status != "failed"
-        if hide_children:
-            jobs = [job for job in jobs if parent_job_id(job) is None]
-        if kind:
-            jobs = [job for job in jobs if job.kind == kind]
-        if in_progress:
-            jobs = [
-                job
-                for job in jobs
-                if job_is_in_progress(job) and effective_job_status(job) != JobStatus.QUEUED
-            ]
-        elif status == JobStatus.COMPLETED.value:
-            done = {JobStatus.COMPLETED, JobStatus.COMPLETED_WITH_WARNINGS}
-            jobs = [job for job in jobs if job.status in done]
-        elif status:
-            jobs = [job for job in jobs if job.status.value == status]
-        if requires_user_action is True:
-            jobs = [job for job in jobs if job_needs_user(job)]
-        elif requires_user_action is False:
-            jobs = [job for job in jobs if not job_needs_user(job)]
-        total = len(jobs)
         start = (page - 1) * limit
-        sliced = jobs[start : start + limit]
-        previews = self._warning_previews(sliced)
+        jobs, total = self.core.database.query_operation_jobs(
+            kind=kind,
+            status=None if in_progress or status == JobStatus.COMPLETED.value else status,
+            in_progress=in_progress,
+            completed_group=status == JobStatus.COMPLETED.value,
+            requires_user_action=requires_user_action,
+            hide_children=hide_children,
+            offset=start,
+            limit=limit,
+        )
+        for job in jobs:
+            self.core._apply_live_creator_selection(job)
+            if job.kind == "creator_daily_report":
+                self.core.daily_reports.refresh_delivery_path(job.result)
+        previews = self._warning_previews(jobs)
         return {
             "items": [
-                self.present(job, warning_preview=previews.get(job.id, [])) for job in sliced
+                self.present(job, warning_preview=previews.get(job.id, [])) for job in jobs
             ],
             "total": total,
             "page": page,
             "limit": limit,
             "has_more": start + limit < total,
         }
+
+    def _refresh_operation_jobs(self) -> None:
+        """Write batch status before the page query. Capture children are not loaded."""
+        self.core.capture_sharing.refresh_all()
+        with self.core.database.connect() as conn:
+            favorite_ids = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT id FROM jobs WHERE kind='favorites_import' ORDER BY created_at DESC"
+                )
+            ]
+            collection_ids = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT id FROM jobs WHERE kind='collection_import' ORDER BY created_at DESC"
+                )
+            ]
+        for job_id in favorite_ids:
+            self.core.favorites.refresh(job_id)
+        for job_id in collection_ids:
+            self.core.collections.refresh(job_id)
 
     def get_job(self, job_id: str) -> dict[str, Any]:
         job = self.core.get_job(job_id)
@@ -424,11 +432,13 @@ class WebOperationService:
         The sidebar badge opens that list. Failed children stay out of it, while the
         「需要本人操作」 filter still includes them via requires_user_action.
         """
-        return sum(
-            parent_job_id(job) is None and job_needs_user(job)
-            for job in self.core.list_jobs(limit=None)
-            if not job.artifacts.get("user_deleted")
+        self._refresh_operation_jobs()
+        _jobs, total = self.core.database.query_operation_jobs(
+            requires_user_action=True,
+            hide_children=True,
+            limit=0,
         )
+        return total
 
     def job_counts(self) -> dict[str, int]:
         counts = self.core.database.job_status_counts()
