@@ -80,6 +80,7 @@ def register_semantic_search(app, core, catalog, item_payload, facets, read_tags
                         q,
                         entry_ids=[item.entry_id for item in items if item.database_managed],
                         limit=limit * 3,
+                        scope_cosine_floor=False,
                     )
                     if not core.embeddings.last_error:
                         by_id = {item.entry_id: item for item in items}

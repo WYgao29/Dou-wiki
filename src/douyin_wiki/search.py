@@ -296,6 +296,7 @@ class KnowledgeSearch:
         include_stale: bool = False,
         limit: int = 10,
         entry_ids: Collection[str] | None = None,
+        scope_cosine_floor: bool = True,
     ) -> list[Evidence]:
         cleaned = query.strip()
         if not cleaned or (entry_ids is not None and not entry_ids):
@@ -333,13 +334,24 @@ class KnowledgeSearch:
             rank_bonus = 1.0 / (60 + lexical_ranks[row["id"]]) if row["id"] in lexical_ranks else 0
             inspiration_bonus = 0.12 if _contains_overlap(cleaned, row["purposes_text"]) else 0.0
             # Type priority can rank relevant evidence, but cannot by itself make an
-            # unrelated chunk eligible. Scoped search has no cosine floor. Unscoped
-            # search still drops a pure vector hit below 0.32. A zero vector with no
-            # lexical or inspiration overlap stays ineligible on both paths.
-            if lexical_score == 0 and inspiration_bonus == 0 and (
-                vector_score <= 0 if allowed_ids is not None else vector_score < 0.32
-            ):
-                continue
+            # unrelated chunk eligible inside a topic or Gateway entry boundary.
+            # The library page turns scope_cosine_floor off so a weak in-range vector
+            # hit is kept. A zero vector with no lexical or inspiration overlap is not.
+            if lexical_score == 0 and inspiration_bonus == 0:
+                if allowed_ids is None:
+                    if vector_score < 0.32:
+                        continue
+                elif scope_cosine_floor:
+                    floor = (
+                        0.42
+                        if row["kind"]
+                        in {"knowledge_atom", "inspiration", "summary", "takeaway"}
+                        else 0.52
+                    )
+                    if vector_score < floor:
+                        continue
+                elif vector_score <= 0:
+                    continue
             kind_bonus = {
                 "knowledge_atom": 0.12,
                 "inspiration": 0.08,

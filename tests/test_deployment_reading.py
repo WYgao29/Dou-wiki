@@ -174,7 +174,8 @@ def test_semantic_search_applies_scope_before_ranking_and_never_expands_empty_to
     monkeypatch.setattr(service.embeddings, "signature", lambda: "test")
     calls = []
 
-    def search(query, *, entry_ids, limit):
+    def search(query, *, entry_ids, limit, scope_cosine_floor=True):
+        assert scope_cosine_floor is False
         calls.append(entry_ids)
         return [
             Evidence(
@@ -239,12 +240,20 @@ def test_knowledge_search_keeps_scoped_weak_vector_hits(service, monkeypatch):
     )
     search = KnowledgeSearch(service.database, service.embeddings)
 
-    def hits(vector, entry_ids=None):
+    def hits(vector, entry_ids=None, *, scope_cosine_floor=True):
         monkeypatch.setattr(service.embeddings, "embed", lambda texts, **kwargs: [vector])
-        return search.search("qqqvquerytoken", entry_ids=entry_ids, limit=10)
+        return search.search(
+            "qqqvquerytoken",
+            entry_ids=entry_ids,
+            limit=10,
+            scope_cosine_floor=scope_cosine_floor,
+        )
 
     weak = [0.45, math.sqrt(1 - 0.45 * 0.45)]
-    assert [item.entry_id for item in hits(weak, [entry.id])] == [entry.id]
+    assert hits(weak, [entry.id]) == []
+    assert [item.entry_id for item in hits(weak, [entry.id], scope_cosine_floor=False)] == [
+        entry.id
+    ]
     assert hits([0.20, math.sqrt(1 - 0.04)]) == []
     assert [item.entry_id for item in hits(weak)] == [entry.id]
 
@@ -260,7 +269,7 @@ def test_knowledge_search_keeps_scoped_weak_vector_hits(service, monkeypatch):
             }
         ],
     )
-    assert hits([0.0, 1.0], [entry.id]) == []
+    assert hits([0.0, 1.0], [entry.id], scope_cosine_floor=False) == []
 
 
 def test_semantic_search_reports_the_page_cap_without_a_score_floor(tmp_path, monkeypatch):
@@ -275,7 +284,8 @@ def test_semantic_search_reports_the_page_cap_without_a_score_floor(tmp_path, mo
     mode = {"saturated": False}
     seen = {}
 
-    def search(query, *, entry_ids, limit):
+    def search(query, *, entry_ids, limit, scope_cosine_floor=True):
+        assert scope_cosine_floor is False
         seen["ids"] = list(entry_ids)
         seen["limit"] = limit
         page = sorted(entry_id for entry_id in entry_ids if entry_id != "dy-123")[:2]
@@ -331,7 +341,8 @@ def test_semantic_search_marks_a_duplicate_filled_short_page_as_truncated(
     monkeypatch.setattr(service.embeddings, "signature", lambda: "test")
     mode = {"fill": True}
 
-    def search(query, *, entry_ids, limit):
+    def search(query, *, entry_ids, limit, scope_cosine_floor=True):
+        assert scope_cosine_floor is False
         count = limit if mode["fill"] else 1
         return [
             Evidence(

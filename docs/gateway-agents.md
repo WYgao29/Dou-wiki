@@ -284,7 +284,7 @@ Web 左侧「工作 → 博主日报」显示订阅状态、下一次检查时�
 
 收藏通过 `scan_favorites` 开始清点，可传 `folder_ids`、`include_images`、`directory_only` 和原会话 `gateway_context`。用 `get_favorites_import` / `list_favorites_imports` 读取批次，`set_favorites_selection` 保存选择，`confirm_favorites_import` 按已有授权确认，`retry_favorites_import` 按状态重试。没有新建 Web 表单或额外扫描模式参数；Web 保留已有批次管理。收藏子任务的 `favorites_context.batch_silent=true` 只抑制逐条完成消息，校正和分析仍须完成。
 
-专题研究先用 `search_knowledge` / `get_entry` 读取资料，通过 `create_topic` / `set_topic_sources` 保存范围；专题内只用 `search_topic` / `get_topic` 的当前启用来源回答。`search_knowledge` 传入 `entry_ids` 以及 `search_topic` 不设余弦下限，没有词面、灵感重叠且向量分为 0 的片段不会返回；不传 `entry_ids` 的全库检索仍丢掉纯向量相似度低于 0.32 的命中。没有证据时明确说明，不回退全库。用户要求保存或已有授权覆盖保存时，用 `save_topic_note(..., confirmed=true)` 逐字保存笔记。专题没有自动成果生成，Web 也不提供 AI 聊天。
+专题研究先用 `search_knowledge` / `get_entry` 读取资料，通过 `create_topic` / `set_topic_sources` 保存范围；专题内只用 `search_topic` / `get_topic` 的当前启用来源回答。没有证据时明确说明，不回退全库。用户要求保存或已有授权覆盖保存时，用 `save_topic_note(..., confirmed=true)` 逐字保存笔记。专题没有自动成果生成，Web 也不提供 AI 聊天。
 
 共享适用于单条、博主、收藏与合集。有效选项通过 `CaptureOptions.processing_key()` 比较，目前仅 `retention` 影响共享；旧 `allow_long / approve_cloud_analysis` 继续接收但不影响执行。`result.shared_capture_job_id` 指向实际执行者，`result.shared_job_status` 是其状态。按执行任务 ID 读取和提交材料，同一执行者由已约定的 Agent 处理；等待者保留自身任务 ID、灵感与原会话通知，不能对等待记录重复分析。
 

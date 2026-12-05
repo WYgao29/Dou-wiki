@@ -128,6 +128,7 @@ class EntriesMixin:
         include_stale: bool = False,
         limit: int = 10,
         entry_ids: list[str] | None = None,
+        scope_cosine_floor: bool = True,
     ):
         self.indexer.ensure_embedding_compatibility()
         return self.searcher.search(
@@ -135,6 +136,7 @@ class EntriesMixin:
             include_stale=include_stale,
             limit=limit,
             entry_ids=entry_ids,
+            scope_cosine_floor=scope_cosine_floor,
         )
 
     @staticmethod
