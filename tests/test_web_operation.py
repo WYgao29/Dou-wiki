@@ -877,5 +877,6 @@ def test_web_029_sidebar_keeps_settings_hub_and_paths(tmp_path) -> None:
         assert unverified["actions"][0]["href"] == "/settings/auth"
         switched = client.post("/api/settings/analysis-mode", json={"mode": "gateway"})
         assert switched.status_code == 200
-        warning = switched.json()["warning"]
-        assert warning is None
+        assert switched.json()["mode"] == "gateway"
+        assert "warning" not in switched.json()
+        assert service.database.worker_reload_requested_at() is None

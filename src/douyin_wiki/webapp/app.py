@@ -29,12 +29,11 @@ from ..config import (
 from ..errors import DouyinWikiError, EntryNotFoundError, JobStateError
 from ..localization import add_display_labels, label_entry_status
 from ..models import (
-    AnalysisMode,
     InspirationDraft,
     InspirationInput,
 )
+from ..operation import analysis_presentation
 from ..service import DouyinWikiService
-from ..setup import update_config_values, write_config
 from ..time_utils import beijing_iso, format_beijing
 from ..vault import entry_operation_observer
 from ..web_operation import WebOperationService
@@ -42,18 +41,6 @@ from .catalog import CONTENT_TYPE_LABELS, LibraryCatalog
 from .rendering import render_article, render_topic_note
 from .semantic_search import register_semantic_search
 from .version import WEB_VERSION
-
-ANALYSIS_MODE_INFO = {
-    "gateway": {
-        "label": "外部 Agent",
-        "web_copy": "等待外部 Agent 接续",
-        "detail": (
-            "下载和本地提取由后台完成；校正和分析要等 OpenClaw/Hermes 等外部 Agent。"
-            "网页不会自动分析，也不能单独完成入库整理。"
-        ),
-        "web_can_complete": False,
-    },
-}
 
 
 class CreateTopicRequest(BaseModel):
@@ -308,7 +295,6 @@ def create_app(
     catalog.refresh()
     notifier = ChangeNotifier(catalog.compute_fingerprint)
     operations = WebOperationService(core)
-    settings_lock = asyncio.Lock()
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -881,35 +867,8 @@ def create_app(
         raise HTTPException(status_code=410, detail="模型设置已停用")
 
     @app.post("/api/settings/analysis-mode")
-    async def save_analysis_mode(payload: AnalysisModeRequest):
-        async with settings_lock:
-            config_path_value = Path(app.state.config_path)
-            current_config = (
-                load_config(config_path_value) if config_path_value.exists() else app.state.config
-            )
-            updated = current_config.model_copy(update={"analysis_mode": AnalysisMode.GATEWAY})
-            if config_path_value.exists():
-                await asyncio.to_thread(
-                    update_config_values,
-                    config_path_value,
-                    {None: {"analysis_mode": payload.mode}},
-                )
-            else:
-                await asyncio.to_thread(write_config, updated, config_path_value, overwrite=True)
-            app.state.config = updated
-            core.config = updated
-            reload_result = operations.request_worker_reload()
-        info = ANALYSIS_MODE_INFO[payload.mode]
-        warning = None
-        return {
-            "status": "分析方式已保存",
-            "analysis_mode": payload.mode,
-            "analysis_mode_label": info["label"],
-            "web_copy": info["web_copy"],
-            "web_can_complete": info["web_can_complete"],
-            "worker_reload": reload_result.get("status"),
-            "warning": warning,
-        }
+    async def save_analysis_mode(_payload: AnalysisModeRequest):
+        return analysis_presentation(operations.analysis_mode)
 
     @app.post("/api/settings/model/test")
     async def test_model_settings():

@@ -173,7 +173,7 @@ body 使用 UI 14px / 22px、常规字重，保留抗锯齿和 100% text-size-ad
 
 页面不提供 AI 聊天、会话或消息操作、模型设置页、专题自动生成按钮、Shift+C 对话快捷键。信息、灵感及专题来源仍使用原右栏开合和焦点，保留阅读定位与高亮。
 
-`/settings/model` 不再显示设置页，打开后是「页面不存在」；校正和分析由外部 Agent 完成。`/settings/analysis` 只说明外部 Agent 状态。旧模型 HTTP 路径直接 `410`，完整清单见[README](../README.md#web-界面)。静态文件 `model-settings.js` 仍保留，页面不再加载它。
+`/settings/model` 不再显示设置页，打开后是「页面不存在」；校正和分析由外部 Agent 完成。`/settings/analysis` 只说明外部 Agent 状态。`POST /api/settings/analysis-mode` 不再写入配置，也不请求后台重启，只返回与 `GET /api/system/analysis` 相同的当前只读状态。旧模型 HTTP 路径直接 `410`，完整清单见[README](../README.md#web-界面)。静态文件 `model-settings.js` 仍保留，页面不再加载它。
 
 ## 操作页面
 

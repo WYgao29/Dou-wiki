@@ -11,7 +11,6 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from douyin_wiki.config import load_config
 from douyin_wiki.errors import EntryNotFoundError
 from douyin_wiki.models import EntryRecord, InspirationInput, JobStatus, RetentionPolicy
 from douyin_wiki.service import DouyinWikiService
@@ -1018,6 +1017,25 @@ def test_web_preserves_gateway_mode_with_retired_model_settings(tmp_path):
         assert client.get("/api/settings/model").status_code == 410
         saved = client.post("/api/settings/analysis-mode", json={"mode": "gateway"})
         assert saved.status_code == 200
-        assert saved.json()["analysis_mode"] == "gateway"
-        assert load_config(config_path).analysis_mode.value == "gateway"
+        assert saved.json()["mode"] == "gateway"
+        assert not config_path.exists()
         assert client.post("/api/settings/analysis-mode", json={"mode": "cloud"}).status_code == 422
+
+
+def test_analysis_mode_post_returns_the_current_status_without_writing(tmp_path):
+    config, service = _web_fixture(tmp_path)
+    config_path = tmp_path / "config.toml"
+    config_path.write_text('analysis_mode = "gateway"\n', encoding="utf-8")
+    written_at = config_path.stat().st_mtime_ns
+    app = create_app(config, config_path=config_path, service=service, start_watcher=False)
+    with local_client(app) as client:
+        saved = client.post("/api/settings/analysis-mode", json={"mode": "gateway"})
+        current = client.get("/api/system/analysis")
+    assert saved.status_code == 200
+    assert saved.json() == current.json()
+    assert saved.json()["mode"] == "gateway"
+    assert saved.json()["web_can_complete"] is False
+    assert "worker_reload" not in saved.json()
+    assert config_path.read_text(encoding="utf-8") == 'analysis_mode = "gateway"\n'
+    assert config_path.stat().st_mtime_ns == written_at
+    assert service.database.worker_reload_requested_at() is None
