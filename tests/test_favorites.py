@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import json
+import sqlite3
+import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 import pytest
 
@@ -139,6 +143,126 @@ async def test_concurrent_confirm_creates_one_child(service):
         results = list(pool.map(lambda _: service.favorites.confirm(parent.id), range(2)))
     assert results[0].id == results[1].id
     assert len([j for j in service.database.list_jobs() if j.kind == "capture"]) == 1
+
+
+async def test_mixed_selection_changes_commit_in_one_transaction(service, monkeypatch):
+    """Checking one work and unchecking another must not publish the half-updated list."""
+    parent = await scan(service, snapshot(kinds=[(A, "video"), (B, "video")]), select=False)
+    service.favorites.select(parent.id, selected=True, work_ids=[B])
+    snapshots: list[dict[str, int]] = []
+
+    @contextmanager
+    def connect():
+        conn = sqlite3.connect(service.database.path, timeout=30)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON")
+        wrote = False
+
+        def trace(sql: str) -> None:
+            nonlocal wrote
+            folded = " ".join(sql.split()).lower()
+            if "update favorites_items set selected" in folded:
+                wrote = True
+
+        conn.set_trace_callback(trace)
+        try:
+            yield conn
+            if wrote:
+                rows = conn.execute(
+                    "SELECT work_id, selected FROM favorites_items WHERE parent_id=?",
+                    (parent.id,),
+                ).fetchall()
+                snapshots.append({row["work_id"]: row["selected"] for row in rows})
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.set_trace_callback(None)
+            conn.close()
+
+    monkeypatch.setattr(service.database, "connect", connect)
+    service.favorites.select(parent.id, changes=[(A, True), (B, False)])
+    assert snapshots == [{A: 1, B: 0}]
+    service.favorites.confirm(parent.id)
+    children = [job for job in service.database.list_jobs() if job.kind == "capture"]
+    assert {job.request.share_text.rsplit("/", 1)[-1] for job in children} == {A}
+
+
+async def test_filtered_selection_reads_titles_inside_the_write_transaction(service, monkeypatch):
+    parent = await scan(service, snapshot(kinds=[(A, "video"), (B, "video")]), select=False)
+    started, release = threading.Event(), threading.Event()
+    original = service.favorites.store.select
+
+    def wait_then_select(*args, **kwargs):
+        started.set()
+        assert release.wait(5), "筛选选择没有等到标题改写"
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(service.favorites.store, "select", wait_then_select)
+
+    def retitle() -> None:
+        assert started.wait(5), "筛选选择没有进入写入"
+        with service.database.connect() as conn:
+            for work_id, title in ((A, "不再匹配"), (B, f"改成包含 {A}")):
+                row = conn.execute(
+                    "SELECT data_json FROM favorites_items WHERE parent_id=? AND work_id=?",
+                    (parent.id, work_id),
+                ).fetchone()
+                payload = json.loads(row["data_json"])
+                payload["title"] = title
+                conn.execute(
+                    "UPDATE favorites_items SET data_json=? WHERE parent_id=? AND work_id=?",
+                    (json.dumps(payload, ensure_ascii=False), parent.id, work_id),
+                )
+        release.set()
+
+    worker = threading.Thread(target=retitle)
+    worker.start()
+    service.favorites.select_filtered(parent.id, selected=True, query=A)
+    worker.join(5)
+    assert not worker.is_alive()
+    chosen = {
+        item["work_id"]
+        for item in service.favorites.get(parent.id)["items"]
+        if item["selected"]
+    }
+    assert chosen == {B}
+
+
+async def test_confirmed_batch_rejects_mixed_selection_changes(service):
+    from douyin_wiki.webapp.app import create_app
+    from tests.support.web import local_client
+
+    parent = await scan(service, snapshot(kinds=[(A, "video"), (B, "video")]), select=False)
+    service.favorites.select(parent.id, selected=True, work_ids=[A])
+    service.favorites.confirm(parent.id)
+    app = create_app(
+        service.config,
+        config_path=service.config.vault_path / "unused-config.toml",
+        service=service,
+        start_watcher=False,
+    )
+    with local_client(app) as client:
+        denied = client.post(
+            f"/api/favorites/imports/{parent.id}/selection",
+            json={
+                "changes": [
+                    {"work_id": B, "selected": True},
+                    {"work_id": A, "selected": False},
+                ]
+            },
+        )
+    assert denied.status_code == 409
+    assert "待选择" in denied.json()["detail"]
+    chosen = {
+        item["work_id"]
+        for item in service.favorites.get(parent.id)["items"]
+        if item["selected"]
+    }
+    children = [job for job in service.database.list_jobs() if job.kind == "capture"]
+    assert chosen == {A}
+    assert {job.request.share_text.rsplit("/", 1)[-1] for job in children} == {A}
 
 
 async def test_selection_is_whole_inventory_and_rejects_unknown_ids(service):

@@ -258,7 +258,33 @@ class FavoritesStore:
             ).fetchall()
         return [{**dict(r), "work": json.loads(r["data_json"])} for r in rows]
 
-    def select(self, job_id: str, *, selected: bool, work_ids=None, folder_id=None) -> None:
+    def select(
+        self,
+        job_id: str,
+        *,
+        selected: bool | None = None,
+        work_ids=None,
+        folder_id=None,
+        changes: list[tuple[str, bool]] | None = None,
+        resolve_ids=None,
+    ) -> None:
+        if changes is not None:
+            if (
+                selected is not None
+                or work_ids is not None
+                or folder_id is not None
+                or resolve_ids is not None
+            ):
+                raise ValueError("混合选择不能同时指定整批选择或筛选")
+            if not changes:
+                raise ValueError("选择变更不能为空")
+            seen = [work_id for work_id, _wanted in changes]
+            if len(set(seen)) != len(seen):
+                raise ValueError("同一作品不能在一次选择里重复出现")
+        elif selected is None:
+            raise ValueError("必须指定选择结果")
+        elif resolve_ids is not None and work_ids is not None:
+            raise ValueError("筛选选择不能同时指定作品")
         with self.database.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             run = self._run(conn, job_id)
@@ -269,21 +295,37 @@ class FavoritesStore:
             ).fetchall()
             if folder_id and folder_id not in {f["id"] for f in run["snapshot"].get("folders", [])}:
                 raise JobStateError("收藏夹不属于当前清单")
-            if work_ids is not None and not set(work_ids).issubset({r["work_id"] for r in rows}):
-                raise JobStateError("作品不属于当前清单")
-            wanted = set(work_ids) if work_ids is not None else None
-            targets = []
-            for row in rows:
-                work = json.loads(row["data_json"])
-                if wanted is not None and row["work_id"] not in wanted:
-                    continue
-                if folder_id and folder_id not in work.get("folder_ids", []):
-                    continue
-                if selected and not eligible(work, run["options"]):
-                    if wanted is not None:
+            if resolve_ids is not None:
+                work_ids = list(resolve_ids(conn, run))
+            if changes is not None:
+                known = {row["work_id"]: row for row in rows}
+                targets = []
+                for work_id, want in changes:
+                    row = known.get(work_id)
+                    if row is None:
+                        raise JobStateError("作品不属于当前清单")
+                    work = json.loads(row["data_json"])
+                    if want and not eligible(work, run["options"]):
                         raise JobStateError("该作品类型未选择、不支持或不可用")
-                    continue
-                targets.append((int(selected), job_id, row["work_id"]))
+                    targets.append((int(want), job_id, work_id))
+            else:
+                if work_ids is not None and not set(work_ids).issubset(
+                    {row["work_id"] for row in rows}
+                ):
+                    raise JobStateError("作品不属于当前清单")
+                wanted = set(work_ids) if work_ids is not None else None
+                targets = []
+                for row in rows:
+                    work = json.loads(row["data_json"])
+                    if wanted is not None and row["work_id"] not in wanted:
+                        continue
+                    if folder_id and folder_id not in work.get("folder_ids", []):
+                        continue
+                    if selected and not eligible(work, run["options"]):
+                        if wanted is not None:
+                            raise JobStateError("该作品类型未选择、不支持或不可用")
+                        continue
+                    targets.append((int(selected), job_id, row["work_id"]))
             conn.executemany(
                 "UPDATE favorites_items SET selected=?,selection_explicit=1 "
                 "WHERE parent_id=? AND work_id=?",

@@ -86,6 +86,7 @@ async def ux_ui():
     states["works"]["summary"]["in_library"] = 1
     calls = []
     fail_selection = False
+    gate = {"hold": None}
 
     async def handler(route):
         nonlocal fail_selection
@@ -119,15 +120,25 @@ async def ux_ui():
                     fail_selection = False
                     await route.fulfill(status=500, json={"detail": "模拟保存失败"})
                     return
-                targets = body.get("work_ids")
-                filters = body.get("filters") or {}
-                for item in data["items"]:
-                    if targets is not None and item["work_id"] not in targets:
-                        continue
-                    if filters.get("query") and filters["query"] not in item["title"]:
-                        continue
-                    if not item["entry_id"]:
-                        item["selected"] = body["selected"]
+                hold = gate["hold"]
+                if hold is not None:
+                    hold["started"].set()
+                    await hold["release"].wait()
+                if body.get("changes"):
+                    for change in body["changes"]:
+                        for item in data["items"]:
+                            if item["work_id"] == change["work_id"] and not item["entry_id"]:
+                                item["selected"] = bool(change["selected"])
+                else:
+                    targets = body.get("work_ids")
+                    filters = body.get("filters") or {}
+                    for item in data["items"]:
+                        if targets is not None and item["work_id"] not in targets:
+                            continue
+                        if filters.get("query") and filters["query"] not in item["title"]:
+                            continue
+                        if not item["entry_id"]:
+                            item["selected"] = body["selected"]
                 data["summary"]["selected"] = sum(
                     i["selected"] and not i["entry_id"] for i in data["items"]
                 )
@@ -221,7 +232,12 @@ async def ux_ui():
             fail_selection = True
 
         yield SimpleNamespace(
-            page=page, open=open_page, calls=calls, states=states, fail_next=fail_next
+            page=page,
+            open=open_page,
+            calls=calls,
+            states=states,
+            fail_next=fail_next,
+            gate=gate,
         )
         await browser.close()
 
@@ -322,6 +338,37 @@ async def test_exclude_filtered_keeps_selections_outside_the_search(ux_ui):
     assert request["body"]["filters"]["query"] == "目标标题1"
 
 
+async def test_opposite_choices_are_one_request_and_confirm_waits(ux_ui):
+    import asyncio
+
+    await ux_ui.open()
+    page = ux_ui.page
+    hold = {"started": asyncio.Event(), "release": asyncio.Event()}
+    ux_ui.gate["hold"] = hold
+    try:
+        await page.evaluate("""() => {
+          const boxes = [...document.querySelectorAll("#favorites-items input[data-work]")];
+          boxes[0].click();
+          boxes[1].click();
+        }""")
+        await expect(page.locator("#favorites-confirm")).to_be_disabled()
+        await asyncio.wait_for(hold["started"].wait(), 3)
+        saves = [call for call in ux_ui.calls if call["path"].endswith("/selection")]
+        assert len(saves) == 1
+        assert saves[0]["body"]["changes"] == [
+            {"work_id": "10000", "selected": False},
+            {"work_id": "10001", "selected": True},
+        ]
+        await expect(page.locator("#favorites-confirm")).to_be_disabled()
+    finally:
+        hold["release"].set()
+        ux_ui.gate["hold"] = None
+    await page.get_by_text("选择已保存", exact=True).wait_for()
+    saves = [call for call in ux_ui.calls if call["path"].endswith("/selection")]
+    assert len(saves) == 1
+    assert await page.locator("#favorites-confirm").is_enabled()
+
+
 async def test_fast_choices_are_batched_without_locking_the_page(ux_ui):
     await ux_ui.open()
     checks = ux_ui.page.locator("#favorites-items input[data-work]")
@@ -331,7 +378,10 @@ async def test_fast_choices_are_batched_without_locking_the_page(ux_ui):
     await ux_ui.page.wait_for_timeout(700)
     saves = [c for c in ux_ui.calls if c["path"].endswith("/selection")]
     assert len(saves) == 1
-    assert saves[0]["body"]["work_ids"] == ["10001", "10002"]
+    assert saves[0]["body"]["changes"] == [
+        {"work_id": "10001", "selected": True},
+        {"work_id": "10002", "selected": True},
+    ]
 
 
 async def test_inventory_hides_partial_confirmation_and_can_stop(ux_ui):

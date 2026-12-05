@@ -148,9 +148,11 @@
     if (!pending.size) return;
     const batch = new Map(pending), target = jobId;
     const task = (async () => {
-      for (const selected of [true, false]) {
-        const ids = [...batch].filter(([, change]) => change.selected === selected).map(([id]) => id);
-        if (ids.length) await request(base + "/" + encodeURIComponent(target) + "/selection", {selected, work_ids: ids});
+      const changes = [...batch].map(([work_id, change]) => ({
+        work_id, selected: change.selected,
+      }));
+      if (changes.length) {
+        await request(base + "/" + encodeURIComponent(target) + "/selection", {changes});
       }
       await load();
       for (const [id, change] of batch) if (pending.get(id) === change) pending.delete(id);

@@ -17,7 +17,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from watchfiles import awatch
 
@@ -263,12 +263,38 @@ class FavoritesFilterBody(BaseModel):
     only_unimported: bool = False
 
 
+class FavoritesSelectionChange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    work_id: str = Field(min_length=1)
+    selected: bool
+
+
 class FavoritesSelectionBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    selected: bool
+    selected: bool | None = None
     work_ids: list[str] | None = None
     folder_id: str | None = None
     filters: FavoritesFilterBody | None = None
+    changes: list[FavoritesSelectionChange] | None = None
+
+    @model_validator(mode="after")
+    def one_selection_shape(self) -> FavoritesSelectionBody:
+        if self.changes is not None:
+            if (
+                self.selected is not None
+                or self.work_ids is not None
+                or self.folder_id is not None
+                or self.filters is not None
+            ):
+                raise ValueError("混合选择不能同时指定整批选择或筛选")
+            if not self.changes:
+                raise ValueError("选择变更不能为空")
+            work_ids = [item.work_id for item in self.changes]
+            if len(set(work_ids)) != len(work_ids):
+                raise ValueError("同一作品不能在一次选择里重复出现")
+        elif self.selected is None:
+            raise ValueError("必须指定选择结果")
+        return self
 
 
 class FavoritesConfirmBody(BaseModel):
@@ -955,6 +981,14 @@ def create_app(
 
     @app.post("/api/favorites/imports/{job_id}/selection")
     async def favorites_selection(job_id: str, body: FavoritesSelectionBody):
+        if body.changes is not None:
+            return add_display_labels(
+                await favorites_call(
+                    core.favorites.select,
+                    job_id,
+                    changes=[(item.work_id, item.selected) for item in body.changes],
+                )
+            )
         if body.filters is not None:
             if body.work_ids is not None or body.folder_id is not None:
                 raise HTTPException(422, "筛选选择不能同时指定作品或收藏夹")
@@ -968,7 +1002,11 @@ def create_app(
             )
         return add_display_labels(
             await favorites_call(
-                core.favorites.select, job_id, **body.model_dump(exclude={"filters"})
+                core.favorites.select,
+                job_id,
+                selected=body.selected,
+                work_ids=body.work_ids,
+                folder_id=body.folder_id,
             )
         )
 

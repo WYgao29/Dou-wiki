@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections import Counter
 from typing import TYPE_CHECKING
 
@@ -337,8 +338,22 @@ class FavoritesService:
             if not self.database.get_job(job_id).artifacts.get("user_deleted")
         ]
 
-    def select(self, job_id: str, *, selected: bool, work_ids=None, folder_id=None):
-        self.store.select(job_id, selected=selected, work_ids=work_ids, folder_id=folder_id)
+    def select(
+        self,
+        job_id: str,
+        *,
+        selected: bool | None = None,
+        work_ids=None,
+        folder_id=None,
+        changes: list[tuple[str, bool]] | None = None,
+    ):
+        self.store.select(
+            job_id,
+            selected=selected,
+            work_ids=work_ids,
+            folder_id=folder_id,
+            changes=changes,
+        )
         return self.get(job_id)
 
     @staticmethod
@@ -363,25 +378,48 @@ class FavoritesService:
         only_new=False,
         only_unimported=False,
     ):
-        # The store validates eligibility and applies the whole selection in one transaction.
-        run = self.store.load(job_id)
-        items = self._items(job_id, run)
-        previous_ids = self.store.previous_work_ids(job_id)
-        for item in items:
-            item["is_new"] = item["work_id"] not in previous_ids
-        filtered = self._filter_items(
-            items,
-            folder_id=folder_id,
-            query=query,
-            only_new=only_new,
-            only_unimported=only_unimported,
+        def resolve_ids(conn, run):
+            # IDs are resolved after BEGIN IMMEDIATE, from the rows this transaction sees.
+            previous_ids = set(run["snapshot"].get("_baseline_work_ids", []))
+            intact = {
+                row["video_id"]: row["id"]
+                for row in conn.execute(
+                    "SELECT e.* FROM entries e JOIN favorites_items f ON e.video_id=f.work_id "
+                    "WHERE f.parent_id=?",
+                    (job_id,),
+                )
+                if self._entry_intact(row)
+            }
+            items = []
+            for row in conn.execute(
+                "SELECT work_id,data_json FROM favorites_items WHERE parent_id=?",
+                (job_id,),
+            ):
+                work = json.loads(row["data_json"])
+                items.append(
+                    {
+                        **work,
+                        "entry_id": intact.get(row["work_id"]),
+                        "is_new": row["work_id"] not in previous_ids,
+                    }
+                )
+            filtered = self._filter_items(
+                items,
+                folder_id=folder_id,
+                query=query,
+                only_new=only_new,
+                only_unimported=only_unimported,
+            )
+            return [
+                item["work_id"]
+                for item in filtered
+                if not selected or (eligible(item, run["options"]) and not item["entry_id"])
+            ]
+
+        self.store.select(
+            job_id, selected=selected, folder_id=folder_id, resolve_ids=resolve_ids
         )
-        work_ids = [
-            i["work_id"]
-            for i in filtered
-            if not selected or (eligible(i, run["options"]) and not i["entry_id"])
-        ]
-        return self.select(job_id, selected=selected, work_ids=work_ids, folder_id=folder_id)
+        return self.get(job_id)
 
     def confirm(self, job_id: str, *, accept_partial=False):
         with self.core.vault.entry_operations_locked():
