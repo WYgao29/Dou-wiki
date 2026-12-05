@@ -169,7 +169,10 @@ function currentLibraryURL() {
 function writeStateToURL(mode = "replace") {
   if (state.currentEntry) return;
   const method = mode === "push" ? "pushState" : "replaceState";
-  history[method]({}, "", currentLibraryURL());
+  const current = history.state && typeof history.state === "object" ? history.state : {};
+  // A new history entry starts empty; the previous entry already stored its scroll.
+  // Replacing the library URL must keep that scroll, or Back/Forward loses it.
+  history[method](mode === "push" ? {} : {...current}, "", currentLibraryURL());
 }
 
 function rememberLibraryScroll() {

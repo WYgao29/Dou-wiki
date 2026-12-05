@@ -324,3 +324,37 @@ async def test_browser_back_and_forward_restore_library_scroll():
         await page.locator("#article-content .article-body").wait_for()
         await page.go_back()
         await assert_restored()
+
+
+async def test_sort_replace_keeps_scroll_when_returning_from_the_next_entry():
+    async with browser_fixture(prepare=_tall_library) as (page, _topics, _gates):
+        await page.set_viewport_size({"width": 1440, "height": 640})
+        main = page.locator("#main-content")
+        await page.wait_for_function(
+            "() => document.querySelector('#main-content').scrollHeight > 2000"
+        )
+        await main.evaluate("node => { node.scrollTop = 480 }")
+        await page.wait_for_function(
+            "() => history.state && history.state.libraryScrollTop === 480"
+        )
+        await page.locator(".nav-item[data-section='recent']").click()
+        await page.wait_for_function("() => location.search.includes('section=recent')")
+        await page.go_back()
+        await page.wait_for_function("() => !location.search.includes('section=recent')")
+        await page.wait_for_function(
+            "() => state.libraryLoaded && state.pendingLibraryScope === null"
+        )
+        assert abs(await main.evaluate("node => node.scrollTop") - 480) <= 1
+        await page.locator("#sort-select").select_option("title_asc")
+        await page.wait_for_function("() => location.search.includes('sort=title_asc')")
+        await page.wait_for_timeout(50)
+        assert abs(await main.evaluate("node => node.scrollTop") - 480) <= 1
+        assert await page.evaluate("() => history.state && history.state.libraryScrollTop") == 480
+        await page.go_forward()
+        await page.wait_for_function("() => location.search.includes('section=recent')")
+        await page.go_back()
+        await page.wait_for_function("() => location.search.includes('sort=title_asc')")
+        await page.wait_for_function(
+            "() => state.libraryLoaded && state.pendingLibraryScope === null"
+        )
+        assert abs(await main.evaluate("node => node.scrollTop") - 480) <= 1
