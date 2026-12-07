@@ -295,8 +295,10 @@ NON_RETRYABLE_ERROR_CODES = frozenset({"live_photo_unsupported"})
 
 
 def error_blocks_retry(job: JobRecord) -> bool:
-    """Live Photo cannot succeed on retry until the product supports it."""
-    return (job.error_code or "") in NON_RETRYABLE_ERROR_CODES
+    """Retry cannot succeed for Live Photo, or for a creator link that will not resolve."""
+    if (job.error_code or "") in NON_RETRYABLE_ERROR_CODES:
+        return True
+    return _creator_share_retry_wont_help(job)
 
 
 def retryable(job: JobRecord) -> bool:
@@ -421,6 +423,12 @@ _NOT_CREATOR_HOME_MARKERS = (
     "请提供博主主页或完整的抖音分享短链",
 )
 _CREATOR_LINK_NEXT_STEP = "下一步：换一条博主主页链接，或到「导入博主」重新粘贴。"
+# These share failures are properties of the link. Another attempt returns the same error.
+_NON_RETRYABLE_SHARE_MARKERS = (
+    "短链已解析，但没有得到抖音作品 ID",
+    "重定向次数过多",
+    "作品 ID 不一致",
+)
 _TRANSIENT_NETWORK_MARKERS = (
     "timeout",
     "timed out",
@@ -436,13 +444,24 @@ _TRANSIENT_NETWORK_MARKERS = (
 )
 
 
+def _creator_share_retry_wont_help(job: JobRecord) -> bool:
+    """True when this creator import failed on the link itself, not on transport."""
+    if job.kind != "creator_import" or job.artifacts.get("creator_action") == "daily_report":
+        return False
+    if (job.error_code or "") != "invalid_share_text":
+        return False
+    reason = job.error_message or ""
+    return any(marker in reason for marker in _NON_RETRYABLE_SHARE_MARKERS)
+
+
 def _creator_import_failure_message(job: JobRecord) -> str:
     reason = job.error_message or "任务失败，可在确认原因后重试。"
     if any(marker in reason for marker in _NOT_CREATOR_HOME_MARKERS):
         return f"{reason} {_CREATOR_LINK_NEXT_STEP}"
     lowered = reason.lower()
-    can_retry = job.error_code in {"invalid_share_text", "creator_scan_network"} or any(
-        marker in lowered for marker in _TRANSIENT_NETWORK_MARKERS
+    can_retry = not _creator_share_retry_wont_help(job) and (
+        job.error_code in {"invalid_share_text", "creator_scan_network"}
+        or any(marker in lowered for marker in _TRANSIENT_NETWORK_MARKERS)
     )
     if can_retry and "重试" not in reason:
         return f"{reason} 可以重试。"

@@ -301,7 +301,47 @@ def test_creator_import_failure_copy_matches_the_retry_action() -> None:
     message = message_for_user(short_link, analysis_mode="gateway")
     assert message == "无法解析抖音短链 可以重试。"
     assert "换一条博主主页链接" not in message
+    assert retryable(short_link) is True
     assert next_action_for(short_link, analysis_mode="gateway")["code"] == "retry"
+
+    already_says_retry = _job(
+        JobStatus.FAILED,
+        kind="creator_import",
+        error_code="invalid_share_text",
+        error_message="无法解析抖音短链，请重试",
+    )
+    assert (
+        message_for_user(already_says_retry, analysis_mode="gateway")
+        == "无法解析抖音短链，请重试"
+    )
+    assert next_action_for(already_says_retry, analysis_mode="gateway")["code"] == "retry"
+
+    for text in (
+        "短链已解析，但没有得到抖音作品 ID",
+        "抖音短链重定向次数过多",
+        "短链重定向中的作品 ID 不一致",
+    ):
+        stuck = _job(
+            JobStatus.FAILED,
+            kind="creator_import",
+            error_code="invalid_share_text",
+            error_message=text,
+        )
+        assert message_for_user(stuck, analysis_mode="gateway") == text
+        assert "可以重试" not in message_for_user(stuck, analysis_mode="gateway")
+        assert retryable(stuck) is False
+        presented = present_job(stuck, analysis_mode="gateway")
+        assert presented["retryable"] is False
+        assert presented["next_action"] is None
+
+    other_kind = _job(
+        JobStatus.FAILED,
+        kind="capture",
+        error_code="invalid_share_text",
+        error_message="短链已解析，但没有得到抖音作品 ID",
+    )
+    assert retryable(other_kind) is True
+    assert next_action_for(other_kind, analysis_mode="gateway")["code"] == "retry"
 
     daily = _job(
         JobStatus.FAILED,
@@ -326,6 +366,19 @@ def test_creator_import_failure_copy_matches_the_retry_action() -> None:
         assert message_for_user(wrong, analysis_mode="gateway") == (
             f"{text} 下一步：换一条博主主页链接，或到「导入博主」重新粘贴。"
         )
+        assert "可以重试" not in message_for_user(wrong, analysis_mode="gateway")
+        assert retryable(wrong) is True
+        assert next_action_for(wrong, analysis_mode="gateway")["code"] == "retry"
+
+    daily_stuck = _job(
+        JobStatus.FAILED,
+        kind="creator_import",
+        error_code="invalid_share_text",
+        error_message="抖音短链重定向次数过多",
+        artifacts={"creator_action": "daily_report"},
+    )
+    assert message_for_user(daily_stuck, analysis_mode="gateway") == "抖音短链重定向次数过多"
+    assert next_action_for(daily_stuck, analysis_mode="gateway")["code"] == "retry"
 
     network = _job(
         JobStatus.FAILED,
