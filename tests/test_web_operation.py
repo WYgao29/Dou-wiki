@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 import httpx
 import pytest
 
@@ -764,6 +766,108 @@ def test_delete_import_history_rejects_a_status_change(tmp_path, monkeypatch) ->
         )
     assert response.status_code == 409
     assert service.database.get_job(parent.id).status == JobStatus.QUEUED
+
+
+def test_idle_import_batch_rolls_back_when_a_later_row_conflicts(tmp_path, monkeypatch) -> None:
+    """A mid-batch conflict restores rows already deleted in the same transaction."""
+    config, service = _web_fixture(tmp_path)
+    stamps = {
+        "head": "2026-04-03T00:00:00+00:00",
+        "conflict": "2026-04-02T00:00:00+00:00",
+        "tail": "2026-04-01T00:00:00+00:00",
+    }
+
+    def make(name: str):
+        job = service.database.create_job(
+            CaptureRequest(
+                share_text=(
+                    "https://www.douyin.com/user/self?showTab=favorite_collection"
+                    f"&batch={name}"
+                )
+            ),
+            kind="favorites_import",
+            status=JobStatus.FAILED,
+            progress=1,
+        )
+        with service.database.connect() as conn:
+            conn.execute(
+                "UPDATE jobs SET created_at=?, updated_at=? WHERE id=?",
+                (stamps[name], stamps[name], job.id),
+            )
+            conn.execute(
+                "INSERT INTO favorites_runs(parent_id, options_json, confirmed) VALUES (?,?,0)",
+                (job.id, "{}"),
+            )
+            conn.execute(
+                """INSERT INTO favorites_items
+                   (parent_id, work_id, position, data_json, selected)
+                   VALUES (?,?,?,?,1)""",
+                (job.id, f"work-{name}", 0, "{}"),
+            )
+        return job.id
+
+    head, conflict, tail = make("head"), make("conflict"), make("tail")
+    assert service.favorites.store.parent_ids() == [head, conflict, tail]
+    statements: list[str] = []
+    original_connect = service.database.connect
+
+    @contextmanager
+    def tracing_connect():
+        with original_connect() as conn:
+            conn.set_trace_callback(statements.append)
+            yield conn
+
+    original_get = service.database.get_job
+
+    def get_job(job_id):
+        job = original_get(job_id)
+        if job_id == conflict:
+            with original_connect() as conn:
+                conn.execute(
+                    "UPDATE jobs SET updated_at=? WHERE id=?",
+                    ("1999-01-01T00:00:00+00:00", job_id),
+                )
+        return job
+
+    monkeypatch.setattr(service.database, "connect", tracing_connect)
+    monkeypatch.setattr(service.database, "get_job", get_job)
+    app = create_app(config, service=service, start_watcher=False)
+    with local_client(app) as client:
+        response = client.post("/api/favorites/cache/clear", json={"confirmed": True})
+    assert response.status_code == 409
+    assert "任务状态已改变" in response.json()["detail"]
+    begin_at = max(
+        index for index, item in enumerate(statements) if item.strip().upper() == "BEGIN IMMEDIATE"
+    )
+    transaction = statements[begin_at:]
+    job_deletes = [
+        item
+        for item in transaction
+        if item.lstrip().upper().startswith("DELETE FROM JOBS")
+    ]
+    assert transaction[-1] == "ROLLBACK"
+    assert job_deletes and {head} == {
+        item.split("id='", 1)[1].split("'", 1)[0] for item in job_deletes
+    }
+    assert all(conflict not in item and tail not in item for item in job_deletes)
+    with original_connect() as conn:
+        rows = conn.execute(
+            "SELECT id, status, updated_at FROM jobs WHERE id IN (?,?,?) ORDER BY created_at DESC",
+            (head, conflict, tail),
+        ).fetchall()
+        items = conn.execute(
+            "SELECT parent_id, work_id FROM favorites_items ORDER BY parent_id"
+        ).fetchall()
+    assert [(row["id"], row["status"], row["updated_at"]) for row in rows] == [
+        (head, "failed", stamps["head"]),
+        (conflict, "failed", "1999-01-01T00:00:00+00:00"),
+        (tail, "failed", stamps["tail"]),
+    ]
+    assert {(row["parent_id"], row["work_id"]) for row in items} == {
+        (head, "work-head"),
+        (conflict, "work-conflict"),
+        (tail, "work-tail"),
+    }
 
 
 def test_clear_favorites_cache_rejects_confirmation_without_a_new_timestamp(

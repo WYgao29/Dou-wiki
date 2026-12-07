@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import subprocess
+from contextlib import suppress
 from pathlib import Path
 
 import httpx
@@ -295,6 +296,149 @@ async def test_video_auth_range_probe_stops_without_following_redirects(tmp_path
     assert requested == ["/media", "/huge"]
     assert huge == "已下载开头 4096 字节。"
     assert written["bytes"] < 64 * 1024
+
+
+@pytest.mark.asyncio
+async def test_video_auth_range_probe_partial_content_stops_like_a_full_response(
+    tmp_path: Path,
+) -> None:
+    downloader = YtDlpDownloader(MediaSettings(), tmp_path / "browser")
+    requested: list[str] = []
+    header_blobs: list[bytes] = []
+    written = {"partial": 0, "chunked": 0}
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+        except asyncio.IncompleteReadError:
+            writer.close()
+            return
+        header_blobs.append(head)
+        path = head.decode("latin1").split(" ", 2)[1]
+        requested.append(path)
+        if path.startswith("/partial"):
+            writer.write(
+                b"HTTP/1.1 206 Partial Content\r\n"
+                b"Content-Range: bytes 0-1048575/1048576\r\n"
+                b"Content-Length: 1048576\r\n"
+                b"Connection: close\r\n\r\n" + (b"y" * 8192)
+            )
+            await writer.drain()
+            written["partial"] += 8192
+            try:
+                extra = await asyncio.wait_for(reader.read(1), timeout=1)
+            except TimeoutError:
+                extra = b"still-open"
+            if extra != b"":
+                written["partial"] = 1024 * 1024
+        elif path.startswith("/chunked"):
+            body = b"z" * 8192
+            chunk = f"{len(body):X}\r\n".encode() + body + b"\r\n0\r\n\r\n"
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+                b"Connection: close\r\n\r\n" + chunk
+            )
+            await writer.drain()
+            written["chunked"] += 8192
+            try:
+                extra = await asyncio.wait_for(reader.read(1), timeout=1)
+            except TimeoutError:
+                extra = b"still-open"
+            if extra != b"":
+                written["chunked"] = 1024 * 1024
+        elif path.startswith("/denied"):
+            writer.write(
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 12\r\n"
+                b"Connection: close\r\n\r\n" + b"not-the-media"
+            )
+            await writer.drain()
+        else:
+            writer.write(
+                b"HTTP/1.1 302 Found\r\nLocation: /secret\r\n"
+                b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            await writer.drain()
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except (BrokenPipeError, ConnectionResetError, RuntimeError):
+            return
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        partial = await downloader._range_probe_note(f"http://127.0.0.1:{port}/partial")
+        chunked = await downloader._range_probe_note(f"http://127.0.0.1:{port}/chunked")
+        denied = await downloader._range_probe_note(f"http://127.0.0.1:{port}/denied")
+        redirected = await downloader._range_probe_note(f"http://127.0.0.1:{port}/bounce")
+    finally:
+        server.close()
+        await server.wait_closed()
+    assert partial == "已下载开头 4096 字节。"
+    assert chunked == "已下载开头 4096 字节。"
+    assert written["partial"] < 64 * 1024
+    assert written["chunked"] < 64 * 1024
+    assert denied == "开头一段返回 HTTP 403。结论仍按已拿到的媒体地址。"
+    assert redirected == "开头一段返回 HTTP 302。结论仍按已拿到的媒体地址。"
+    assert requested == ["/partial", "/chunked", "/denied", "/bounce"]
+    assert all(b"cookie:" not in blob.lower() for blob in header_blobs)
+
+
+@pytest.mark.asyncio
+async def test_video_auth_range_probe_timeout_does_not_reject_captured_media(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    downloader = YtDlpDownloader(MediaSettings(), tmp_path / "browser")
+    requested: list[str] = []
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+        except asyncio.IncompleteReadError:
+            writer.close()
+            return
+        requested.append(head.decode("latin1").split(" ", 2)[1])
+        with suppress(ConnectionResetError, asyncio.IncompleteReadError):
+            await reader.read(1)
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except (BrokenPipeError, ConnectionResetError, RuntimeError):
+            return
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+
+    async def captured(_url: str):
+        return CdnCaptureOutcome(
+            media=CapturedCdnMedia(
+                video_url=f"http://127.0.0.1:{port}/hang",
+                page_title="超时探测",
+            )
+        )
+
+    async def supplement(_url: str):
+        return "yt-dlp 补充探测成功，未作为判定依据。"
+
+    monkeypatch.setattr(downloader, "_capture_cdn_outcome", captured)
+    monkeypatch.setattr(downloader, "_yt_dlp_supplement_note", supplement)
+    started = asyncio.get_running_loop().time()
+    try:
+        result = await asyncio.wait_for(
+            downloader.check_auth(video_url="https://www.douyin.com/video/123"),
+            timeout=30,
+        )
+    finally:
+        server.close()
+        await server.wait_closed()
+    elapsed = asyncio.get_running_loop().time() - started
+    assert 10 <= elapsed < 30
+    assert result.state == "ready" and result.ok is True and result.server_verified is True
+    assert result.message == "专用浏览器已解析到可下载媒体地址。"
+    assert "Timeout" in result.detail
+    assert "未能下载" in result.detail
+    assert "结论仍按已拿到的媒体地址" in result.detail
+    assert requested == ["/hang"]
 
 
 @pytest.mark.asyncio
