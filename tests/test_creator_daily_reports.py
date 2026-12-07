@@ -2429,3 +2429,33 @@ async def test_other_creators_profile_preview_cannot_override_verified_zero(dail
     report = service.daily_reports.get()
     assert "本期没有发布新视频" in report["markdown"]
     assert "next_retry_at" not in report["sources"][0]
+
+
+@pytest.mark.asyncio
+async def test_daily_rescan_generic_failure_keeps_dispatched_children(daily) -> None:
+    service, feeds, now = daily
+    reports = service.daily_reports
+    reports.configure([ALICE])
+    feeds[ALICE] = feed(ALICE, "甲", [work(31, CUTOFF - timedelta(hours=4))], complete=False)
+    now[0] = CUTOFF
+    worker = Worker(service)
+    parent = await worker.run_once()
+    child = await worker.run_once()
+    assert parent.result["child_job_ids"] == [child.id]
+
+    now[0] += timedelta(minutes=15)
+    feeds[ALICE] = InvalidShareTextError("无法解析抖音短链")
+    reports.tick()
+    for _ in range(6):
+        if await worker.run_once() is None:
+            break
+    failed = service.database.get_job(parent.id)
+    assert failed.status == JobStatus.FAILED
+    assert failed.error_code == "invalid_share_text"
+    assert failed.result["child_job_ids"] == [child.id]
+    assert "details" in failed.result
+
+    service.refresh_creator_parent(parent.id)
+    refreshed = service.database.get_job(parent.id)
+    assert refreshed.result["child_job_ids"] == [child.id]
+    assert sum(refreshed.result["child_status_counts"].values()) == 1

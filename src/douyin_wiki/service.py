@@ -54,6 +54,8 @@ from .service_trash import TrashMixin
 from .tags import TagManager
 from .vault import VaultWriter
 
+_AUTH_RESULT_KEYS = frozenset({"reason", "auth_scope", "next_command", "retry_command"})
+
 
 class DouyinWikiService(
     CaptureMixin,
@@ -498,6 +500,12 @@ class DouyinWikiService(
                 raise
             return cancelled
 
+    def _daily_report_result_to_retain(self, job: JobRecord) -> dict[str, Any]:
+        # A failed daily rescan keeps the period's dispatched children and summary.
+        if job.kind == "creator_import" and job.artifacts.get("creator_action") == "daily_report":
+            return dict(self.database.get_job(job.id).result)
+        return {}
+
     async def process_claimed_job(self, job: JobRecord) -> JobRecord:
         cancelled = self.finish_cancel_if_requested(job)
         if cancelled is not None:
@@ -531,9 +539,7 @@ class DouyinWikiService(
                 auth_scope = "favorites"
             elif job.kind == "collection_import":
                 auth_scope = "collection"
-            retained = {}
-            if is_creator and job.artifacts.get("creator_action") == "daily_report":
-                retained = self.database.get_job(job.id).result
+            retained = self._daily_report_result_to_retain(job)
             outcome = self.record_job_outcome(
                 job,
                 status=JobStatus.NEEDS_AUTH,
@@ -561,7 +567,14 @@ class DouyinWikiService(
                 status=JobStatus.FAILED,
                 error_code=exc.code,
                 error_message=str(exc),
-                result={"details": exc.details},
+                result={
+                    **{
+                        key: value
+                        for key, value in self._daily_report_result_to_retain(job).items()
+                        if key not in _AUTH_RESULT_KEYS
+                    },
+                    "details": exc.details,
+                },
                 unlock=True,
             )
         except Exception as exc:  # noqa: BLE001 - worker must persist unexpected failures
