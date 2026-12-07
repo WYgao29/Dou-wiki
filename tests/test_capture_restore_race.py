@@ -7,9 +7,17 @@ from pathlib import Path
 
 import pytest
 
-from douyin_wiki.models import CaptureOptions, InspirationInput, JobStatus, RetentionPolicy
+from douyin_wiki.models import (
+    CaptureOptions,
+    CreatorProfile,
+    InspirationInput,
+    JobStatus,
+    RetentionPolicy,
+)
+from douyin_wiki.operation import retryable
 from douyin_wiki.service import DouyinWikiService
 from douyin_wiki.worker import Worker
+from tests.conftest import FakeDownloader
 from tests.support.gateway import complete_gateway_job
 from tests.test_image_note import make_service
 
@@ -105,3 +113,81 @@ async def test_image_note_capture_keeps_entry_restored_during_final_publish(
     assert all(
         (service.config.vault_path / path).is_file() for path in data["metadata"]["image_paths"]
     )
+
+
+class CreatorAwareDownloader(FakeDownloader):
+    sec_uid: str | None = None
+
+    async def download(self, url, video_id, target_dir):
+        metadata = await super().download(url, video_id, target_dir)
+        return metadata.model_copy(update={"creator_sec_uid": self.sec_uid})
+
+
+@pytest.mark.asyncio
+async def test_restore_into_other_folder_layout_fails_retryably_without_touching_it(
+    service, monkeypatch
+) -> None:
+    monkeypatch.setattr("douyin_wiki.service_maintenance.send2trash", lambda path: None)
+    downloader = CreatorAwareDownloader()
+    service.downloader = downloader
+    # First capture lives in the root layout; the creator is registered later.
+    service.capture_douyin(VIDEO_URL, options=CaptureOptions(retention=RetentionPolicy.DISCARD))
+    first = await complete_gateway_job(service, (await Worker(service).run_once()).id)
+    entry_id = first.result["entry_id"]
+    service.add_inspiration(entry_id, InspirationInput(text=USER_NOTE))
+    trash = service.trash_entry(entry_id, confirmed=True)
+    manifest_path = service._trash_item_dir(trash["trash_id"]) / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["entry"]["favorite"] = True
+    manifest["files"] = [
+        item for item in manifest["files"] if "assets" not in Path(item["path"]).parts
+    ]
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    sec_uid = "MS4wLjABAAAAFRvCbB_XVtImbxhAlIDbZXm9e297ylWjBNJb4jydJzaZG23JjbtKHz78jLjA0UC-"
+    service.database.upsert_creator(
+        CreatorProfile(
+            sec_uid=sec_uid,
+            canonical_url="https://www.douyin.com/user/x",
+            original_url="https://x/",
+        ),
+        creator_id="cr1",
+        folder_path="creators/test-cr1",
+    )
+    downloader.sec_uid = sec_uid
+
+    job = service.capture_douyin(VIDEO_URL, [InspirationInput(text="这次采集的灵感")])
+    paused = await Worker(service).run_once()
+    assert paused.status == JobStatus.AWAITING_AGENT_ANALYSIS
+    assert paused.artifacts["creator_context"]["folder_path"] == "creators/test-cr1"
+    sharing = service.capture_sharing
+    original = sharing.join_if_active
+    restored: dict = {}
+
+    def restore_after_early_read(job_id, work_id):
+        if not restored and service.database.get_job(job_id).artifacts.get("analysis"):
+            restored.update(service.restore_trashed_entry(trash["trash_id"], confirmed=True))
+            restored["entry"] = service.database.get_entry(entry_id)
+            restored["data"] = service.database.get_entry_data(entry_id)
+        return original(job_id, work_id)
+
+    sharing.join_if_active = restore_after_early_read
+    # The shared helper asserts success, so its failure report is the signal here.
+    with pytest.raises(AssertionError, match="另一个目录"):
+        await complete_gateway_job(service, job.id)
+    failed = service.database.get_job(job.id)
+
+    assert restored["status"] == "已恢复"
+    assert failed.status == JobStatus.FAILED
+    assert failed.error_code == "capture_restore_conflict"
+    assert retryable(failed) is True
+    assert service.database.get_entry(entry_id) == restored["entry"]
+    assert service.database.get_entry_data(entry_id) == restored["data"]
+    entry = restored["entry"]
+    assert entry.favorite is True
+    assert [item.text for item in entry.inspirations] == [USER_NOTE]
+    assert not entry.raw_path.startswith("creators/")
+    creator_root = service.config.vault_path / "creators" / "test-cr1"
+    leftovers = [
+        path for path in creator_root.rglob("*") if path.is_file() and entry.video_id in str(path)
+    ]
+    assert leftovers == []

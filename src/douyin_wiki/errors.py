@@ -67,6 +67,12 @@ class JobStateError(DouyinWikiError):
     code = "invalid_job_state"
 
 
+class CaptureRestoreConflictError(DouyinWikiError):
+    """The same work was restored from trash into another folder during a capture."""
+
+    code = "capture_restore_conflict"
+
+
 class InvalidAnalysisError(DouyinWikiError, ValueError):
     code = "invalid_analysis"
 

@@ -12,6 +12,7 @@ from .adapters.asr_checkpoints import digest, file_digest
 from .adapters.share import extract_work_identity
 from .analysis_rules import PROMPT_VERSION
 from .errors import (
+    CaptureRestoreConflictError,
     EntryNotFoundError,
     ExternalToolError,
     JobStateError,
@@ -685,7 +686,14 @@ class CaptureMixin:
         ]
         with self.vault.entry_operations_locked():
             self.check_job_cancelled(job)
-            entry, existing = self.adopt_entry_published_meanwhile(entry, existing)
+            entry, existing = self.adopt_entry_published_meanwhile(
+                entry,
+                existing,
+                fresh_media=(
+                    assets_dir,
+                    *([self.config.vault_path / cover_path] if cover_path else []),
+                ),
+            )
             if existing:
                 entry = self.merge_reacquisition_state(entry, data, existing.id)
             entry = self.capture_sharing.apply_inspirations(job, entry, data)
@@ -1007,7 +1015,9 @@ class CaptureMixin:
         ]
         with self.vault.entry_operations_locked():
             self.check_job_cancelled(job)
-            entry, existing = self.adopt_entry_published_meanwhile(entry, existing)
+            entry, existing = self.adopt_entry_published_meanwhile(
+                entry, existing, fresh_media=(images_dir,)
+            )
             if existing:
                 entry = self.merge_reacquisition_state(entry, data, existing.id)
             entry = self.capture_sharing.apply_inspirations(job, entry, data)
@@ -1048,19 +1058,40 @@ class CaptureMixin:
             )
 
     def adopt_entry_published_meanwhile(
-        self, entry: EntryRecord, existing: EntryRecord | None
+        self,
+        entry: EntryRecord,
+        existing: EntryRecord | None,
+        *,
+        fresh_media: tuple[Path, ...] = (),
     ) -> tuple[EntryRecord, EntryRecord | None]:
         """Re-read under the publish lock before writing a first capture.
 
         The work lock only serializes captures; a trash restore can recreate the
         entry between the early read and this final write. Treat that entry as
-        the reacquisition target so its user state and paths are kept.
+        the reacquisition target so its user state and paths are kept. If it was
+        restored into another folder layout (root vs creator folder), leave it
+        untouched, drop this capture's fresh media and fail retryably.
         """
         if existing is not None:
             return entry, existing
         current = self.database.find_entry_by_video_id(entry.video_id)
         if current is None:
             return entry, None
+        if _layout_root(entry.raw_path) != _layout_root(current.raw_path):
+            vault = self.config.vault_path.resolve()
+            for path in fresh_media:
+                resolved = path.resolve()
+                if resolved == vault or not resolved.is_relative_to(vault):
+                    continue
+                if resolved.is_dir():
+                    shutil.rmtree(resolved, ignore_errors=True)
+                else:
+                    resolved.unlink(missing_ok=True)
+            raise CaptureRestoreConflictError(
+                "处理期间同一作品已从废纸篓恢复到另一个目录，本次结果没有写入，"
+                "恢复的资料保持不变；可以重试。",
+                details={"entry_id": current.id, "raw_path": current.raw_path},
+            )
         return (
             entry.model_copy(
                 update={"raw_path": current.raw_path, "source_path": current.source_path}
@@ -1136,3 +1167,9 @@ class CaptureMixin:
         target = covers_dir / f"{video_id}{suffix}"
         shutil.copy2(source, target)
         return str(target.relative_to(self.config.vault_path))
+
+
+def _layout_root(raw_path: str) -> Path:
+    """Vault folder that owns an entry's raw records, assets and covers."""
+    parent = Path(raw_path).parent
+    return parent.parent if parent.name == "records" else parent
