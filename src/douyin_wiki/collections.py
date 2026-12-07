@@ -397,7 +397,7 @@ class CollectionService:
             self.refresh(parent_id)
 
     def refresh_all(self):
-        for parent_id in self.store.parent_ids():
+        for parent_id in self.store.parent_ids(needs_refresh=True):
             self.refresh(parent_id)
 
     def retry_failed(self, job_id):

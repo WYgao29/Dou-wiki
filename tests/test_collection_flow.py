@@ -172,3 +172,39 @@ async def test_complete_unconfirmed_collection_requires_new_batch_to_inventory_a
     parent = await ready(service)
     with pytest.raises(JobStateError):
         service.retry_collection_import(parent)
+
+
+async def test_worker_poll_refreshes_only_batches_that_can_change(service):
+    from douyin_wiki.worker import Worker
+    from tests.support.gateway import complete_gateway_job
+
+    finished = await ready(service)
+    service.collections.select(finished, "skipped", all_works=True)
+    assert service.collections.confirm(finished).status == JobStatus.COMPLETED
+    running = await ready(service)
+    service.collections.select(running, "selected", work_ids=[A])
+    service.collections.select(running, "skipped", work_ids=[B])
+    assert service.collections.confirm(running).status == JobStatus.MONITORING
+
+    refreshed = []
+    original = service.collections.refresh
+
+    def counted(job_id):
+        refreshed.append(job_id)
+        return original(job_id)
+
+    service.collections.refresh = counted
+    service.refresh_batch_parents()
+    assert refreshed == [running]
+
+    child_id = service.database.get_job(running).result["child_job_ids"][0]
+    child = await Worker(service).run_once()
+    assert child.id == child_id
+    if child.status == JobStatus.AWAITING_AGENT_ANALYSIS:
+        await complete_gateway_job(service, child_id)
+    refreshed.clear()
+    service.refresh_batch_parents()
+    assert service.database.get_job(running).status == JobStatus.COMPLETED
+    refreshed.clear()
+    service.refresh_batch_parents()
+    assert refreshed == []

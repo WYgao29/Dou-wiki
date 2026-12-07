@@ -54,6 +54,9 @@ def eligible(work: dict) -> bool:
     return bool(work.get("available", True) and work["source_kind"] in {"video", "image_note"})
 
 
+_TERMINAL_SQL = ",".join(sorted(f"'{status.value}'" for status in TERMINAL))
+
+
 class CollectionStore:
     def __init__(self, database):
         self.database = database
@@ -292,7 +295,7 @@ class CollectionStore:
                 ),
             )
 
-    def parent_ids(self, child_id=None):
+    def parent_ids(self, child_id=None, *, needs_refresh=False):
         with self.database.connect() as conn:
             if child_id:
                 return [
@@ -302,10 +305,20 @@ class CollectionStore:
                         (child_id,),
                     )
                 ]
-            return [
-                r[0]
-                for r in conn.execute("SELECT parent_id FROM collection_runs WHERE confirmed=1")
-            ]
+            sql = "SELECT c.parent_id FROM collection_runs c"
+            if needs_refresh:
+                # Same rule as favorites: a finished batch is refreshed again only
+                # when a child is still running or changed after the parent.
+                sql += (
+                    " JOIN jobs j ON j.id=c.parent_id WHERE c.confirmed=1 AND (j.status NOT IN "
+                    f"({_TERMINAL_SQL}) OR EXISTS ("
+                    "SELECT 1 FROM collection_run_items i JOIN jobs k ON k.id=i.child_id "
+                    "WHERE i.parent_id=c.parent_id AND (k.updated_at>j.updated_at "
+                    f"OR k.status NOT IN ({_TERMINAL_SQL}))))"
+                )
+            else:
+                sql += " WHERE c.confirmed=1"
+            return [r[0] for r in conn.execute(sql)]
 
     @staticmethod
     def publish_inventory_conn(conn, inventory):
