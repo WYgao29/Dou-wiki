@@ -420,3 +420,32 @@ def test_creator_import_failure_copy_matches_the_retry_action() -> None:
         error_message="数据库写入失败",
     )
     assert message_for_user(other, analysis_mode="gateway") == "数据库写入失败"
+    assert next_action_for(other, analysis_mode="gateway")["code"] == "retry"
+
+    database_down = _job(
+        JobStatus.FAILED,
+        kind="creator_import",
+        error_code="internal_error",
+        error_message="数据库连接失败",
+    )
+    assert message_for_user(database_down, analysis_mode="gateway") == "数据库连接失败"
+    assert "可以重试" not in message_for_user(database_down, analysis_mode="gateway")
+    english_database = _job(
+        JobStatus.FAILED,
+        kind="creator_import",
+        error_code="internal_error",
+        error_message="Database connection failed",
+    )
+    assert (
+        message_for_user(english_database, analysis_mode="gateway")
+        == "Database connection failed"
+    )
+
+    for text in ("连接超时", "连接被重置", "网络不可达", "Connection reset by peer"):
+        transient = _job(
+            JobStatus.FAILED,
+            kind="creator_import",
+            error_code="internal_error",
+            error_message=text,
+        )
+        assert message_for_user(transient, analysis_mode="gateway") == f"{text} 可以重试。"

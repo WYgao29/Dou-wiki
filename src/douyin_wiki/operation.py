@@ -444,6 +444,14 @@ _TRANSIENT_NETWORK_MARKERS = (
 )
 
 
+def _transient_network_failure(reason: str) -> bool:
+    """Transport failures only. Database connection and write errors are storage."""
+    lowered = reason.lower()
+    if "数据库" in reason or "database" in lowered:
+        return False
+    return any(marker in lowered for marker in _TRANSIENT_NETWORK_MARKERS)
+
+
 def _creator_share_retry_wont_help(job: JobRecord) -> bool:
     """True when this creator import failed on the link itself, not on transport."""
     if job.kind != "creator_import" or job.artifacts.get("creator_action") == "daily_report":
@@ -458,10 +466,9 @@ def _creator_import_failure_message(job: JobRecord) -> str:
     reason = job.error_message or "任务失败，可在确认原因后重试。"
     if any(marker in reason for marker in _NOT_CREATOR_HOME_MARKERS):
         return f"{reason} {_CREATOR_LINK_NEXT_STEP}"
-    lowered = reason.lower()
     can_retry = not _creator_share_retry_wont_help(job) and (
         job.error_code in {"invalid_share_text", "creator_scan_network"}
-        or any(marker in lowered for marker in _TRANSIENT_NETWORK_MARKERS)
+        or _transient_network_failure(reason)
     )
     if can_retry and "重试" not in reason:
         return f"{reason} 可以重试。"
