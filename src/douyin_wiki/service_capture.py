@@ -12,6 +12,7 @@ from .adapters.asr_checkpoints import digest, file_digest
 from .adapters.share import extract_work_identity
 from .analysis_rules import PROMPT_VERSION
 from .errors import (
+    EntryNotFoundError,
     ExternalToolError,
     JobStateError,
 )
@@ -38,65 +39,127 @@ from .vault import safe_filename
 class CaptureMixin:
     async def process_media_restore(self, job: JobRecord) -> JobRecord:
         entry_id = str(job.artifacts.get("entry_id") or "")
-        entry = self.database.get_entry(entry_id)
+        try:
+            entry = self.database.get_entry(entry_id)
+        except EntryNotFoundError:
+            return self._skip_media_restore(job, entry_id, reason="entry_not_found")
         if not entry.favorite:
-            return self.database.update_job(
-                job.id,
-                status=JobStatus.COMPLETED,
-                progress=1,
-                result={"entry_id": entry.id, "media_restored": False, "skipped": True},
-                unlock=True,
-            )
+            return self._skip_media_restore(job, entry.id)
         raw_parent = Path(entry.raw_path).parent
         raw_root = raw_parent.parent if raw_parent.name == "records" else raw_parent
         assets_dir = self.config.vault_path / raw_root / "assets" / entry.video_id
-        self.database.update_job(job.id, status=JobStatus.DOWNLOADING, progress=0.2)
-        async with self.download_semaphore:
-            self.check_job_cancelled(job)
-            metadata = await self.downloader.download(
-                entry.canonical_url,
-                entry.video_id,
-                assets_dir,
-            )
-        with self.vault.entry_operations_locked():
-            self.check_job_cancelled(job)
-            current = self.database.get_entry(entry.id)
-            data = self.database.get_entry_data(entry.id)
-            downloaded = metadata.model_dump(mode="json")
-            latest_metadata = dict(data.get("metadata") or downloaded)
-            for field in ("media_path", "thumbnail_path", "thumbnail_kind", "image_paths"):
-                latest_metadata[field] = downloaded[field]
-            data["metadata"] = latest_metadata
-            now = utc_now()
-            keep = current.favorite
-            updated = current.model_copy(
-                update={
-                    "media_status": "present",
-                    "retention": (RetentionPolicy.KEEP if keep else RetentionPolicy.TEMPORARY),
-                    "media_expires_at": (
-                        None if keep else now + timedelta(days=self.config.media.retention_days)
-                    ),
-                    "updated_at": now,
-                }
-            )
-            chunks, relations, reminders = self.prepare_entry_bundle(updated, data)
-            self.persist_entry_documents_and_bundle_locked(
-                updated,
-                data,
-                chunks,
-                relations,
-                reminders,
-                action="media_restore",
-                log_summary="恢复收藏视频媒体",
-                commit_message=f"media: restore {current.video_id} {current.title}",
-            )
-            return self.database.update_job(
-                job.id,
-                status=JobStatus.COMPLETED,
-                progress=1,
-                result={"entry_id": entry.id, "media_restored": True},
-                unlock=True,
-            )
+        # Download outside the entry lock into a job-private directory; only the
+        # locked publish below may place files in the vault.
+        staging_dir = self.config.work_dir / job.id / "media-restore"
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        try:
+            self.database.update_job(job.id, status=JobStatus.DOWNLOADING, progress=0.2)
+            async with self.download_semaphore:
+                self.check_job_cancelled(job)
+                metadata = await self.downloader.download(
+                    entry.canonical_url,
+                    entry.video_id,
+                    staging_dir,
+                )
+            with self.vault.entry_operations_locked():
+                self.check_job_cancelled(job)
+                try:
+                    current = self.database.get_entry(entry.id)
+                except EntryNotFoundError:
+                    return self._skip_media_restore(job, entry.id, reason="entry_not_found")
+                data = self.database.get_entry_data(entry.id)
+                placed = self._place_staged_media(staging_dir, assets_dir)
+                try:
+                    downloaded = self._rebase_media_paths(
+                        metadata.model_dump(mode="json"), staging_dir, assets_dir
+                    )
+                    latest_metadata = dict(data.get("metadata") or downloaded)
+                    for field in ("media_path", "thumbnail_path", "thumbnail_kind", "image_paths"):
+                        latest_metadata[field] = downloaded[field]
+                    data["metadata"] = latest_metadata
+                    now = utc_now()
+                    keep = current.favorite
+                    updated = current.model_copy(
+                        update={
+                            "media_status": "present",
+                            "retention": (
+                                RetentionPolicy.KEEP if keep else RetentionPolicy.TEMPORARY
+                            ),
+                            "media_expires_at": (
+                                None
+                                if keep
+                                else now + timedelta(days=self.config.media.retention_days)
+                            ),
+                            "updated_at": now,
+                        }
+                    )
+                    chunks, relations, reminders = self.prepare_entry_bundle(updated, data)
+                    self.persist_entry_documents_and_bundle_locked(
+                        updated,
+                        data,
+                        chunks,
+                        relations,
+                        reminders,
+                        action="media_restore",
+                        log_summary="恢复收藏视频媒体",
+                        commit_message=f"media: restore {current.video_id} {current.title}",
+                    )
+                except BaseException:
+                    for path in placed:
+                        path.unlink(missing_ok=True)
+                    raise
+                return self.database.update_job(
+                    job.id,
+                    status=JobStatus.COMPLETED,
+                    progress=1,
+                    result={"entry_id": entry.id, "media_restored": True},
+                    unlock=True,
+                )
+        finally:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+
+    def _skip_media_restore(
+        self, job: JobRecord, entry_id: str, *, reason: str | None = None
+    ) -> JobRecord:
+        result: dict[str, Any] = {"entry_id": entry_id, "media_restored": False, "skipped": True}
+        if reason:
+            result["reason"] = reason
+        return self.database.update_job(
+            job.id, status=JobStatus.COMPLETED, progress=1, result=result, unlock=True
+        )
+
+    @staticmethod
+    def _place_staged_media(staging_dir: Path, assets_dir: Path) -> list[Path]:
+        """Move staged downloads into the entry's assets; return newly created files."""
+        placed: list[Path] = []
+        for source in sorted(path for path in staging_dir.rglob("*") if path.is_file()):
+            target = assets_dir / source.relative_to(staging_dir)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if not target.exists():
+                placed.append(target)
+            shutil.move(str(source), str(target))
+        return placed
+
+    @staticmethod
+    def _rebase_media_paths(
+        metadata: dict[str, Any], staging_dir: Path, assets_dir: Path
+    ) -> dict[str, Any]:
+        def rebase(value: Any) -> Any:
+            if not value:
+                return value
+            path = Path(str(value))
+            for candidate, root in ((path, staging_dir), (path.resolve(), staging_dir.resolve())):
+                try:
+                    return str(assets_dir / candidate.relative_to(root))
+                except ValueError:
+                    continue
+            return value
+
+        for field in ("media_path", "thumbnail_path"):
+            metadata[field] = rebase(metadata.get(field))
+        if metadata.get("image_paths"):
+            metadata["image_paths"] = [rebase(item) for item in metadata["image_paths"]]
+        return metadata
 
     async def process_capture(self, job: JobRecord) -> JobRecord:
         if job.artifacts.get("shared_capture_job_id"):

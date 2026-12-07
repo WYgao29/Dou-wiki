@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import shutil
 from pathlib import Path
 
 import pytest
@@ -87,6 +88,90 @@ async def test_media_restore_lost_lease_does_not_publish(service, monkeypatch) -
     assert service.database.get_entry_data(entry_id) == data_before
     assert service.database.fetch_chunks(entry_ids=[entry_id]) == chunks_before
     assert source_path.read_bytes() == source_before
+
+
+def _discard(value: str) -> None:
+    path = Path(value)
+    if path.is_dir():
+        shutil.rmtree(path)
+    else:
+        path.unlink(missing_ok=True)
+
+
+async def _removed_media_entry_with_queued_restore(service) -> tuple[str, Path]:
+    service.capture_douyin("https://www.douyin.com/video/7672717300746907078")
+    captured = await Worker(service).run_once()
+    if captured.status == JobStatus.AWAITING_AGENT_ANALYSIS:
+        captured = await complete_gateway_job(service, captured.id)
+    entry_id = captured.result["entry_id"]
+    entry = service.database.get_entry(entry_id)
+    assets = service.config.vault_path / "raw" / "assets" / entry.video_id
+    service.trash_assets(entry)
+    assert not any(path.is_file() for path in assets.rglob("*"))
+    service.set_entry_favorite(entry_id, True)
+    return entry_id, assets
+
+
+@pytest.mark.asyncio
+async def test_media_restore_leaves_no_media_when_entry_is_trashed_during_download(
+    service, monkeypatch
+) -> None:
+    monkeypatch.setattr("douyin_wiki.service_maintenance.send2trash", _discard)
+    entry_id, assets = await _removed_media_entry_with_queued_restore(service)
+    trashed: dict = {}
+
+    class TrashingDownloader(FakeDownloader):
+        async def download(self, url, video_id, target_dir):
+            trashed.update(service.trash_entry(entry_id, confirmed=True))
+            return await super().download(url, video_id, target_dir)
+
+    service.downloader = TrashingDownloader()
+    done = await Worker(service).run_once()
+
+    assert done.kind == "media_restore"
+    assert done.status == JobStatus.COMPLETED
+    assert done.result == {
+        "entry_id": entry_id,
+        "media_restored": False,
+        "skipped": True,
+        "reason": "entry_not_found",
+    }
+    assert not any(path.is_file() for path in assets.rglob("*"))
+    assert not (service.config.work_dir / done.id / "media-restore").exists()
+    service.restore_trashed_entry(trashed["trash_id"], confirmed=True)
+    assert service.database.get_entry(entry_id).media_status == "removed"
+    assert not any(path.is_file() for path in assets.rglob("*"))
+
+
+@pytest.mark.asyncio
+async def test_media_restore_places_staged_media_in_entry_assets(service, monkeypatch) -> None:
+    monkeypatch.setattr("douyin_wiki.service_maintenance.send2trash", _discard)
+    entry_id, assets = await _removed_media_entry_with_queued_restore(service)
+    done = await Worker(service).run_once()
+
+    assert done.status == JobStatus.COMPLETED
+    assert done.result == {"entry_id": entry_id, "media_restored": True}
+    metadata = service.database.get_entry_data(entry_id)["metadata"]
+    assert Path(metadata["media_path"]) == assets / "original.mp4"
+    assert Path(metadata["thumbnail_path"]) == assets / "original.jpeg"
+    assert (assets / "original.mp4").is_file()
+    assert service.database.get_entry(entry_id).media_status == "present"
+    assert not (service.config.work_dir / done.id / "media-restore").exists()
+
+
+@pytest.mark.asyncio
+async def test_media_restore_for_entry_trashed_before_start_is_skipped(
+    service, monkeypatch
+) -> None:
+    monkeypatch.setattr("douyin_wiki.service_maintenance.send2trash", _discard)
+    entry_id, assets = await _removed_media_entry_with_queued_restore(service)
+    service.trash_entry(entry_id, confirmed=True)
+    service.downloader = None
+    done = await Worker(service).run_once()
+
+    assert done.status == JobStatus.COMPLETED
+    assert done.result["skipped"] is True
+    assert done.result["reason"] == "entry_not_found"
 
 
 @pytest.mark.asyncio
