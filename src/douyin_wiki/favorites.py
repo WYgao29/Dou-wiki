@@ -11,6 +11,7 @@ from .batch_capture import active_capture_jobs
 from .errors import JobCancelledError, JobStateError
 from .favorites_store import TERMINAL, FavoritesStore, eligible
 from .models import CaptureRequest, JobStatus
+from .operation import error_blocks_retry
 
 if TYPE_CHECKING:
     from .service import DouyinWikiService
@@ -173,7 +174,7 @@ class FavoritesService:
                 "can_retry": bool(
                     child
                     and child.status == JobStatus.FAILED
-                    and child.error_code != "live_photo_unsupported"
+                    and not error_blocks_retry(child)
                     and not child.artifacts.get("user_deleted")
                     and row["selected"]
                     and can_import

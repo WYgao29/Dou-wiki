@@ -43,6 +43,7 @@ from .models import (
     JobStatus,
     ReminderCandidate,
 )
+from .operation import error_blocks_retry
 from .search import KnowledgeIndexer, KnowledgeSearch
 from .service_analysis import AnalysisMixin
 from .service_capture import CaptureMixin
@@ -353,6 +354,8 @@ class DouyinWikiService(
             raise JobStateError("任务已删除")
         if job.error_code == "live_photo_unsupported":
             raise JobStateError("当前版本不支持 Live Photo，重试不会得到动态内容。")
+        if error_blocks_retry(job):
+            raise JobStateError("这条分享链接本身无法解析出作品，重试不会成功，请换一条链接。")
         if can_retry_partial_scan(job) or (
             job.artifacts.get("creator_action") == "daily_report"
             and job.status == JobStatus.NEEDS_AUTH

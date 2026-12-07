@@ -715,3 +715,25 @@ async def test_request_spans_acknowledge_only_changes_under_the_mutation_lock(tm
         entry_operation_observer.reset(observer_token)
         _change_spans.reset(span_token)
         _change_origin.reset(origin_token)
+
+
+async def test_favorites_child_with_broken_short_link_is_not_retryable(service):
+    parent = await scan(service, snapshot(kinds=[(A, "video"), (B, "video")]))
+    service.favorites.confirm(parent.id)
+    children = [row["child_id"] for row in service.favorites.store.rows(parent.id)]
+    service.database.update_job(
+        children[0],
+        status=JobStatus.FAILED,
+        error_code="invalid_share_text",
+        error_message="短链已解析，但没有得到抖音作品 ID",
+        unlock=True,
+    )
+    service.database.update_job(children[1], status=JobStatus.FAILED, unlock=True)
+    summary = service.favorites.get(parent.id)["summary"]
+    assert summary["failed"] == 2
+    assert summary["retryable_failed"] == 1
+    with pytest.raises(JobStateError, match="重试不会成功"):
+        service.retry_job(children[0])
+    service.favorites.retry_failed(parent.id)
+    assert service.database.get_job(children[0]).status == JobStatus.FAILED
+    assert service.database.get_job(children[1]).status == JobStatus.QUEUED

@@ -208,3 +208,25 @@ async def test_worker_poll_refreshes_only_batches_that_can_change(service):
     refreshed.clear()
     service.refresh_batch_parents()
     assert refreshed == []
+
+
+async def test_collection_child_with_broken_short_link_is_not_retryable(service):
+    parent = await ready(service)
+    service.collections.select(parent, "selected", all_works=True)
+    children = service.collections.confirm(parent).result["child_job_ids"]
+    service.database.update_job(
+        children[0],
+        status=JobStatus.FAILED,
+        error_code="invalid_share_text",
+        error_message="抖音短链重定向次数过多",
+        unlock=True,
+    )
+    service.database.update_job(children[1], status=JobStatus.FAILED, unlock=True)
+    items = {item["child_id"]: item for item in service.collections.get(parent)["works"]}
+    assert items[children[0]]["can_retry"] is False
+    assert items[children[1]]["can_retry"] is True
+    with pytest.raises(JobStateError, match="重试不会成功"):
+        service.retry_job(children[0])
+    service.collections.retry_failed(parent)
+    assert service.database.get_job(children[0]).status == JobStatus.FAILED
+    assert service.database.get_job(children[1]).status == JobStatus.QUEUED

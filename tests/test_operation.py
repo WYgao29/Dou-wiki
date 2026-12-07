@@ -334,14 +334,24 @@ def test_creator_import_failure_copy_matches_the_retry_action() -> None:
         assert presented["retryable"] is False
         assert presented["next_action"] is None
 
-    other_kind = _job(
+    for kind in ("capture", "collection_import", "favorites_import"):
+        other_kind = _job(
+            JobStatus.FAILED,
+            kind=kind,
+            error_code="invalid_share_text",
+            error_message="短链已解析，但没有得到抖音作品 ID",
+        )
+        assert retryable(other_kind) is False
+        assert next_action_for(other_kind, analysis_mode="gateway") is None
+        assert present_job(other_kind, analysis_mode="gateway")["retryable"] is False
+    transient = _job(
         JobStatus.FAILED,
         kind="capture",
         error_code="invalid_share_text",
-        error_message="短链已解析，但没有得到抖音作品 ID",
+        error_message="无法解析抖音短链",
     )
-    assert retryable(other_kind) is True
-    assert next_action_for(other_kind, analysis_mode="gateway")["code"] == "retry"
+    assert retryable(transient) is True
+    assert next_action_for(transient, analysis_mode="gateway")["code"] == "retry"
 
     daily = _job(
         JobStatus.FAILED,

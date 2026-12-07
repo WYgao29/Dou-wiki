@@ -10,6 +10,7 @@ from .batch_capture import TERMINAL, active_capture_jobs
 from .collection_store import CollectionStore, eligible
 from .errors import JobCancelledError, JobLeaseLostError, JobStateError
 from .models import CaptureRequest, JobStatus
+from .operation import error_blocks_retry
 
 
 class CollectionService:
@@ -217,7 +218,7 @@ class CollectionService:
                     "can_retry": bool(
                         child
                         and child.status == JobStatus.FAILED
-                        and child.error_code != "live_photo_unsupported"
+                        and not error_blocks_retry(child)
                         and row["decision"] == "selected"
                         and not child.artifacts.get("user_deleted")
                         and can_import

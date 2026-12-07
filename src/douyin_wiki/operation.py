@@ -295,10 +295,10 @@ NON_RETRYABLE_ERROR_CODES = frozenset({"live_photo_unsupported"})
 
 
 def error_blocks_retry(job: JobRecord) -> bool:
-    """Retry cannot succeed for Live Photo, or for a creator link that will not resolve."""
+    """Retry cannot succeed for Live Photo, or for a share link that will not resolve."""
     if (job.error_code or "") in NON_RETRYABLE_ERROR_CODES:
         return True
-    return _creator_share_retry_wont_help(job)
+    return _share_link_retry_wont_help(job)
 
 
 def retryable(job: JobRecord) -> bool:
@@ -452,9 +452,13 @@ def _transient_network_failure(reason: str) -> bool:
     return any(marker in lowered for marker in _TRANSIENT_NETWORK_MARKERS)
 
 
-def _creator_share_retry_wont_help(job: JobRecord) -> bool:
-    """True when this creator import failed on the link itself, not on transport."""
-    if job.kind != "creator_import" or job.artifacts.get("creator_action") == "daily_report":
+def _share_link_retry_wont_help(job: JobRecord) -> bool:
+    """True when the job failed on the share link itself, not on transport.
+
+    Applies to single captures, collection and favorites children, and creator
+    imports alike; daily report scans keep their own retry schedule.
+    """
+    if job.artifacts.get("creator_action") == "daily_report":
         return False
     if (job.error_code or "") != "invalid_share_text":
         return False
@@ -466,7 +470,7 @@ def _creator_import_failure_message(job: JobRecord) -> str:
     reason = job.error_message or "任务失败，可在确认原因后重试。"
     if any(marker in reason for marker in _NOT_CREATOR_HOME_MARKERS):
         return f"{reason} {_CREATOR_LINK_NEXT_STEP}"
-    can_retry = not _creator_share_retry_wont_help(job) and (
+    can_retry = not _share_link_retry_wont_help(job) and (
         job.error_code in {"invalid_share_text", "creator_scan_network"}
         or _transient_network_failure(reason)
     )
