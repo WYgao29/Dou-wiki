@@ -882,7 +882,11 @@ class Database:
                 (JobStatus.COMPLETED.value, JobStatus.COMPLETED_WITH_WARNINGS.value)
             )
         elif status:
-            clauses.append("filtered.status = ?")
+            # A monitoring follower of a still-queued executor is queued, matching how
+            # in-progress adopts a live owner. Other exact statuses stay on this row,
+            # so downloading does not also list followers.
+            column = "effective_status" if status == JobStatus.QUEUED.value else "status"
+            clauses.append(f"filtered.{column} = ?")
             params.append(status)
         if requires_user_action is not None:
             placeholders = ",".join("?" * len(action_statuses))

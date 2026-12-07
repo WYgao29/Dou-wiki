@@ -542,6 +542,45 @@ def test_web_job_list_pages_in_sql_without_loading_every_row(tmp_path, monkeypat
         assert client.get("/api/jobs", params={"status": "nope"}).status_code == 422
 
 
+def test_monitoring_follower_of_a_queued_executor_is_queued_not_in_progress(tmp_path) -> None:
+    config, service = _web_fixture(tmp_path)
+    owner = service.database.create_job(
+        CaptureRequest(share_text="https://www.douyin.com/video/queue-owner"),
+        status=JobStatus.QUEUED,
+    )
+    follower = service.database.create_job(
+        CaptureRequest(share_text="https://www.douyin.com/video/queue-follower"),
+        status=JobStatus.MONITORING,
+        artifacts={"shared_capture_job_id": owner.id},
+    )
+    service.database.update_job(
+        follower.id,
+        result={"shared_capture_job_id": owner.id, "shared_job_status": "downloading"},
+        unlock=True,
+    )
+    busy = service.database.create_job(
+        CaptureRequest(share_text="https://www.douyin.com/video/queue-busy"),
+        status=JobStatus.ANALYZING,
+    )
+    app = create_app(config, service=service, start_watcher=False)
+    with local_client(app) as client:
+        queued = client.get("/api/jobs", params={"status": "queued"}).json()
+        active = client.get("/api/jobs", params={"status": "in_progress"}).json()
+        everyone = client.get("/api/jobs").json()
+        downloading = client.get("/api/jobs", params={"status": "downloading"}).json()
+    queued_ids = {item["id"] for item in queued["items"]}
+    active_ids = {item["id"] for item in active["items"]}
+    everyone_ids = {item["id"] for item in everyone["items"]}
+    assert queued_ids == {owner.id, follower.id}
+    assert follower.id not in active_ids
+    assert owner.id not in active_ids
+    assert active_ids == {busy.id}
+    assert {owner.id, follower.id, busy.id} <= everyone_ids
+    assert downloading["items"] == []
+    shown = next(item for item in queued["items"] if item["id"] == follower.id)
+    assert shown["status"] == "monitoring"
+
+
 def test_timeline_event_label_uses_that_events_result(tmp_path) -> None:
     config, service = _web_fixture(tmp_path)
     job = service.database.create_job(
