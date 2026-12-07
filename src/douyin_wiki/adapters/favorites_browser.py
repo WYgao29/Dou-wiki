@@ -272,7 +272,7 @@ class FavoritesBrowserClient:
                                     }
                                 )
                             raw = await future
-                            if raw.http_status == 429 or 500 <= raw.http_status <= 599:
+                            if raw.http_status in {408, 429} or 500 <= raw.http_status <= 599:
                                 raise _RetryableError()
                             parse_favorite_page(raw)
                             return raw

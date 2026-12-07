@@ -225,12 +225,13 @@ async def test_non_retryable_errors_are_not_retried(browser_fixture, status, bod
     assert len(calls) == 1
 
 
-async def test_retryable_status_has_only_two_retries(browser_fixture, monkeypatch):
+@pytest.mark.parametrize("status", [408, 429, 503])
+async def test_retryable_status_has_only_two_retries(browser_fixture, monkeypatch, status):
     page, calls, state = browser_fixture
     api = client(page)
     module = importlib.import_module("douyin_wiki.adapters.favorites_browser")
     monkeypatch.setattr(module, "_BACKOFF", (0.001, 0.002))
-    state["status"] = 429
+    state["status"] = status
     async with api:
         await page.goto(ORIGIN)
         with pytest.raises(ExternalToolError):

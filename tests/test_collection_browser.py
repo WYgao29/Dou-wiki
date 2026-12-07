@@ -147,12 +147,13 @@ async def test_collection_missing_native_bridge_never_uses_unsigned_http(website
     assert calls == []
 
 
-async def test_collection_retryable_status_has_three_attempts(website, monkeypatch):
+@pytest.mark.parametrize("status", [408, 429, 503])
+async def test_collection_retryable_status_has_three_attempts(website, monkeypatch, status):
     page, calls, state = website
     api = client(page)
     module = importlib.import_module("douyin_wiki.adapters.collection_browser")
     monkeypatch.setattr(module, "_BACKOFF", (0.001, 0.002))
-    state["status"] = 429
+    state["status"] = status
     async with api:
         await page.goto(ORIGIN)
         with pytest.raises(ExternalToolError):
