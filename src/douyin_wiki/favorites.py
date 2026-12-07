@@ -326,6 +326,7 @@ class FavoritesService:
                     summary["retryable_failed"]
                     if run["confirmed"]
                     else job.status in {JobStatus.FAILED, JobStatus.NEEDS_AUTH}
+                    and not error_blocks_retry(job)
                 )
             ),
         }

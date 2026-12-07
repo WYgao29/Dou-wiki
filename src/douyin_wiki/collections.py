@@ -298,8 +298,16 @@ class CollectionService:
             and (
                 any(item["can_retry"] for item in items)
                 if run["confirmed"]
-                else job.status in {JobStatus.FAILED, JobStatus.NEEDS_AUTH}
-                or (job.status == JobStatus.NEEDS_SELECTION and not run["snapshot"].get("complete"))
+                else (
+                    (
+                        job.status in {JobStatus.FAILED, JobStatus.NEEDS_AUTH}
+                        and not error_blocks_retry(job)
+                    )
+                    or (
+                        job.status == JobStatus.NEEDS_SELECTION
+                        and not run["snapshot"].get("complete")
+                    )
+                )
             ),
             "analysis_mode": self.core.config.analysis_mode.value,
             "profile": run["snapshot"].get("profile"),

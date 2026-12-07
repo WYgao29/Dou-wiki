@@ -10,6 +10,7 @@ import yaml
 
 from douyin_wiki.errors import JobCancelledError, JobStateError
 from douyin_wiki.models import CaptureRequest, JobStatus
+from douyin_wiki.operation import retryable
 from douyin_wiki.vault import VaultWriter
 from douyin_wiki.webapp.app import ChangeNotifier, _change_origin, create_app
 from douyin_wiki.webapp.rendering import _strip_empty_inspiration
@@ -737,3 +738,19 @@ async def test_favorites_child_with_broken_short_link_is_not_retryable(service):
     service.favorites.retry_failed(parent.id)
     assert service.database.get_job(children[0]).status == JobStatus.FAILED
     assert service.database.get_job(children[1]).status == JobStatus.QUEUED
+
+
+async def test_unconfirmed_favorites_parent_with_broken_short_link_is_not_retryable(service):
+    parent = await scan(service, snapshot(kinds=[(A, "video")]), select=False)
+    service.database.update_job(
+        parent.id,
+        status=JobStatus.FAILED,
+        error_code="invalid_share_text",
+        error_message="短链已解析，但没有得到抖音作品 ID",
+        unlock=True,
+    )
+    assert service.favorites.get(parent.id)["can_retry"] is False
+    assert retryable(service.database.get_job(parent.id)) is False
+    with pytest.raises(JobStateError, match="重试不会成功"):
+        service.favorites.retry_failed(parent.id)
+    assert service.database.get_job(parent.id).status == JobStatus.FAILED

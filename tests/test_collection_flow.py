@@ -6,6 +6,7 @@ from douyin_wiki.adapters.share import DouyinShareResolver
 from douyin_wiki.collection_models import CollectionInventory, CollectionProfile, CollectionWork
 from douyin_wiki.errors import JobLeaseLostError, JobStateError
 from douyin_wiki.models import CaptureOptions, CaptureRequest, JobStatus, RetentionPolicy
+from douyin_wiki.operation import retryable
 
 MIX = "7651028428363139126"
 A = "7672717300746907078"
@@ -230,3 +231,19 @@ async def test_collection_child_with_broken_short_link_is_not_retryable(service)
     service.collections.retry_failed(parent)
     assert service.database.get_job(children[0]).status == JobStatus.FAILED
     assert service.database.get_job(children[1]).status == JobStatus.QUEUED
+
+
+async def test_unconfirmed_collection_parent_with_broken_short_link_is_not_retryable(service):
+    parent = await ready(service)
+    service.database.update_job(
+        parent,
+        status=JobStatus.FAILED,
+        error_code="invalid_share_text",
+        error_message="抖音短链重定向次数过多",
+        unlock=True,
+    )
+    assert service.collections.get(parent)["can_retry"] is False
+    assert retryable(service.database.get_job(parent)) is False
+    with pytest.raises(JobStateError, match="重试不会成功"):
+        service.collections.retry_failed(parent)
+    assert service.database.get_job(parent).status == JobStatus.FAILED
