@@ -622,6 +622,7 @@ class CaptureMixin:
         ]
         with self.vault.entry_operations_locked():
             self.check_job_cancelled(job)
+            entry, existing = self.adopt_entry_published_meanwhile(entry, existing)
             if existing:
                 entry = self.merge_reacquisition_state(entry, data, existing.id)
             entry = self.capture_sharing.apply_inspirations(job, entry, data)
@@ -943,6 +944,7 @@ class CaptureMixin:
         ]
         with self.vault.entry_operations_locked():
             self.check_job_cancelled(job)
+            entry, existing = self.adopt_entry_published_meanwhile(entry, existing)
             if existing:
                 entry = self.merge_reacquisition_state(entry, data, existing.id)
             entry = self.capture_sharing.apply_inspirations(job, entry, data)
@@ -981,6 +983,27 @@ class CaptureMixin:
                 },
                 unlock=True,
             )
+
+    def adopt_entry_published_meanwhile(
+        self, entry: EntryRecord, existing: EntryRecord | None
+    ) -> tuple[EntryRecord, EntryRecord | None]:
+        """Re-read under the publish lock before writing a first capture.
+
+        The work lock only serializes captures; a trash restore can recreate the
+        entry between the early read and this final write. Treat that entry as
+        the reacquisition target so its user state and paths are kept.
+        """
+        if existing is not None:
+            return entry, existing
+        current = self.database.find_entry_by_video_id(entry.video_id)
+        if current is None:
+            return entry, None
+        return (
+            entry.model_copy(
+                update={"raw_path": current.raw_path, "source_path": current.source_path}
+            ),
+            current,
+        )
 
     def merge_reacquisition_state(
         self, entry: EntryRecord, data: dict[str, Any], existing_id: str
