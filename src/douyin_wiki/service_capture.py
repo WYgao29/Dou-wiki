@@ -69,8 +69,9 @@ class CaptureMixin:
                 except EntryNotFoundError:
                     return self._skip_media_restore(job, entry.id, reason="entry_not_found")
                 data = self.database.get_entry_data(entry.id)
-                placed = self._place_staged_media(staging_dir, assets_dir)
+                placed: list[Path] = []
                 try:
+                    self._place_staged_media(staging_dir, assets_dir, placed)
                     downloaded = self._rebase_media_paths(
                         metadata.model_dump(mode="json"), staging_dir, assets_dir
                     )
@@ -130,16 +131,15 @@ class CaptureMixin:
         )
 
     @staticmethod
-    def _place_staged_media(staging_dir: Path, assets_dir: Path) -> list[Path]:
-        """Move staged downloads into the entry's assets; return newly created files."""
-        placed: list[Path] = []
+    def _place_staged_media(staging_dir: Path, assets_dir: Path, placed: list[Path]) -> None:
+        """Move staged downloads into the entry's assets; record new files as they land."""
         for source in sorted(path for path in staging_dir.rglob("*") if path.is_file()):
             target = assets_dir / source.relative_to(staging_dir)
             target.parent.mkdir(parents=True, exist_ok=True)
             if not target.exists():
+                # Record before the move so a failed copy still gets cleaned up.
                 placed.append(target)
             shutil.move(str(source), str(target))
-        return placed
 
     @staticmethod
     def _rebase_media_paths(

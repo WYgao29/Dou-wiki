@@ -160,6 +160,30 @@ async def test_media_restore_places_staged_media_in_entry_assets(service, monkey
 
 
 @pytest.mark.asyncio
+@pytest.mark.asyncio
+async def test_media_restore_cleans_up_partial_assets_when_move_fails(service, monkeypatch) -> None:
+    monkeypatch.setattr("douyin_wiki.service_maintenance.send2trash", _discard)
+    entry_id, assets = await _removed_media_entry_with_queued_restore(service)
+    real = shutil.move
+    calls = {"count": 0}
+
+    def fail_on_second(src, dst, *args, **kwargs):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise OSError("disk full")
+        return real(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr("douyin_wiki.service_capture.shutil.move", fail_on_second)
+    done = await Worker(service).run_once()
+
+    assert done.kind == "media_restore"
+    assert done.status == JobStatus.FAILED
+    assert done.error_code == "internal_error"
+    assert not any(path.is_file() for path in assets.rglob("*"))
+    assert service.database.get_entry(entry_id).media_status == "removed"
+    assert not (service.config.work_dir / done.id / "media-restore").exists()
+
+
 async def test_media_restore_for_entry_trashed_before_start_is_skipped(
     service, monkeypatch
 ) -> None:
