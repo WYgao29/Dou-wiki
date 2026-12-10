@@ -144,6 +144,30 @@ async def test_media_restore_leaves_no_media_when_entry_is_trashed_during_downlo
 
 
 @pytest.mark.asyncio
+async def test_media_restore_skips_entry_unfavorited_during_download(service, monkeypatch):
+    monkeypatch.setattr("douyin_wiki.service_maintenance.send2trash", _discard)
+    entry_id, assets = await _removed_media_entry_with_queued_restore(service)
+    unfavorited = None
+
+    class UnfavoritingDownloader(FakeDownloader):
+        async def download(self, url, video_id, target_dir):
+            nonlocal unfavorited
+            metadata = await super().download(url, video_id, target_dir)
+            unfavorited = service.set_entry_favorite(entry_id, False)["entry"]
+            return metadata
+
+    service.downloader = UnfavoritingDownloader()
+    done = await Worker(service).run_once()
+
+    assert done.status == JobStatus.COMPLETED
+    assert done.result == {"entry_id": entry_id, "media_restored": False, "skipped": True}
+    assert unfavorited.favorite is False and unfavorited.media_status == "removed"
+    assert service.database.get_entry(entry_id) == unfavorited
+    assert not any(path.is_file() for path in assets.rglob("*"))
+    assert not list((service.config.work_dir / done.id).glob("media-restore*"))
+
+
+@pytest.mark.asyncio
 async def test_media_restore_places_staged_media_in_entry_assets(service, monkeypatch) -> None:
     monkeypatch.setattr("douyin_wiki.service_maintenance.send2trash", _discard)
     entry_id, assets = await _removed_media_entry_with_queued_restore(service)

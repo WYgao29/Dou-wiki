@@ -67,6 +67,10 @@ class JobStateError(DouyinWikiError):
     code = "invalid_job_state"
 
 
+class CreatorNotFoundError(JobStateError):
+    """No creator record exists for the requested ID."""
+
+
 class CaptureRestoreConflictError(DouyinWikiError):
     """The same work was restored from trash into another folder during a capture."""
 

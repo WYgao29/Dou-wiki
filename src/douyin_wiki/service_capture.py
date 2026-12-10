@@ -68,6 +68,8 @@ class CaptureMixin:
                     current = self.database.get_entry(entry.id)
                 except EntryNotFoundError:
                     return self._skip_media_restore(job, entry.id, reason="entry_not_found")
+                if not current.favorite:
+                    return self._skip_media_restore(job, entry.id)
                 data = self.database.get_entry_data(entry.id)
                 placed: list[Path] = []
                 try:
@@ -80,18 +82,11 @@ class CaptureMixin:
                         latest_metadata[field] = downloaded[field]
                     data["metadata"] = latest_metadata
                     now = utc_now()
-                    keep = current.favorite
                     updated = current.model_copy(
                         update={
                             "media_status": "present",
-                            "retention": (
-                                RetentionPolicy.KEEP if keep else RetentionPolicy.TEMPORARY
-                            ),
-                            "media_expires_at": (
-                                None
-                                if keep
-                                else now + timedelta(days=self.config.media.retention_days)
-                            ),
+                            "retention": RetentionPolicy.KEEP,
+                            "media_expires_at": None,
                             "updated_at": now,
                         }
                     )

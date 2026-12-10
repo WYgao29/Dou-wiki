@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import logging
+import sqlite3
 from contextlib import contextmanager
 
 import httpx
 import pytest
 
+from douyin_wiki.errors import JobStateError
 from douyin_wiki.models import (
     AuthCheckResult,
     CaptureOptions,
@@ -17,6 +20,7 @@ from douyin_wiki.models import (
 from douyin_wiki.webapp.app import WEB_VERSION, create_app
 from tests.conftest import FakeDownloader
 from tests.support.web import _web_fixture, local_client
+from tests.test_creator import inventory_result
 
 NEW_CAPTURE_ENDPOINTS = [
     ("/api/captures", {"share_text": "https://www.douyin.com/video/7672717300746907078"}),
@@ -71,6 +75,44 @@ def test_web_new_capture_endpoints_are_gone_without_creating_jobs(
     assert "Agent" in response.json()["detail"]
     assert {job.id for job in service.database.list_jobs()} == before
     assert service.downloader.calls == 0
+
+
+@pytest.mark.parametrize(("suffix", "read", "error_type"), [
+    ("", "get_creator", sqlite3.OperationalError),
+    ("/works", "get_creator", JobStateError),
+    ("/works", "list_creator_works", sqlite3.OperationalError),
+])
+def test_creator_api_distinguishes_missing_from_read_failure(
+    tmp_path, monkeypatch, caplog, suffix, read, error_type,
+):
+    config, service = _web_fixture(tmp_path)
+    creator = service.database.upsert_creator(
+        inventory_result().profile, creator_id="existing", folder_path="creators/existing",
+    )
+    path = f"/api/creators/{creator.id}{suffix}"
+    error = error_type("internal read failed")
+
+    def fail(_creator_id):
+        raise error
+
+    app = create_app(config, service=service, start_watcher=False)
+    with local_client(app, raise_server_exceptions=False) as client:
+        missing = client.get(f"/api/creators/missing{suffix}")
+        assert missing.status_code == 404
+        assert missing.json()["detail"] == "博主不存在"
+        assert client.get(path).status_code == 200
+        monkeypatch.setattr(service, read, fail)
+        failed = client.get(path)
+
+    assert failed.status_code == 500
+    assert "博主不存在" not in failed.text
+    assert any(
+        record.levelno >= logging.ERROR
+        and record.exc_info
+        and record.exc_info[1] is error
+        and creator.id in record.getMessage()
+        for record in caplog.records
+    )
 
 
 def test_model_health_is_disabled_without_provider_requests(tmp_path, monkeypatch):

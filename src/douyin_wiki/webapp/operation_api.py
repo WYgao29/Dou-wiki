@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from datetime import date, datetime
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
@@ -13,7 +14,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..adapters.share import DouyinShareResolver
-from ..errors import DouyinWikiError, EntryNotFoundError, JobStateError
+from ..errors import CreatorNotFoundError, DouyinWikiError, EntryNotFoundError, JobStateError
 from ..localization import add_display_labels, label_status
 from ..models import (
     CreatorWorkDecision,
@@ -23,6 +24,8 @@ from ..operation import analysis_presentation, present_auth_session
 from ..web_operation import WebOperationService
 from .catalog import LibraryCatalog
 from .rendering import render_creator_daily_report
+
+logger = logging.getLogger(__name__)
 
 
 def _event(name: str, payload: Any) -> str:
@@ -449,16 +452,22 @@ def register_operation_routes(
     async def get_creator(creator_id: str):
         try:
             return add_display_labels(core.get_creator(creator_id))
-        except Exception as exc:
+        except CreatorNotFoundError as exc:
             raise HTTPException(status_code=404, detail="博主不存在") from exc
+        except Exception as exc:
+            logger.exception("读取博主详情失败，博主 ID %s", creator_id)
+            raise HTTPException(status_code=500, detail="读取博主详情失败") from exc
 
     @app.get("/api/creators/{creator_id}/works")
     async def creator_works(creator_id: str):
         try:
             core.get_creator(creator_id)
-        except Exception as exc:
+            return {"items": add_display_labels(core.list_creator_works(creator_id))}
+        except CreatorNotFoundError as exc:
             raise HTTPException(status_code=404, detail="博主不存在") from exc
-        return {"items": add_display_labels(core.list_creator_works(creator_id))}
+        except Exception as exc:
+            logger.exception("读取博主作品列表失败，博主 ID %s", creator_id)
+            raise HTTPException(status_code=500, detail="读取博主作品列表失败") from exc
 
     @app.post("/api/creators/{creator_id}/sync")
     async def sync_creator(creator_id: str):

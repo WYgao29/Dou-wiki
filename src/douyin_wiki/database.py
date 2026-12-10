@@ -13,7 +13,13 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from .errors import EntryNotFoundError, JobCancelledError, JobLeaseLostError, JobStateError
+from .errors import (
+    CreatorNotFoundError,
+    EntryNotFoundError,
+    JobCancelledError,
+    JobLeaseLostError,
+    JobStateError,
+)
 from .models import (
     CANCELLABLE_JOB_STATUSES,
     CaptureRequest,
@@ -1790,7 +1796,7 @@ class Database:
         with self.connect() as conn:
             row = conn.execute("SELECT * FROM creators WHERE id=?", (creator_id,)).fetchone()
         if row is None:
-            raise JobStateError(f"creator not found: {creator_id}")
+            raise CreatorNotFoundError(f"creator not found: {creator_id}")
         return self._creator_from_row(row)
 
     def find_creator_by_sec_uid(self, sec_uid: str) -> CreatorRecord | None:
