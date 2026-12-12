@@ -1,12 +1,14 @@
 from __future__ import annotations
 
-import json
 import re
+import sqlite3
 import uuid
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator
-from contextlib import AbstractContextManager
-from typing import Any
+from contextlib import AbstractContextManager, contextmanager
+from typing import Any, NamedTuple
+
+import numpy as np
 
 from .adapters.embeddings import EmbeddingService, cosine_similarity
 from .database import Database, lexical_tokens
@@ -31,6 +33,69 @@ def _transcript_chunks(
         size += len(text)
     if parts:
         yield start, end, "".join(parts)
+
+
+def _similarities(matrix: np.ndarray, vector: np.ndarray) -> np.ndarray:
+    """Cosine per row, including zero vectors from unavailable query models."""
+    dots = matrix @ vector
+    scale = np.linalg.norm(matrix, axis=1) * np.linalg.norm(vector)
+    return np.divide(dots, scale, out=np.zeros_like(dots), where=scale > 0)
+
+
+def _batch_scores(
+    batches: Iterable[list[sqlite3.Row]], query_vector: list[float]
+) -> Iterator[tuple[sqlite3.Row, float]]:
+    query = np.asarray(query_vector, dtype="<f4")
+    for rows in batches:
+        matrix = np.zeros((len(rows), query.size), dtype="<f4")
+        for i, row in enumerate(rows):
+            raw = row["embedding"]
+            if raw and len(raw) == query.nbytes:
+                matrix[i] = np.frombuffer(raw, dtype="<f4")
+        for row, score in zip(rows, _similarities(matrix, query), strict=True):
+            yield row, max(0.0, float(score))
+
+
+class RelationIndex:
+    """One set of work-level vectors for all comparisons within a maintenance run."""
+
+    def __init__(self, rows: list[sqlite3.Row]) -> None:
+        self.rows = [r for r in rows if r["relation_target"]]
+        self.sources = {
+            row["entry_id"]: np.frombuffer(row["relation_source"], dtype="<f4")
+            for row in rows
+            if row["relation_source"]
+        }
+        self.targets = (
+            np.stack([np.frombuffer(row["relation_target"], dtype="<f4") for row in self.rows])
+            if self.rows
+            else np.empty((0, 0), dtype="<f4")
+        )
+
+    def candidates(self, source_id: str, vector: np.ndarray):
+        if self.targets.shape[1] != vector.size:
+            return
+        scores = _similarities(self.targets, vector)
+        # Preserve the scalar calculation at the two decision boundaries and in
+        # saved confidence values, independent of the BLAS reduction order.
+        for i in np.flatnonzero(scores >= 0.65 - 1e-6):
+            row = self.rows[i]
+            if row["entry_id"] == source_id:
+                continue
+            score = cosine_similarity(vector, self.targets[i])
+            if score >= 0.65:
+                yield score, row
+
+
+def _relation_text(entry: EntryRecord, analysis: AnalysisResult) -> str:
+    return "\n".join(
+        [
+            analysis.one_liner,
+            *analysis.takeaways,
+            *[atom.statement for atom in analysis.knowledge_atoms],
+            *[inspiration.text for inspiration in entry.inspirations],
+        ]
+    )
 
 
 class KnowledgeIndexer:
@@ -69,8 +134,30 @@ class KnowledgeIndexer:
     def record_embedding_signature(self) -> None:
         self.database.set_index_metadata("embedding_signature", self.embeddings.signature())
 
+    @contextmanager
+    def read_snapshot(self) -> Iterator[sqlite3.Connection]:
+        # A first SELECT pins a WAL snapshot. Never observe an intermediate rebuild,
+        # even if a second process changes models between the check and the query.
+        signature = self.embeddings.signature()
+        with self.database.connect() as conn:
+            conn.execute("BEGIN")
+            marker = "SELECT value FROM index_metadata WHERE key='embedding_signature'"
+            row = conn.execute(marker).fetchone()
+            if not row or row[0] != signature:
+                conn.rollback()
+                with self.entry_operations_locked():
+                    self.ensure_embedding_compatibility()
+                    conn.execute("BEGIN")
+                    conn.execute(marker).fetchone()
+            yield conn
+
     def index_entry(
-        self, entry: EntryRecord, data: dict[str, Any], *, persist: bool = True
+        self,
+        entry: EntryRecord,
+        data: dict[str, Any],
+        *,
+        persist: bool = True,
+        rebuilding: bool = False,
     ) -> list[dict[str, Any]]:
         analysis = AnalysisResult.model_validate(data["analysis"])
         inspirations_text = "\n".join(inspiration.text for inspiration in entry.inspirations)
@@ -94,26 +181,12 @@ class KnowledgeIndexer:
                         "text": clean,
                         "timestamp_ms": timestamp_ms,
                         "image_index": image_index,
-                        # The physical SQLite column keeps its legacy name for a
-                        # non-destructive schema migration.
-                        "purposes_text": inspirations_text,
                         "tags_text": tags_text,
                         "stale": stale,
                     }
                 )
 
-        summary_context = "\n".join(
-            filter(
-                None,
-                [
-                    entry.title,
-                    f"内容类型：{analysis.content_type}",
-                    analysis.one_liner,
-                    analysis.relevance_to_inspiration,
-                ],
-            )
-        )
-        add("summary", summary_context)
+        add("summary", "\n".join([entry.title, analysis.content_type, analysis.one_liner]))
         for inspiration in entry.inspirations:
             inspiration_text = inspiration.text
             if inspiration.quote:
@@ -128,12 +201,9 @@ class KnowledgeIndexer:
                 filter(
                     None,
                     [
-                        entry.title,
-                        f"内容类型：{analysis.content_type}",
-                        f"灵感：{inspirations_text}" if inspirations_text else "",
                         atom.context,
                         atom.statement,
-                        f"原文：{atom.quote}" if atom.quote else "",
+                        atom.quote,
                     ],
                 )
             )
@@ -165,55 +235,77 @@ class KnowledgeIndexer:
                 observation.image_index,
             )
 
-        vectors = self.embeddings.embed(
-            [chunk["text"] + "\n" + inspirations_text for chunk in chunks],
-            persistent=True,
+        # Retain the previous work-level comparison inputs, isolated from search.
+        target = "\n".join(
+            filter(
+                None,
+                [
+                    entry.title,
+                    f"内容类型：{analysis.content_type}",
+                    analysis.one_liner,
+                    analysis.relevance_to_inspiration,
+                ],
+            )
         )
-        for chunk, vector in zip(chunks, vectors, strict=True):
-            chunk["embedding"] = vector
+        cached = (
+            {}
+            if persist or rebuilding
+            else self.database.cached_embeddings(entry.id, self.embeddings.signature())
+        )
+        texts = list(
+            dict.fromkeys(chunk["text"] for chunk in chunks if chunk["text"] not in cached)
+        )
+        texts.extend([_relation_text(entry, analysis), target.strip() + "\n" + inspirations_text])
+        vectors = self.embeddings.embed(texts, persistent=True)
+        cached.update(zip(texts[:-2], vectors[:-2], strict=True))
+        for chunk in chunks:
+            chunk["embedding"] = cached[chunk["text"]]
+        chunks[0]["relation_source"], chunks[0]["relation_target"] = vectors[-2:]
         if persist:
             self.database.replace_chunks(entry.id, chunks)
         return chunks
 
+    def relation_index(self) -> RelationIndex:
+        return RelationIndex(self.database.relation_vectors())
+
     def build_relations(
-        self, entry: EntryRecord, data: dict[str, Any], *, persist: bool = True
+        self,
+        entry: EntryRecord,
+        data: dict[str, Any],
+        *,
+        persist: bool = True,
+        index: RelationIndex | None = None,
+        source_vector: list[float] | np.ndarray | None = None,
     ) -> list[dict[str, Any]]:
         analysis = AnalysisResult.model_validate(data["analysis"])
-        source_text = "\n".join(
-            [
-                analysis.one_liner,
-                *analysis.takeaways,
-                *[atom.statement for atom in analysis.knowledge_atoms],
-                *[inspiration.text for inspiration in entry.inspirations],
-            ]
-        )
-        source_vector = self.embeddings.embed([source_text], persistent=True)[0]
+        if index is None:
+            index = self.relation_index()
+        if source_vector is None:
+            source_vector = self.embeddings.embed(
+                [_relation_text(entry, analysis)], persistent=True
+            )[0]
         candidates: list[tuple[float, dict[str, Any]]] = []
-        for row in self.database.fetch_chunks(include_stale=False):
-            if row["entry_id"] == entry.id or row["kind"] != "summary" or not row["embedding_json"]:
-                continue
-            vector = json.loads(row["embedding_json"])
-            score = cosine_similarity(source_vector, vector)
-            if score >= 0.65:
-                target = self.database.get_entry(row["entry_id"])
-                relation_type = "semantic" if score >= 0.82 else "maintenance_suggestion"
-                candidates.append(
-                    (
-                        score,
-                        {
-                            "target_entry_id": target.id,
-                            "target_title": target.title,
-                            "target_source_path": target.source_path,
-                            "relation_type": relation_type,
-                            "reason": (
-                                "灵感、摘要或核心观点高度相关"
-                                if relation_type == "semantic"
-                                else "语义可能相关，建议在维护时人工确认"
-                            ),
-                            "confidence": score,
-                        },
-                    )
+        for score, target in index.candidates(
+            entry.id, np.asarray(source_vector, dtype=np.float32)
+        ):
+            relation_type = "semantic" if score >= 0.82 else "maintenance_suggestion"
+            candidates.append(
+                (
+                    score,
+                    {
+                        "target_entry_id": target["entry_id"],
+                        "target_title": target["title"],
+                        "target_source_path": target["source_path"],
+                        "relation_type": relation_type,
+                        "reason": (
+                            "灵感、摘要或核心观点高度相关"
+                            if relation_type == "semantic"
+                            else "语义可能相关，建议在维护时人工确认"
+                        ),
+                        "confidence": score,
+                    },
                 )
+            )
         relations: list[dict[str, Any]] = []
         contradiction_targets: set[str] = set()
         for contradiction in analysis.contradictions:
@@ -246,25 +338,21 @@ class KnowledgeIndexer:
         """Provide local prior claims as bounded context for contradiction detection."""
         if not text.strip():
             return []
-        query_vector = self.embeddings.embed([text[:12_000]])[0]
-        candidates: list[tuple[float, dict[str, Any]]] = []
-        for row in self.database.fetch_chunks(include_stale=False):
-            if row["kind"] not in {"claim", "knowledge_atom"} or not row["embedding_json"]:
-                continue
-            score = cosine_similarity(query_vector, json.loads(row["embedding_json"]))
-            if score < 0.45:
-                continue
-            entry = self.database.get_entry(row["entry_id"])
-            entry_data = self.database.get_entry_data(entry.id)
+        with self.read_snapshot() as conn:
+            query = self.embeddings.embed([text[:12_000]])[0]
+            batches = self.database.vector_batches(conn, claims_only=True)
+            candidates = [
+                (score, row) for row, score in _batch_scores(batches, query) if score >= 0.45
+            ]
+            best = sorted(candidates, key=lambda item: item[0], reverse=True)[:limit]
+            entries = self.database.search_entries(conn, {row["entry_id"] for _, row in best})
+            chunks = self.database.search_chunks(conn, [row["id"] for _, row in best])
+        results = []
+        for score, candidate in best:
+            row = chunks[candidate["id"]]
+            entry, entry_data = entries[row["entry_id"]]
             analysis_data = entry_data.get("analysis", {})
-            claim = next(
-                (
-                    item
-                    for item in analysis_data.get("knowledge_atoms", [])
-                    if f"{entry.id}:atom:{item.get('id')}" == row["id"]
-                ),
-                None,
-            ) or next(
+            claim = _atom(entry.id, row["id"], analysis_data) or next(
                 (
                     item
                     for item in analysis_data.get("claims", [])
@@ -272,33 +360,170 @@ class KnowledgeIndexer:
                 ),
                 {},
             )
-            candidates.append(
-                (
-                    score,
-                    {
-                        "entry_id": entry.id,
-                        "entry_title": entry.title,
-                        "source_path": entry.source_path,
-                        "original_url": entry.original_url,
-                        "claim_id": claim.get("id"),
-                        "claim_text": claim.get("statement") or claim.get("text") or row["text"],
-                        "source_quote": claim.get("quote") or claim.get("source_quote"),
-                        "similarity": round(score, 4),
-                    },
-                )
+            results.append(
+                {
+                    "entry_id": entry.id,
+                    "entry_title": entry.title,
+                    "source_path": entry.source_path,
+                    "original_url": entry.original_url,
+                    "claim_id": claim.get("id"),
+                    "claim_text": claim.get("statement") or claim.get("text") or row["text"],
+                    "source_quote": claim.get("quote") or claim.get("source_quote"),
+                    "similarity": round(score, 4),
+                }
             )
-        return [
+        return results
+
+
+def _atom(entry_id: str, chunk_id: str, analysis: dict[str, Any]) -> dict[str, Any]:
+    return next(
+        (
             item
-            for _, item in sorted(candidates, key=lambda candidate: candidate[0], reverse=True)[
-                :limit
+            for item in analysis.get("knowledge_atoms", [])
+            if f"{entry_id}:atom:{item.get('id')}" == chunk_id
+        ),
+        {},
+    )
+
+
+# Display and provenance are separate. A matching analysis atom may have a
+# supporting quote, but its statement remains a model interpretation.
+_FIELDS = {
+    "transcript": ("original", "transcript_corrected", "audio", "逐字稿片段与问题匹配"),
+    "post_text": ("original", "metadata.post_text", "post_text", "作品正文与问题匹配"),
+    "image_ocr": ("original", "ocr", "image_ocr", "图片文字与问题匹配"),
+    "ocr": ("original", "ocr", "ocr", "视频画面文字与问题匹配"),
+    "knowledge_atom": ("analysis", "analysis.knowledge_atoms", None, "知识原子与问题匹配"),
+    "takeaway": ("analysis", "analysis.takeaways", None, "核心收获与问题匹配"),
+    "action": ("analysis", "analysis.actions", None, "行动建议与问题匹配"),
+    "summary": ("analysis", "analysis.one_liner", None, "作品摘要与问题匹配"),
+    "inspiration": ("inspiration", "inspirations", None, "用户灵感与问题匹配"),
+}
+
+
+def _evidence(
+    row: sqlite3.Row,
+    entry: EntryRecord,
+    saved: dict[str, Any],
+    query: str,
+    method: str,
+    score: float,
+) -> Evidence:
+    kind = row["kind"]
+    category, field, provenance, reason = _FIELDS.get(kind, ("analysis", kind, None, None))
+    text, timestamp, image = row["text"], row["timestamp_ms"], row["image_index"]
+    transcript = saved.get("transcript_corrected") or saved.get("transcript_raw", [])
+    quote = text if category == "original" else None
+    locator = None
+    transcript_range = None
+    if kind == "transcript":
+        transcript_range = next(
+            (
+                (start, end)
+                for start, end, chunk in _transcript_chunks(
+                    (s["start_ms"], s["end_ms"], s["text"])
+                    for s in saved.get("transcript_corrected", [])
+                )
+                if start == timestamp and chunk.strip() == text
+            ),
+            None,
+        )
+        if transcript_range:
+            start, end = transcript_range
+            # Keep the full reader context. Narrow a literal hit only to an
+            # existing unique segment, never interpolate a word-level timestamp.
+            exact = [
+                segment
+                for segment in transcript
+                if start <= segment["start_ms"]
+                and segment["end_ms"] <= end
+                and query.casefold() in segment["text"].casefold()
             ]
-        ]
+            if len(exact) == 1:
+                segment = exact[0]
+                start, end = segment["start_ms"], segment["end_ms"]
+                timestamp, quote = start, segment["text"]
+            locator = {"field": field, "start_ms": start, "end_ms": end}
+            if len(exact) == 1:
+                locator["segment_id"] = exact[0]["id"]
+    elif kind in {"ocr", "image_ocr"}:
+        locator = next(
+            (
+                {"field": field, "index": i}
+                for i, item in enumerate(saved.get("ocr", []))
+                if item.get("timestamp_ms") == timestamp
+                and item.get("image_index") == image
+                and item.get("text", "").strip() == text
+            ),
+            None,
+        )
+    elif kind == "post_text":
+        locator = {"field": field}
+    elif kind == "knowledge_atom":
+        atom = _atom(entry.id, row["id"], saved.get("analysis", {}))
+        provenance = atom.get("provenance")
+        if provenance and provenance != "ai_inference":
+            quote = atom.get("quote")
+        if atom:
+            locator = {"field": field, "id": atom["id"]}
+        if quote and text.endswith(quote):
+            text = text.removesuffix(quote) + "原文：" + quote
+    elif kind == "summary":
+        if method == "tags":
+            category, field, reason = "metadata", "tags", "作品标签与问题匹配"
+            text = " ".join(entry.tags)
+        elif query.casefold() in entry.title.casefold():
+            category, field, reason = "metadata", "title", "作品标题与问题匹配"
+            text = entry.title
+        elif query.casefold() in str(saved.get("analysis", {}).get("content_type", "")).casefold():
+            category, field, reason = "metadata", "analysis.content_type", "作品类型与问题匹配"
+
+    timing = audio_timing(
+        transcript if provenance in {"audio", "audio+ocr"} else [], timestamp, quote
+    )
+    label = coarse_label(timing)
+    return Evidence(
+        entry_id=entry.id,
+        title=entry.title,
+        snippet=(label + "\n" if label else "") + text,
+        **timing,
+        timestamp_ms=timestamp,
+        image_index=image,
+        match_kind=kind,
+        transcript_range_ms=transcript_range,
+        original_url=entry.original_url,
+        inspirations=entry.inspirations,
+        relation_reason=reason,
+        status=entry.status,
+        confidence=max(0.0, min(1.0, score)),
+        score=score,
+        source_type=category,
+        match_field=field,
+        match_method=method,
+        provenance=provenance,
+        source_quote=quote,
+        source_locator=locator,
+    )
+
+
+class _Match(NamedTuple):
+    score: float
+    chunk_id: str
+    entry_id: str
+    method: str
 
 
 class KnowledgeSearch:
-    def __init__(self, database: Database, embeddings: EmbeddingService) -> None:
+    def __init__(
+        self,
+        database: Database,
+        embeddings: EmbeddingService,
+        *,
+        indexer: KnowledgeIndexer | None = None,
+    ) -> None:
         self.database = database
         self.embeddings = embeddings
+        self.indexer = indexer
 
     def search(
         self,
@@ -308,151 +533,102 @@ class KnowledgeSearch:
         limit: int = 10,
         entry_ids: Collection[str] | None = None,
         scope_cosine_floor: bool = True,
+        topic_id: str | None = None,
     ) -> list[Evidence]:
         cleaned = query.strip()
-        if not cleaned or (entry_ids is not None and not entry_ids):
+        if not cleaned or limit <= 0 or (entry_ids is not None and not entry_ids):
             return []
         allowed_ids = None if entry_ids is None else tuple(dict.fromkeys(entry_ids))
-        fts_query = _fts_query(cleaned)
-        relaxed_fts_query = _fts_query(cleaned, relaxed=True)
-        lexical_rows = self.database.fts_search(
-            fts_query,
-            relaxed_query=(relaxed_fts_query if relaxed_fts_query != fts_query else None),
-            raw_query=cleaned,
-            include_stale=include_stale,
-            limit=max(limit * 5, 50),
-            entry_ids=allowed_ids,
-        )
-        lexical_scores: dict[str, float] = {}
-        lexical_ranks: dict[str, int] = {}
-        for index, row in enumerate(lexical_rows):
-            # bm25() is negative in SQLite FTS5 and its absolute magnitude is not
-            # a normalized probability. SQL already orders each FTS channel, so use
-            # an explicit channel quality and a small reciprocal-rank bonus below.
-            lexical_scores[row["id"]] = float(row.get("match_quality", 1.0))
-            lexical_ranks[row["id"]] = index
-
-        query_vector = self.embeddings.embed([cleaned])[0]
-        rows = self.database.fetch_chunks(include_stale=include_stale, entry_ids=allowed_ids)
-        results: list[tuple[float, dict[str, Any]]] = []
-        for row in rows:
-            vector_score = 0.0
-            if row["embedding_json"]:
-                vector_score = max(
-                    0.0, cosine_similarity(query_vector, json.loads(row["embedding_json"]))
-                )
-            lexical_score = lexical_scores.get(row["id"], 0.0)
-            rank_bonus = 1.0 / (60 + lexical_ranks[row["id"]]) if row["id"] in lexical_ranks else 0
-            inspiration_bonus = 0.12 if _contains_overlap(cleaned, row["purposes_text"]) else 0.0
-            # Type priority can rank relevant evidence, but cannot by itself make an
-            # unrelated chunk eligible inside a topic or Gateway entry boundary.
-            # The library page turns scope_cosine_floor off so a weak in-range vector
-            # hit is kept. A zero vector with no lexical or inspiration overlap is not.
-            if lexical_score == 0 and inspiration_bonus == 0:
-                if allowed_ids is None:
-                    if vector_score < 0.32:
-                        continue
-                elif scope_cosine_floor:
-                    floor = (
-                        0.42
-                        if row["kind"]
-                        in {"knowledge_atom", "inspiration", "summary", "takeaway"}
-                        else 0.52
-                    )
-                    if vector_score < floor:
-                        continue
-                elif vector_score <= 0:
+        vector = self.embeddings.embed([cleaned])[0]
+        snapshot = self.indexer.read_snapshot() if self.indexer else self.database.connect()
+        with snapshot as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN")
+            if topic_id is not None:
+                enabled = self.database.enabled_topic_entry_ids(topic_id, conn=conn)
+                allowed_ids = tuple(k for k in enabled if allowed_ids is None or k in allowed_ids)
+                if not allowed_ids:
+                    return []
+            fts_query = _fts_query(cleaned)
+            relaxed = _fts_query(cleaned, relaxed=True)
+            lexical_rows = self.database.fts_search(
+                fts_query,
+                relaxed_query=relaxed if relaxed != fts_query else None,
+                raw_query=cleaned,
+                include_stale=include_stale,
+                limit=max(limit * 5, 50),
+                entry_ids=allowed_ids,
+                conn=conn,
+            )
+            lexical = {row["id"]: (i, row) for i, row in enumerate(lexical_rows)}
+            # Character hashes improve ordering, but collisions are not evidence.
+            # A real fallback vector has the configured hash width.
+            hashed = (
+                self.embeddings.provider_name == "char-ngram-fallback"
+                and len(vector) == self.embeddings.settings.fallback_dimensions
+            )
+            batches = self.database.vector_batches(
+                conn,
+                include_stale=include_stale,
+                entry_ids=allowed_ids,
+                chunk_ids=lexical.keys() if hashed else None,
+            )
+            candidates: list[_Match] = []
+            for row, similarity in _batch_scores(batches, vector):
+                kind = row["kind"]
+                hit = lexical.get(row["id"])
+                weak = hit is None and not self._eligible(similarity, kind, allowed_ids is not None)
+                if weak and (allowed_ids is None or scope_cosine_floor or similarity <= 0):
                     continue
-            kind_bonus = {
-                "knowledge_atom": 0.12,
-                "inspiration": 0.08,
-                "summary": 0.04,
-                "takeaway": 0.03,
-                "transcript": 0.0,
-                "ocr": 0.0,
-                "image_ocr": 0.0,
-            }.get(row["kind"], 0.01)
-            score = (
-                0.49 * lexical_score
-                + 0.39 * vector_score
-                + inspiration_bonus
-                + rank_bonus
-                + kind_bonus
-            )
-            if score > 0.05:
-                results.append((score, row))
+                # Type priority can order eligible hits, never admit an unrelated passage.
+                bonus = {
+                    "knowledge_atom": 0.10,
+                    "inspiration": 0.08,
+                    "summary": 0.04,
+                    "takeaway": 0.03,
+                    "transcript": 0.09,
+                    "ocr": 0.09,
+                    "image_ocr": 0.09,
+                    "post_text": 0.09,
+                }.get(kind, 0.01)
+                score = 0.39 * similarity + bonus
+                method = "semantic_weak" if weak else "semantic"
+                if hit:
+                    rank, match = hit
+                    score += 0.49 * match["match_quality"] + 1.0 / (60 + rank)
+                    method = match["match_kind"]
+                if score > 0.05:
+                    candidates.append(_Match(score, row["id"], row["entry_id"], method))
 
-        per_entry: dict[str, int] = defaultdict(int)
-        evidence: list[Evidence] = []
-        for score, row in sorted(results, key=lambda item: item[0], reverse=True):
-            if per_entry[row["entry_id"]] >= 3:
-                continue
-            entry = self.database.get_entry(row["entry_id"])
-            relation_reason = {
-                "knowledge_atom": "知识原子与问题匹配",
-                "inspiration": "用户灵感与问题匹配",
-                "summary": "作品摘要与问题匹配",
-                "takeaway": "核心收获与问题匹配",
-                "transcript": "逐字稿片段与问题匹配",
-                "ocr": "视频画面文字与问题匹配",
-                "image_ocr": "图片文字与问题匹配",
-                "post_text": "作品正文与问题匹配",
-            }.get(row["kind"])
-            saved = self.database.get_entry_data(entry.id)
-            transcript = saved.get("transcript_corrected") or saved.get("transcript_raw", [])
-            source, quote = "", row["text"]
-            transcript_range = None
-            if row["kind"] == "transcript":
-                source = "audio"
-                # Match the stored chunk against the current corrected transcript.
-                # This also recovers ranges for indexes created before the Web jump.
-                transcript_range = next(
-                    (
-                        (start, end)
-                        for start, end, text in _transcript_chunks(
-                            (segment["start_ms"], segment["end_ms"], segment["text"])
-                            for segment in saved.get("transcript_corrected", [])
-                        )
-                        if start == row["timestamp_ms"] and text.strip() == row["text"]
-                    ),
-                    None,
-                )
-            elif row["kind"] == "knowledge_atom":
-                atom = next(
-                    (
-                        item
-                        for item in saved.get("analysis", {}).get("knowledge_atoms", [])
-                        if f"{entry.id}:atom:{item.get('id')}" == row["id"]
-                    ),
-                    {},
-                )
-                source, quote = atom.get("provenance"), atom.get("quote")
-            timing = audio_timing(
-                transcript if source in {"audio", "audio+ocr"} else [], row["timestamp_ms"], quote
-            )
-            label = coarse_label(timing)
-            evidence.append(
-                Evidence(
-                    entry_id=entry.id,
-                    title=entry.title,
-                    snippet=(label + "\n" if label else "") + row["text"],
-                    **timing,
-                    timestamp_ms=row["timestamp_ms"],
-                    image_index=row.get("image_index"),
-                    match_kind=row["kind"],
-                    transcript_range_ms=transcript_range,
-                    original_url=entry.original_url,
-                    inspirations=entry.inspirations,
-                    relation_reason=relation_reason,
-                    status=entry.status,
-                    confidence=max(0.0, min(1.0, score)),
-                    score=score,
-                )
-            )
-            per_entry[entry.id] += 1
-            if len(evidence) >= limit:
-                break
-        return evidence
+            # Web keeps weak matches for browsing. They must not displace a
+            # direct match (particularly a user's own note) for the same work.
+            strong = {item.entry_id for item in candidates if item.method != "semantic_weak"}
+            per_entry: dict[str, int] = defaultdict(int)
+            selected = []
+            for item in sorted(candidates, key=lambda c: c.score, reverse=True):
+                if item.method == "semantic_weak" and item.entry_id in strong:
+                    continue
+                if per_entry[item.entry_id] < 3:
+                    per_entry[item.entry_id] += 1
+                    selected.append(item)
+                    if len(selected) == limit:
+                        break
+            entries = self.database.search_entries(conn, per_entry.keys())
+            chunks = self.database.search_chunks(conn, [item.chunk_id for item in selected])
+        return [
+            _evidence(chunks[chunk_id], *entries[entry_id], cleaned, method, score)
+            for score, chunk_id, entry_id, method in selected
+        ]
+
+    def _eligible(self, score: float, kind: str, scoped: bool) -> bool:
+        if self.embeddings.provider_name == "sentence-transformers:BAAI/bge-small-zh-v1.5":
+            # Unrelated short Chinese passages routinely exceed the generic floor.
+            return score >= 0.55
+        if not scoped:
+            return score >= 0.32
+        return score >= (
+            0.42 if kind in {"knowledge_atom", "inspiration", "summary", "takeaway"} else 0.52
+        )
 
 
 def _fts_query(value: str, *, relaxed: bool = False) -> str:
@@ -470,16 +646,3 @@ def _fts_query(value: str, *, relaxed: bool = False) -> str:
             else:
                 groups.append(" AND ".join(f'"{token.replace(chr(34), "")}"' for token in tokens))
     return " OR ".join(f"({group})" for group in groups)
-
-
-def _contains_overlap(query: str, text: str) -> bool:
-    if not text:
-        return False
-    normalized_query = re.sub(r"\s+", "", query.lower())
-    normalized_text = re.sub(r"\s+", "", text.lower())
-    if normalized_query in normalized_text or normalized_text in normalized_query:
-        return True
-    bigrams = {normalized_query[index : index + 2] for index in range(len(normalized_query) - 1)}
-    return bool(
-        bigrams and sum(token in normalized_text for token in bigrams) / len(bigrams) >= 0.4
-    )

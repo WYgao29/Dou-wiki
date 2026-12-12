@@ -1,0 +1,246 @@
+"""Evidence, index upgrade, read isolation, and weekly maintenance regression tests."""
+
+import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
+
+import pytest
+
+from douyin_wiki import mcp_server
+from douyin_wiki.adapters.embeddings import EmbeddingService
+from douyin_wiki.config import EmbeddingSettings
+from douyin_wiki.models import InspirationInput
+from douyin_wiki.service import DouyinWikiService
+from tests.support.retrieval import QUESTIONS, evaluate, seed
+from tests.test_quality_baseline_fixes import capture
+
+
+def test_fixed_retrieval_questions(tmp_path):
+    from douyin_wiki.config import AppConfig
+
+    service = DouyinWikiService(
+        AppConfig(
+            vault_path=tmp_path / "vault",
+            embeddings=EmbeddingSettings(provider="hash"),
+        )
+    )
+    service.initialize(initialize_git=False)
+    assert len(QUESTIONS) == 30
+    assert evaluate(service) == []
+
+
+async def test_inspiration_updates_only_its_own_vectors_and_mcp_cites_original(
+    service,
+    monkeypatch,
+    isolated_home,
+):
+    entry = await capture(service)
+    query = "冰岛极光路线"
+    with patch.object(service.embeddings, "embed", wraps=service.embeddings.embed) as embed:
+        service.add_inspiration(entry.id, InspirationInput(text=query))
+    # One new passage, plus the two work-level inputs used only for relations.
+    inputs = [text for call in embed.call_args_list for text in call.args[0]]
+    assert len(inputs) == 3 and inputs[0] == query
+    rows = service.database.fetch_chunks()
+    assert all(not row["purposes_text"] for row in rows)
+    for row in rows:
+        assert (query in row["text"]) == (row["kind"] == "inspiration")
+        assert json.loads(row["embedding_json"]) == service.embeddings.embed([row["text"]])[0]
+    monkeypatch.setattr(mcp_server, "_service", lambda: service)
+    result = await mcp_server.mcp.call_tool("search_knowledge", {"query": query})
+    assert not result.is_error
+    [hit] = result.structured_content["result"]
+    assert hit["source_type"] == "inspiration" and hit["match_field"] == "inspirations"
+    assert hit["source_quote"] is None and hit["source_locator"] is None
+    result = await mcp_server.mcp.call_tool("search_knowledge", {"query": "一手证据"})
+    hits = result.structured_content["result"]
+    original = next(hit for hit in hits if hit["source_type"] == "original")
+    assert original["original_url"] == entry.original_url
+    assert original["source_quote"] == "筛选信息源要看它能否提供一手证据。"
+    assert original["source_locator"] == {
+        "field": "transcript_corrected",
+        "start_ms": 5000,
+        "end_ms": 9000,
+        "segment_id": 1,
+    }
+    assert original["timestamp_ms"] == 5000
+    assert any(hit["source_type"] == "analysis" for hit in hits)
+
+
+async def test_legacy_index_replaced_before_lexical_search_and_only_once(service, monkeypatch):
+    entry = await capture(service)
+    note = "冰岛极光路线"
+    entry = entry.model_copy(
+        update={
+            "inspirations": [InspirationInput(text=note)],
+            "tags": ["极地拍摄"],
+        }
+    )
+    data = service.database.get_entry_data(entry.id)
+    data["analysis"]["relevance_to_inspiration"] = note
+    db = service.database
+    db.upsert_entry(entry, data)
+    db.set_index_metadata(
+        "embedding_signature", service.embeddings.signature().replace("v3:", "v2:")
+    )
+    with db.connect() as conn:
+        conn.execute("UPDATE chunks SET purposes_text=?", (note,))
+        conn.execute("DROP TABLE chunk_vectors")
+    db.initialize()
+    embed = service.embeddings.embed
+
+    def lexical_only(texts, *, persistent=False):
+        if persistent:
+            return embed(texts, persistent=True)
+        return [[0.0] * 128 for _ in texts]
+
+    monkeypatch.setattr(service.embeddings, "embed", lexical_only)
+    with patch.object(service.indexer, "index_entry", wraps=service.indexer.index_entry) as index:
+        [hit] = service.search_knowledge(note)
+        assert hit.source_type == "inspiration" and hit.match_method == "fts_strict"
+        [tag] = service.search_knowledge("极地拍摄")
+        assert (tag.source_type, tag.match_field, tag.snippet) == ("metadata", "tags", "极地拍摄")
+        assert tag.source_quote is None
+        assert index.call_count == 1
+    assert db.get_index_metadata("embedding_signature") == service.embeddings.signature()
+    assert all(not row["purposes_text"] for row in db.fetch_chunks())
+    with db.connect() as conn:
+        assert conn.execute("SELECT count(*) FROM chunk_vectors").fetchone()[0] == len(
+            db.fetch_chunks()
+        )
+
+
+@pytest.mark.parametrize("change", ["note", "model"])
+def test_read_snapshot_allows_writes_and_never_mixes_revisions(service, monkeypatch, change):
+    seed(service)
+    before = service.search_knowledge("一手证据")
+    paused, release = threading.Event(), threading.Event()
+    original = service.database.vector_batches
+
+    def pause(*args, **kwargs):
+        paused.set()
+        assert release.wait(10)
+        yield from original(*args, **kwargs)
+
+    other = DouyinWikiService(
+        service.config,
+        embeddings=EmbeddingService(
+            EmbeddingSettings(
+                provider="hash",
+                fallback_dimensions=256 if change == "model" else 128,
+            )
+        ),
+    )
+    monkeypatch.setattr(service.database, "vector_batches", pause)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(service.search_knowledge, "一手证据")
+        try:
+            assert paused.wait(5)
+            with other.vault.entry_operations_locked(blocking=False) as acquired:
+                assert acquired
+            if change == "model":
+                assert other.search_knowledge("一手证据")
+            else:
+                other.add_inspiration("news", InspirationInput(text="回访公告"))
+        finally:
+            release.set()
+        assert pending.result(timeout=5) == before
+    if change == "note":
+        assert service.search_knowledge("回访公告")[0].snippet == "回访公告"
+    else:
+        assert service.search_knowledge("一手证据") == before
+
+
+async def test_unchanged_maintenance_reads_twenty_summaries_once_per_run(service):
+    for n in range(20):
+        await capture(service, str(7672717300746907000 + n))
+    db = service.database
+    before = db.fetch_chunks()
+    assert len(before) == 160
+    saved = [db.get_relations(entry.id) for entry in db.list_entries()]
+    with (
+        patch.object(db, "fetch_chunks", side_effect=AssertionError("full scan")),
+        patch.object(db, "relation_vectors", wraps=db.relation_vectors) as summaries,
+        patch.object(service.embeddings, "embed", side_effect=AssertionError("re-embedding")),
+    ):
+        for n in (1, 2):
+            assert service.run_maintenance(apply=True)["relation_updates"] == []
+            assert summaries.call_count == n
+    assert saved == [db.get_relations(entry.id) for entry in db.list_entries()]
+    assert before == db.fetch_chunks()
+
+
+async def test_changed_relation_updates_without_reindexing_or_losing_reminders(service):
+    first = await capture(service)
+    second = await capture(service, "7672717300746907079")
+    db = service.database
+    # Force a semantic match using identical cached source/target vectors.
+    with db.connect() as conn:
+        conn.execute(
+            """UPDATE chunk_vectors SET relation_target=(
+               SELECT v.relation_source FROM chunk_vectors v JOIN chunks c ON c.id=v.chunk_id
+               WHERE c.entry_id=? AND c.kind='summary')
+               WHERE chunk_id=(SELECT id FROM chunks WHERE entry_id=? AND kind='summary')""",
+            (first.id, second.id),
+        )
+        reminders = [tuple(row) for row in conn.execute("SELECT * FROM reminders ORDER BY id")]
+    chunks = db.fetch_chunks()
+    with patch.object(service.embeddings, "embed", side_effect=AssertionError("re-embedding")):
+        assert first.id in service.run_maintenance(apply=True)["relation_updates"]
+        assert service.run_maintenance(apply=True)["relation_updates"] == []
+    [related] = db.get_relations(first.id)
+    assert related["target_entry_id"] == second.id and related["relation_type"] == "semantic"
+    assert db.get_entry_data(first.id)["relations"][0]["target_entry_id"] == second.id
+    assert db.fetch_chunks() == chunks
+    with db.connect() as conn:
+        assert reminders == [
+            tuple(row) for row in conn.execute("SELECT * FROM reminders ORDER BY id")
+        ]
+
+
+def test_semantic_only_paraphrase_and_weak_web_matches(service, monkeypatch):
+    seed(service)
+    db = service.database
+    service.embeddings.provider_name = "sentence-transformers:BAAI/bge-small-zh-v1.5"
+    monkeypatch.setattr(service.embeddings, "embed", lambda texts: [[1.0, 0.0]])
+    db.replace_chunks(
+        "news",
+        [
+            {"kind": "inspiration", "text": "冰岛极光路线", "embedding": [0.4, 0.92]},
+            {"kind": "transcript", "text": "先看原始资料", "embedding": [0.45, 0.89]},
+        ],
+    )
+    service.indexer.record_embedding_signature()
+    opts = {"entry_ids": ["news"], "scope_cosine_floor": False}
+    [note] = service.search_knowledge("冰岛极光路线", **opts)
+    assert note.source_type == "inspiration"
+    assert service.search_knowledge("查证消息真伪", entry_ids=["news"]) == []
+    db.replace_chunks(
+        "news",
+        [
+            {"kind": "transcript", "text": "先看原始资料", "embedding": [0.9, 0.44]},
+        ],
+    )
+    [hit] = service.search_knowledge("查证消息真伪", entry_ids=["news"])
+    assert hit.match_method == "semantic" and hit.source_type == "original"
+
+
+def test_disabled_topic_and_image_locator_are_consistent_in_snapshot(service, monkeypatch):
+    topic = seed(service)
+    service.set_topic_sources(topic, [{"entry_id": "gpu"}, {"entry_id": "news", "enabled": False}])
+    get_ids = service.database.enabled_topic_entry_ids
+
+    def change_after_read(topic_id, *, conn):
+        enabled = get_ids(topic_id, conn=conn)
+        service.set_topic_sources(topic, [{"entry_id": "news"}])
+        return enabled
+
+    with monkeypatch.context() as m:
+        m.setattr(service.database, "enabled_topic_entry_ids", change_after_read)
+        hits = service.search_topic(topic, "Q4量化")
+    assert all(hit.entry_id == "gpu" for hit in hits)
+    hit = next(hit for hit in hits if hit.image_index == 2)
+    assert hit.provenance == "image_ocr" and hit.timestamp_ms is None
+    assert hit.source_locator == {"field": "ocr", "index": 1}
+    assert service.search_topic(topic, "Q4量化") == []

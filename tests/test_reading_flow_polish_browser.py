@@ -358,3 +358,22 @@ async def test_sort_replace_keeps_scroll_when_returning_from_the_next_entry():
             "() => state.libraryLoaded && state.pendingLibraryScope === null"
         )
         assert abs(await main.evaluate("node => node.scrollTop") - 480) <= 1
+
+
+async def test_semantic_inspiration_is_labelled_and_never_shown_as_a_video_quote():
+    from douyin_wiki.models import InspirationInput
+
+    def prepare(config, service):
+        _reading_evidence(config, service)
+        entry = service.database.get_entry("dy-123")
+        entry = entry.model_copy(update={
+            "inspirations": [InspirationInput(text="冰岛极光路线", start_ms=1000)],
+        })
+        service.database.upsert_entry(entry, service.database.get_entry_data(entry.id))
+        _index_semantic_fixture(service)
+
+    async with browser_fixture(prepare=prepare) as (page, _topics, _gates):
+        await page.locator("#search-mode").select_option("semantic")
+        await page.locator("#search-input").fill("冰岛极光路线")
+        await expect(page.locator(".search-evidence")).to_have_text("我的灵感 · 冰岛极光路线")
+        await expect(page.get_by_role("button", name="查看证据：测试文章")).to_have_count(0)

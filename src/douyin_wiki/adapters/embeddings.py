@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import math
 from collections.abc import Sequence
+from threading import Lock
 
 import numpy as np
 
@@ -21,11 +22,17 @@ class EmbeddingService:
         self.settings = settings
         self._model = None
         self._load_attempted = False
+        self._load_lock = Lock()
         self._dimensions: int | None = None
         self.provider_name = "char-ngram-fallback"
         self.last_error: str | None = None
 
     def _load_model(self):
+        # Concurrent readers must not use the fallback while the first load is in progress.
+        with self._load_lock:
+            return self._load_model_locked()
+
+    def _load_model_locked(self):
         if self._model is not None:
             return self._model
         if self.settings.provider != "sentence-transformers" or self._load_attempted:
@@ -36,7 +43,12 @@ class EmbeddingService:
 
             self._model = SentenceTransformer(self.settings.model, local_files_only=True)
             self.provider_name = f"sentence-transformers:{self.settings.model}"
-            dimension = getattr(self._model, "get_sentence_embedding_dimension", lambda: None)()
+            get_dimension = getattr(self._model, "get_embedding_dimension", None)
+            if get_dimension is None:
+                get_dimension = getattr(
+                    self._model, "get_sentence_embedding_dimension", lambda: None
+                )
+            dimension = get_dimension()
             if isinstance(dimension, int) and dimension > 0:
                 self._dimensions = dimension
         except Exception as exc:  # Optional acceleration must never disable local search.
@@ -75,9 +87,12 @@ class EmbeddingService:
 
     def signature(self) -> str:
         """Return the effective provider/model/dimension tuple used by stored vectors."""
-        probe = self.embed(["douyin-wiki-index-signature"])[0]
-        # Older signatures could describe a partially rebuilt index.
-        return f"v2:{self.provider_name}:dim={len(probe)}"
+        model = self._load_model()
+        dimensions = self.settings.fallback_dimensions if model is None else self._dimensions
+        if not dimensions:
+            dimensions = len(self.embed(["douyin-wiki-index-signature"], persistent=True)[0])
+        # v3 indexes each passage independently and caches relation vectors separately.
+        return f"v3:{self.provider_name}:dim={dimensions}"
 
     def _hashed_embedding(self, text: str) -> list[float]:
         dimensions = self.settings.fallback_dimensions
@@ -99,7 +114,7 @@ class EmbeddingService:
 
 
 def cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float:
-    if not left or not right or len(left) != len(right):
+    if not len(left) or len(left) != len(right):
         return 0.0
     a = np.asarray(left, dtype=np.float32)
     b = np.asarray(right, dtype=np.float32)

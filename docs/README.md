@@ -6,6 +6,7 @@
 | --- | --- |
 | [仓库维护入口](../AGENTS.md) | 维护 Agent 的目录职责、权威记录和验证边界 |
 | [项目结构与处理流程](architecture.md) | 入口、分析模式、模块职责、数据落点与开发验证 |
+| [检索评测](retrieval-evaluation.md) | 30 个固定问题、原文定位、误引检查及性能复测 |
 | [MCP 自助接入入口](agents/README.md) | 与客户端无关的配置步骤、参数契约和仓库外验收记录 |
 | [Gateway Agent 接入指南](gateway-agents.md) | MCP 接入、校正分析、批量选择与事件接续 |
 | [收藏批量导入](favorites-import.md) | MCP 新建、Web 已有批次管理与历史验证边界 |

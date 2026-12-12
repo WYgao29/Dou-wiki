@@ -212,7 +212,7 @@ class MaintenanceMixin:
         for entry, data in loaded:
             sidecar_path = entry_sidecar_path(entry, data)
             try:
-                chunks = self.indexer.index_entry(entry, data, persist=False)
+                chunks = self.indexer.index_entry(entry, data, persist=False, rebuilding=True)
             except Exception as exc:
                 self.vault._append_load_error(self.vault.last_entry_load_errors, sidecar_path, exc)
                 chunks = []
@@ -435,23 +435,25 @@ class MaintenanceMixin:
             def publish(entry: EntryRecord, data: dict[str, Any]) -> None:
                 changed.extend(self.vault.write_entry(entry, data).changed_paths)
 
+            self.indexer.ensure_embedding_compatibility()
             with self.vault.locked():
                 with self.vault.entry_publication() as receipt:
                     report["stale_chunks"], _ = self.database.mark_stale_claims(
                         publish_entry=publish, publication_id=receipt,
                     )
+                relation_index = self.indexer.relation_index()
                 for entry in self.database.list_entries():
                     data = self.database.get_entry_data(entry.id)
-                    previous_relations = json.dumps(
-                        data.get("relations", []), ensure_ascii=False, sort_keys=True
+                    relations = self.indexer.build_relations(
+                        entry, data, persist=False, index=relation_index,
+                        source_vector=relation_index.sources.get(entry.id),
                     )
-                    chunks, relations, reminders = self.prepare_entry_bundle(entry, data)
-                    current_relations = json.dumps(relations, ensure_ascii=False, sort_keys=True)
-                    if current_relations == previous_relations:
+                    if relations == data.get("relations", []):
                         continue
+                    data["relations"] = relations
                     with self.vault.entry_publication() as receipt:
-                        self.database.persist_entry_bundle(
-                            entry, data, chunks, relations, reminders,
+                        self.database.upsert_entry(
+                            entry, data, relations=relations,
                             publish_documents=partial(publish, entry, data),
                             publication_id=receipt,
                         )

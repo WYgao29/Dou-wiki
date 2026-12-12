@@ -68,6 +68,10 @@ douyin-wiki auth video 或 douyin-wiki auth douyin。
 旧版本的“等待用户确认”任务，已有授权覆盖继续处理时直接调用 approve_job 恢复。
 事件处理成功或结果已交付后调用 acknowledge_job_event，不确认其他 Gateway/会话的事件。
 查询时优先调用 search_knowledge，并保留 original_url，以及视频 timestamp_ms 或图文 image_index。
+search_knowledge 和 search_topic 均按 source_type 区分来源。original 是可回查的作品材料，
+analysis 是 AI 归纳，inspiration 是用户灵感，metadata 是作品信息。引用前核对 source_quote、
+source_locator 和时间精度。仅命中灵感、标签或标题时，只能说明找到了相关资料，不能当作作品原话。
+分数仅供排序，inspirations 列表提供整篇资料的背景，不表示命中。
 创建提醒按用户任务和已有授权执行，时间完整后传 confirmed=true，不重复询问已授权操作。
 博主批量采集调用 capture_douyin_creator。任务显示为“待选择作品”后，调用
 get_creator_inventory 一次读取并展示全部作品，再用 set_creator_work_selection 保存选择；全部作品均已
@@ -504,7 +508,7 @@ def search_knowledge(
     limit: int = 10,
     entry_ids: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """混合检索作品知识，返回原链接，以及视频时间戳或图文图片编号。"""
+    """检索作品知识，返回来源类别、命中字段和原链接，附可用的原文、视频时间或图号。"""
     return _payload(
         _service().search_knowledge(
             query,

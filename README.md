@@ -38,7 +38,7 @@ Short videos carry a lot of useful knowledge — tutorials, explanations, recomm
 | 🎙️ | **Local transcription & OCR** | Qwen3-ASR + Silero VAD + Qwen3 ForcedAligner on Apple Silicon (MLX); OCR via RapidOCR or macOS Vision. Pinned model revisions, safetensors only, no remote code. |
 | 🧠 | **Gateway analysis, no API keys** | The worker pauses after transcription; your agent's own model corrects the transcript and submits a structured analysis. The video is never uploaded to the model. |
 | 📝 | **Obsidian output** | Immutable `raw/` records, one-screen `wiki/sources/` pages, concept/entity wikilinks, content-type cards, and a chapter-by-chapter timeline for videos, with cover images. |
-| 🔍 | **Evidence search** | SQLite FTS5 + optional local embeddings (`BAAI/bge-small-zh-v1.5`, falls back to character n-grams); results carry source links and timestamps / image numbers. |
+| 🔍 | **Evidence search** | SQLite FTS5 + optional local embeddings (`BAAI/bge-small-zh-v1.5`, falls back to character n-grams); results distinguish source material, AI analysis, personal notes and metadata. Source links, time ranges and image numbers support verification. See the [retrieval benchmark](docs/retrieval-evaluation.md). |
 | 🖥️ | **Local Web UI** | Bound to `127.0.0.1`: library, reader, keyframe gallery, keyword / semantic search, tags, imports and jobs. |
 | 🧹 | **Maintenance** | Weekly stale-content and orphan-page checks, media retention policies, optional macOS Reminders. |
 

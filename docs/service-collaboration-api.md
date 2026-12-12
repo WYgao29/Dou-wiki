@@ -44,6 +44,14 @@ MCP 和 Web 保存笔记都接受可选的 `request_id`。同一专题用相同�
 
 后续拆分文件时，应同时核对定义、跨文件调用、测试及字符串形式的 mock 名称。
 
+## 检索与索引切换
+
+`KnowledgeIndexer.read_snapshot()` 在 SQLite 读事务中检查索引版本。索引兼容时，常规检索不占用资料写入锁。全文匹配、向量比较、命中片段和条目在同一连接中读取。专题先刷新来源版本，再在该读事务内读取启用的条目，空范围直接返回空结果。查询期间其他进程提交的改动从下一次查询开始可见。
+
+版本不兼容时，先释放旧快照，再取得 `entry_operations_locked()`，复查并按需重建。重建开始时写入 `rebuilding`，最后写入实际模型签名。退出操作锁前先读取签名以确定新的快照。中断后下一次读取会重新检查，避免同一次检索使用两个版本的向量。
+
+维护仍持有资料操作锁。在更新过期状态后创建一次 `relation_index()`。仅关联变化时将 `relations` 和 `publication_id` 传给 `Database.upsert_entry()`，与文档发布一起提交。省略 `relations` 保留原关联，空列表清除现有关联。
+
 ## 合集批次与知识关系
 
 `DouyinWikiService.collections` 是独立的 `CollectionService`。MCP 使用完整 Service 门面，Web 保留已有批次与知识关系管理，业务 CLI 已停用。Service 方法包括：`capture_douyin_collection`、`get_collection_inventory`、`set_collection_work_selection`、`confirm_collection_import`、`retry_collection_import`、`get_collection`、`list_collections`、`list_collection_imports`。清点适配器在构造参数 `collection_adapter` 注入；后台任务仍由 `process_claimed_job` 路由，不创建额外常驻服务。

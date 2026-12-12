@@ -733,6 +733,12 @@ class Evidence(TimestampQuality):
     confidence: float = Field(ge=0, le=1)
     score: float = 0
     title: str = ""
+    source_type: Literal["original", "analysis", "inspiration", "metadata"] | None = None
+    match_field: str | None = None
+    match_method: str | None = None
+    provenance: str | None = None
+    source_quote: str | None = None
+    source_locator: dict[str, Any] | None = None
     # The Web search route exposes reader anchors separately from the MCP payload.
     match_kind: str | None = Field(default=None, exclude=True)
     transcript_range_ms: tuple[int, int] | None = Field(default=None, exclude=True)

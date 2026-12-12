@@ -131,7 +131,7 @@ class DouyinWikiService(
             self.database, self.embeddings,
             entry_operations_locked=self.vault.entry_operations_locked,
         )
-        self.searcher = KnowledgeSearch(self.database, self.embeddings)
+        self.searcher = KnowledgeSearch(self.database, self.embeddings, indexer=self.indexer)
         self.reminders = reminders or MacOSReminderAdapter()
         self.auth_guidance_launcher = auth_guidance_launcher or NoopAuthGuidanceLauncher()
         self.download_semaphore = asyncio.Semaphore(config.worker.download_concurrency)
@@ -665,9 +665,11 @@ class DouyinWikiService(
         reminders: list[ReminderCandidate] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[ReminderCandidate]]:
         self.indexer.ensure_embedding_compatibility()
-        relations = self.indexer.build_relations(entry, data, persist=False)
-        data["relations"] = relations
         chunks = self.indexer.index_entry(entry, data, persist=False)
+        relations = self.indexer.build_relations(
+            entry, data, persist=False, source_vector=chunks[0]["relation_source"],
+        )
+        data["relations"] = relations
         reminder_values = reminders or [
             ReminderCandidate.model_validate(item)
             for item in data.get("analysis", {}).get("reminders", [])

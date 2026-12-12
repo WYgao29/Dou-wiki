@@ -283,6 +283,21 @@ Web 左侧「工作 → 博主日报」显示订阅状态、下一次检查时�
 
 `get_collection/list_collections` 查询持久知识关系，`list_collection_imports` 查询操作历史。合集索引引用已有资料目录，清理批次历史不会删除知识关系。详细参数及验证边界见[合集导入](collections-import.md)。
 
+## 检索与引用
+
+`search_knowledge` 与 `search_topic` 保留原参数和返回字段。新结果通过 `source_type` 标明来源。先看命中字段 `match_field`，再用 `original_url` 和定位信息回查。老版本缺少这些字段时可用 `get_entry` 核对原始材料。
+
+| `source_type` | 含义 | 引用时如何处理 |
+| --- | --- | --- |
+| `original` | 校正逐字稿、视频画面文字、图文图片文字或作品正文 | 查看 `source_quote`、`provenance` 与 `source_locator`，检查上下文及识别准确性 |
+| `analysis` | AI 归纳的摘要、观点、收获或行动 | 引文可辅助核对。模型归纳不能直接作为作者原话 |
+| `inspiration` | 用户写的灵感，可能附用户指定的句子或起止时间 | 只能说明用户记录了什么。要引用作品，另找原文 |
+| `metadata` | 标题、标签或作品类型 | 用来找到资料，无法单独证明作品中的说法 |
+
+`source_locator.field` 指向 `get_entry` 返回的材料字段。逐字稿可带 `segment_id` 和起止毫秒。图片文字的 `index` 是 OCR 记录的数组下标，从 0 开始，向用户展示的图号用从 1 开始的 `image_index`。知识原子的 `id` 指向分析记录，需结合 `provenance` 核对引文。时间精度为 `window` 时只引用给出的时间窗口。
+
+`match_method` 区分全文匹配、直接包含、标签和语义匹配。`score` 与 `confidence` 用于排序。`inspirations` 是整篇资料的附加信息，单凭它不能判断命中了灵感。比如财经视频附有“冰岛极光路线”灵感时，检索可以找回这篇资料。只有灵感命中时，应说明视频材料中未找到相关证据。
+
 ## 收藏与专题
 
 收藏通过 `scan_favorites` 开始清点，可传 `folder_ids`、`include_images`、`directory_only` 和原会话 `gateway_context`。用 `get_favorites_import` / `list_favorites_imports` 读取批次，`set_favorites_selection` 保存选择，`confirm_favorites_import` 按已有授权确认，`retry_favorites_import` 按状态重试。没有新建 Web 表单或额外扫描模式参数；Web 保留已有批次管理。收藏子任务的 `favorites_context.batch_silent=true` 只抑制逐条完成消息，校正和分析仍须完成。

@@ -13,6 +13,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from .errors import (
     CreatorNotFoundError,
     EntryNotFoundError,
@@ -191,6 +193,14 @@ CREATE TABLE IF NOT EXISTS chunks (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_chunks_entry ON chunks(entry_id);
+CREATE INDEX IF NOT EXISTS idx_chunks_kind ON chunks(kind);
+
+CREATE TABLE IF NOT EXISTS chunk_vectors (
+    chunk_id TEXT PRIMARY KEY REFERENCES chunks(id) ON DELETE CASCADE,
+    embedding BLOB,
+    relation_source BLOB,
+    relation_target BLOB
+);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
     chunk_id UNINDEXED,
@@ -2848,6 +2858,7 @@ class Database:
         *,
         publish_documents: Callable[[], None] | None = None,
         publication_id: str | None = None,
+        relations: list[dict[str, Any]] | None = None,
     ) -> EntryRecord:
         """Update metadata without rebuilding the existing search and reminder projections."""
         with self.connect() as conn:
@@ -2858,6 +2869,8 @@ class Database:
             self._upsert_entry_conn(conn, self._entry_values(entry, data))
             if entry.status == "active":
                 self._remember_tags_conn(conn, entry.tags, entry.created_at.isoformat())
+            if relations is not None:
+                self._replace_relations_conn(conn, entry.id, relations)
             if publish_documents is not None:
                 publish_documents()
             if publication_id is not None:
@@ -2996,66 +3009,8 @@ class Database:
         self._upsert_entry_conn(conn, self._entry_values(entry, data))
         if entry.status == "active":
             self._remember_tags_conn(conn, entry.tags, entry.created_at.isoformat())
-        old_ids = [
-            row["id"]
-            for row in conn.execute(
-                "SELECT id FROM chunks WHERE entry_id=?", (entry.id,)
-            ).fetchall()
-        ]
-        if old_ids:
-            placeholders = ",".join("?" for _ in old_ids)
-            conn.execute(f"DELETE FROM chunks_fts WHERE chunk_id IN ({placeholders})", old_ids)
-        conn.execute("DELETE FROM chunks WHERE entry_id=?", (entry.id,))
-        for chunk in chunks:
-            chunk_id = chunk.get("id") or uuid.uuid4().hex
-            embedding = chunk.get("embedding")
-            conn.execute(
-                """INSERT INTO chunks
-                   (id, entry_id, kind, text, timestamp_ms, image_index,
-                    purposes_text, tags_text, embedding_json, stale, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    chunk_id,
-                    entry.id,
-                    chunk.get("kind", "text"),
-                    chunk["text"],
-                    chunk.get("timestamp_ms"),
-                    chunk.get("image_index"),
-                    chunk.get("purposes_text", ""),
-                    chunk.get("tags_text", ""),
-                    json.dumps(embedding) if embedding is not None else None,
-                    int(chunk.get("stale", False)),
-                    now,
-                ),
-            )
-            conn.execute(
-                """INSERT INTO chunks_fts(chunk_id, entry_id, text, purposes, tags)
-                   VALUES (?, ?, ?, ?, ?)""",
-                (
-                    chunk_id,
-                    entry.id,
-                    lexical_document(chunk["text"]),
-                    lexical_document(chunk.get("purposes_text", "")),
-                    lexical_document(chunk.get("tags_text", "")),
-                ),
-            )
-        conn.execute("DELETE FROM relations WHERE source_entry_id=?", (entry.id,))
-        conn.executemany(
-            """INSERT OR REPLACE INTO relations
-               (source_entry_id, target_entry_id, relation_type, reason, confidence, created_at)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            [
-                (
-                    entry.id,
-                    relation["target_entry_id"],
-                    relation.get("relation_type", "related"),
-                    relation.get("reason", "语义相关"),
-                    float(relation.get("confidence", 0)),
-                    now,
-                )
-                for relation in relations
-            ],
-        )
+        self._replace_chunks_conn(conn, entry.id, chunks)
+        self._replace_relations_conn(conn, entry.id, relations)
         conn.execute("DELETE FROM reminders WHERE entry_id=? AND status='candidate'", (entry.id,))
         created_ids = {
             ReminderCandidate.model_validate_json(row["data_json"]).id
@@ -3540,51 +3495,151 @@ class Database:
         return f"{entry_id}:{reminder_id}"
 
     def replace_chunks(self, entry_id: str, chunks: list[dict[str, Any]]) -> None:
-        now = iso_now()
         with self.connect() as conn:
-            old_ids = [
-                row["id"]
-                for row in conn.execute(
-                    "SELECT id FROM chunks WHERE entry_id=?", (entry_id,)
-                ).fetchall()
-            ]
-            if old_ids:
-                placeholders = ",".join("?" for _ in old_ids)
-                conn.execute(f"DELETE FROM chunks_fts WHERE chunk_id IN ({placeholders})", old_ids)
-            conn.execute("DELETE FROM chunks WHERE entry_id=?", (entry_id,))
-            for chunk in chunks:
-                chunk_id = chunk.get("id") or uuid.uuid4().hex
-                embedding = chunk.get("embedding")
-                conn.execute(
-                    """INSERT INTO chunks
-                       (id, entry_id, kind, text, timestamp_ms, image_index,
-                        purposes_text, tags_text, embedding_json, stale, created_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        chunk_id,
-                        entry_id,
-                        chunk.get("kind", "text"),
-                        chunk["text"],
-                        chunk.get("timestamp_ms"),
-                        chunk.get("image_index"),
-                        chunk.get("purposes_text", ""),
-                        chunk.get("tags_text", ""),
-                        json.dumps(embedding) if embedding is not None else None,
-                        int(chunk.get("stale", False)),
-                        now,
-                    ),
-                )
-                conn.execute(
-                    """INSERT INTO chunks_fts(chunk_id, entry_id, text, purposes, tags)
-                       VALUES (?, ?, ?, ?, ?)""",
-                    (
-                        chunk_id,
-                        entry_id,
-                        lexical_document(chunk["text"]),
-                        lexical_document(chunk.get("purposes_text", "")),
-                        lexical_document(chunk.get("tags_text", "")),
-                    ),
-                )
+            self._replace_chunks_conn(conn, entry_id, chunks)
+
+    @staticmethod
+    def _replace_chunks_conn(
+        conn: sqlite3.Connection, entry_id: str, chunks: list[dict[str, Any]]
+    ) -> None:
+        now = iso_now()
+        old_ids = [
+            row["id"]
+            for row in conn.execute(
+                "SELECT id FROM chunks WHERE entry_id=?", (entry_id,)
+            ).fetchall()
+        ]
+        if old_ids:
+            placeholders = ",".join("?" for _ in old_ids)
+            conn.execute(f"DELETE FROM chunks_fts WHERE chunk_id IN ({placeholders})", old_ids)
+        conn.execute("DELETE FROM chunks WHERE entry_id=?", (entry_id,))
+        for chunk in chunks:
+            chunk_id = chunk.get("id") or uuid.uuid4().hex
+            embedding = chunk.get("embedding")
+            conn.execute(
+                """INSERT INTO chunks
+                   (id, entry_id, kind, text, timestamp_ms, image_index,
+                    purposes_text, tags_text, embedding_json, stale, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    chunk_id,
+                    entry_id,
+                    chunk.get("kind", "text"),
+                    chunk["text"],
+                    chunk.get("timestamp_ms"),
+                    chunk.get("image_index"),
+                    chunk.get("purposes_text", ""),
+                    chunk.get("tags_text", ""),
+                    json.dumps(embedding) if embedding is not None else None,
+                    int(chunk.get("stale", False)),
+                    now,
+                ),
+            )
+            # Keep the JSON projection for existing consumers. The float32 cache
+            # is disposable and deleted with the owning chunk in this transaction.
+            conn.execute(
+                """INSERT INTO chunk_vectors
+                   (chunk_id, embedding, relation_source, relation_target) VALUES (?, ?, ?, ?)""",
+                (chunk_id, *(
+                    np.asarray(chunk[key], dtype="<f4").tobytes()
+                    if chunk.get(key) is not None else None
+                    for key in ("embedding", "relation_source", "relation_target")
+                )),
+            )
+            conn.execute(
+                """INSERT INTO chunks_fts(chunk_id, entry_id, text, purposes, tags)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (
+                    chunk_id,
+                    entry_id,
+                    lexical_document(chunk["text"]),
+                    lexical_document(chunk.get("purposes_text", "")),
+                    lexical_document(chunk.get("tags_text", "")),
+                ),
+            )
+
+    def cached_embeddings(self, entry_id: str, signature: str) -> dict[str, list[float]]:
+        """Reuse only the same entry's unchanged text in the same vector space."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                """SELECT c.text, v.embedding FROM chunks c
+                   JOIN chunk_vectors v ON v.chunk_id=c.id
+                   WHERE c.entry_id=? AND v.embedding IS NOT NULL AND
+                        (SELECT value FROM index_metadata WHERE key='embedding_signature')=?""",
+                (entry_id, signature),
+            )
+            return {
+                row["text"]: np.frombuffer(row["embedding"], dtype="<f4").tolist()
+                for row in rows
+            }
+
+    def relation_vectors(self) -> list[sqlite3.Row]:
+        with self.connect() as conn:
+            return conn.execute(
+                """SELECT c.entry_id, e.title, e.source_path, v.relation_source,
+                          COALESCE(v.relation_target, v.embedding) AS relation_target
+                   FROM chunks c JOIN chunk_vectors v ON v.chunk_id=c.id
+                   JOIN entries e ON e.id=c.entry_id
+                   WHERE c.kind='summary' AND c.stale=0 ORDER BY c.rowid"""
+            ).fetchall()
+
+    @staticmethod
+    def vector_batches(
+        conn: sqlite3.Connection,
+        *,
+        include_stale: bool = False,
+        entry_ids: Collection[str] | None = None,
+        chunk_ids: Collection[str] | None = None,
+        claims_only: bool = False,
+    ) -> Iterable[list[sqlite3.Row]]:
+        clauses = [] if include_stale else ["c.stale=0"]
+        values = []
+        for column, ids in (("entry_id", entry_ids), ("id", chunk_ids)):
+            if ids is None:
+                continue
+            if not ids:
+                return
+            placeholders = ",".join("?" for _ in ids)
+            clauses.append(f"c.{column} IN ({placeholders})")
+            values.extend(ids)
+        if claims_only:
+            clauses.append("c.kind IN ('knowledge_atom', 'claim')")
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        cursor = conn.execute(
+            """SELECT c.id, c.entry_id, c.kind, v.embedding
+               FROM chunks c LEFT JOIN chunk_vectors v ON v.chunk_id=c.id""" + where,
+            values,
+        )
+        while batch := cursor.fetchmany(512):
+            yield batch
+
+    def search_entries(
+        self, conn: sqlite3.Connection, entry_ids: Collection[str],
+    ) -> dict[str, tuple[EntryRecord, dict[str, Any]]]:
+        if not entry_ids:
+            return {}
+        placeholders = ",".join("?" for _ in entry_ids)
+        return {
+            row["id"]: (self._entry_from_row(row), json.loads(row["data_json"]))
+            for row in conn.execute(
+                f"SELECT * FROM entries WHERE id IN ({placeholders})", tuple(entry_ids)
+            )
+        }
+
+    @staticmethod
+    def search_chunks(
+        conn: sqlite3.Connection, ids: Collection[str],
+    ) -> dict[str, sqlite3.Row]:
+        if not ids:
+            return {}
+        placeholders = ",".join("?" for _ in ids)
+        return {
+            row["id"]: row
+            for row in conn.execute(
+                f"""SELECT id, entry_id, text, kind, timestamp_ms, image_index
+                    FROM chunks WHERE id IN ({placeholders})""", tuple(ids)
+            )
+        }
 
     def fetch_chunks(
         self,
@@ -3625,6 +3680,7 @@ class Database:
         include_stale: bool = False,
         limit: int = 50,
         entry_ids: Collection[str] | None = None,
+        conn: sqlite3.Connection | None = None,
     ) -> list[dict[str, Any]]:
         if entry_ids is not None and not entry_ids:
             return []
@@ -3636,16 +3692,24 @@ class Database:
             filter_values.extend(entry_ids)
         filter_clause = "" if not conditions else "AND " + " AND ".join(conditions)
         rows: list[dict[str, Any]] = []
-        with self.connect() as conn:
+        # Search only passage text. Tags are work-level matches on the summary.
+        fields = "c.*" if conn is None else "c.id"
+        with (self.connect() if conn is None else nullcontext(conn)) as reader:
 
-            def append_fts(match_query: str, match_kind: str, quality: float) -> None:
+            def append_fts(
+                match_query: str, match_kind: str, quality: float, *, tags: bool = False
+            ) -> None:
+                if not match_query:
+                    return
+                column = "tags" if tags else "text"
+                restrict = "AND c.kind='summary'" if tags else ""
                 try:
-                    matched = conn.execute(
-                        f"""SELECT c.*, bm25(chunks_fts, 0, 0, 1.0, 1.6, 0.8) AS rank
+                    matched = reader.execute(
+                        f"""SELECT {fields}, bm25(chunks_fts, 0, 0, 1.0, 1.6, 0.8) AS rank
                             FROM chunks_fts JOIN chunks c ON c.id=chunks_fts.chunk_id
-                            WHERE chunks_fts MATCH ? {filter_clause}
+                            WHERE chunks_fts MATCH ? {filter_clause} {restrict}
                             ORDER BY rank LIMIT ?""",
-                        (match_query, *filter_values, limit),
+                        (f"{column} : ({match_query})", *filter_values, limit),
                     ).fetchall()
                 except sqlite3.OperationalError:
                     return
@@ -3664,18 +3728,16 @@ class Database:
             exact_query = (raw_query if raw_query is not None else query).strip()
             if exact_query:
                 escaped = exact_query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-                like_conditions = [
-                    "(c.text LIKE ? ESCAPE '\\' OR c.purposes_text LIKE ? ESCAPE '\\')"
-                ]
+                like_conditions = ["c.text LIKE ? ESCAPE '\\'"]
                 if not include_stale:
                     like_conditions.append("c.stale=0")
                 if entry_ids is not None:
                     placeholders = ",".join("?" for _ in entry_ids)
                     like_conditions.append(f"c.entry_id IN ({placeholders})")
-                like_rows = conn.execute(
-                    f"""SELECT c.* FROM chunks c
+                like_rows = reader.execute(
+                    f"""SELECT {fields} FROM chunks c
                         WHERE {" AND ".join(like_conditions)} LIMIT ?""",
-                    (f"%{escaped}%", f"%{escaped}%", *filter_values, limit),
+                    (f"%{escaped}%", *filter_values, limit),
                 ).fetchall()
                 seen = {row["id"] for row in rows}
                 rows.extend(
@@ -3688,29 +3750,37 @@ class Database:
                     for row in like_rows
                     if row["id"] not in seen
                 )
+            append_fts(query, "tags", 0.85, tags=True)
             if relaxed_query:
                 append_fts(relaxed_query, "fts_relaxed", 0.72)
         return rows[:limit]
 
     def replace_relations(self, source_entry_id: str, relations: list[dict[str, Any]]) -> None:
         with self.connect() as conn:
-            conn.execute("DELETE FROM relations WHERE source_entry_id=?", (source_entry_id,))
-            conn.executemany(
-                """INSERT OR REPLACE INTO relations
-                   (source_entry_id, target_entry_id, relation_type, reason, confidence, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
-                [
-                    (
-                        source_entry_id,
-                        relation["target_entry_id"],
-                        relation.get("relation_type", "related"),
-                        relation.get("reason", "语义相关"),
-                        float(relation.get("confidence", 0)),
-                        iso_now(),
-                    )
-                    for relation in relations
-                ],
-            )
+            self._replace_relations_conn(conn, source_entry_id, relations)
+
+    @staticmethod
+    def _replace_relations_conn(
+        conn: sqlite3.Connection, source_entry_id: str, relations: list[dict[str, Any]]
+    ) -> None:
+        now = iso_now()
+        conn.execute("DELETE FROM relations WHERE source_entry_id=?", (source_entry_id,))
+        conn.executemany(
+            """INSERT OR REPLACE INTO relations
+               (source_entry_id, target_entry_id, relation_type, reason, confidence, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            [
+                (
+                    source_entry_id,
+                    relation["target_entry_id"],
+                    relation.get("relation_type", "related"),
+                    relation.get("reason", "语义相关"),
+                    float(relation.get("confidence", 0)),
+                    now,
+                )
+                for relation in relations
+            ],
+        )
 
     def get_relations(self, entry_id: str) -> list[dict[str, Any]]:
         with self.connect() as conn:
@@ -3826,10 +3896,14 @@ class Database:
             )
         return self.get_topic(topic_id)
 
-    def enabled_topic_entry_ids(self, topic_id: str) -> list[str]:
-        self.get_topic(topic_id)
-        with self.connect() as conn:
-            rows = conn.execute(
+    def enabled_topic_entry_ids(
+        self, topic_id: str, *, conn: sqlite3.Connection | None = None
+    ) -> list[str]:
+        with (self.connect() if conn is None else nullcontext(conn)) as reader:
+            exists = reader.execute("SELECT 1 FROM research_topics WHERE id=?", (topic_id,))
+            if not exists.fetchone():
+                raise KeyError(f"专题不存在：{topic_id}")
+            rows = reader.execute(
                 """SELECT entry_id FROM topic_sources
                    WHERE topic_id=? AND enabled=1 ORDER BY position""",
                 (topic_id,),

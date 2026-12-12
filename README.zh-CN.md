@@ -38,7 +38,7 @@
 | 🎙️ | **本地转录与 OCR** | 在 Apple Silicon（MLX）上运行 Qwen3-ASR + Silero VAD + Qwen3 ForcedAligner；OCR 使用 RapidOCR 或 macOS Vision。固定模型版本，只加载 safetensors，不执行远端代码。 |
 | 🧠 | **Gateway 分析，无需 API 密钥** | Worker 转录后暂停，由 Agent 自己的模型校正逐字稿并提交结构化分析。原视频不上传给模型。 |
 | 📝 | **Obsidian 输出** | 不可变 `raw/` 记录、一屏 `wiki/sources/` 精华页、概念 / 实体 wikilink、按内容类型选择的知识卡片，以及带封面的视频章节“时间轴图解”。 |
-| 🔍 | **证据检索** | SQLite FTS5 + 可选本地 Embedding（`BAAI/bge-small-zh-v1.5`，缺失时使用字符 n-gram）；结果附原作品链接和时间戳 / 图片编号。 |
+| 🔍 | **证据检索** | SQLite FTS5 + 可选本地 Embedding（`BAAI/bge-small-zh-v1.5`，缺失时使用字符 n-gram）；结果区分作品材料、AI 归纳、个人灵感和作品信息，附原链接与可核对的时间或图号。见[检索评测](docs/retrieval-evaluation.md)。 |
 | 🖥️ | **本机 Web** | 仅绑定 `127.0.0.1`：资料库、阅读器、关键帧画廊、关键词 / 语义搜索、标签、导入与任务。 |
 | 🧹 | **维护** | 每周标记过期内容、检查孤立页面，媒体保留策略，可选 macOS 提醒事项。 |
 

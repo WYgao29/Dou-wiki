@@ -132,15 +132,13 @@ class EntriesMixin:
         entry_ids: list[str] | None = None,
         scope_cosine_floor: bool = True,
     ):
-        with self.vault.entry_operations_locked():
-            self.indexer.ensure_embedding_compatibility()
-            return self.searcher.search(
-                query,
-                include_stale=include_stale,
-                limit=limit,
-                entry_ids=entry_ids,
-                scope_cosine_floor=scope_cosine_floor,
-            )
+        return self.searcher.search(
+            query,
+            include_stale=include_stale,
+            limit=limit,
+            entry_ids=entry_ids,
+            scope_cosine_floor=scope_cosine_floor,
+        )
 
     @staticmethod
     def topic_revision(
@@ -319,12 +317,8 @@ class EntriesMixin:
         limit: int = 10,
     ):
         self.refresh_topic(topic_id)
-        entry_ids = self.database.enabled_topic_entry_ids(topic_id)
-        return self.search_knowledge(
-            query,
-            include_stale=include_stale,
-            limit=limit,
-            entry_ids=entry_ids,
+        return self.searcher.search(
+            query, topic_id=topic_id, include_stale=include_stale, limit=limit,
         )
 
 

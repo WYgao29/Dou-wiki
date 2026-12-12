@@ -774,6 +774,11 @@ function searchWindowLocation(evidence) {
 }
 
 function searchEvidenceLocation(evidence) {
+  if (evidence.match_method === "semantic_weak") return "相近内容";
+  if (evidence.source_type === "inspiration") return "我的灵感";
+  if (evidence.source_type === "metadata") {
+    return {tags: "作品标签", title: "作品标题"}[evidence.match_field] || "作品信息";
+  }
   if (evidence.timestamp_precision === "window") return searchWindowLocation(evidence);
   if (evidence.image_index != null) return `第 ${evidence.image_index} 张图片`;
   if (evidence.match_kind === "summary") return "摘要";
@@ -818,6 +823,8 @@ function makeKeywordMatch(item) {
 }
 
 function searchEvidence(item) {
+  const first = item.search_evidence?.[0];
+  if (first?.source_type === "inspiration" || first?.source_type === "metadata") return first;
   return item.search_evidence?.find((match) => match && (
     match.timestamp_ms != null || match.image_index != null || match.timestamp_precision === "window"
   )) || item.search_evidence?.find(Boolean);
@@ -831,12 +838,14 @@ function makeSearchEvidence(item) {
   const location = searchEvidenceLocation(evidence);
   const prefix = `${location}\n`;
   const snippet = evidence.snippet.startsWith(prefix) ? evidence.snippet.slice(prefix.length) : evidence.snippet;
-  return window.Douku.node("p", `${location} · ${snippet}`, "search-evidence");
+  const label = evidence.source_type === "analysis" ? "AI 归纳 · " : "";
+  return window.Douku.node("p", `${label}${location} · ${snippet}`, "search-evidence");
 }
 
 function makeEvidenceButton(item) {
   const evidence = searchEvidence(item);
-  if (!evidence || state.topicSelectionMode) return null;
+  if (!evidence || state.topicSelectionMode || evidence.match_method === "semantic_weak"
+    || ["inspiration", "metadata"].includes(evidence.source_type)) return null;
   const button = window.Douku.node("button", "查看证据", "text-button is-sm result-evidence-button");
   button.type = "button";
   button.setAttribute("aria-label", `查看证据：${item.title}`);
