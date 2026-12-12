@@ -189,6 +189,44 @@ async def test_interrupted_media_restore_recovers_files_at_the_commit_boundary(s
 
 
 @pytest.mark.parametrize("phase", ["before_commit", "after_commit"])
+async def test_interrupted_topic_selection_recovers_matching_files_and_database(service, phase):
+    entry = await _capture_entry(service)
+    topic_id = service.create_topic("来源恢复", [entry.id])["topic"]["id"]
+    service.save_topic_note(topic_id, "保留之前的判断", confirmed=True)
+    _interrupt_publication(service, """
+        from douyin_wiki.file_publication import FilePublication
+
+        phase, topic_id, entry_id = sys.argv[2:]
+        write_index = service.vault.write_topics_index
+
+        def stop_before_commit(topics):
+            write_index(topics)
+            os._exit(73)
+
+        def stop_before_cleanup(self, committed):
+            os._exit(73)
+
+        if phase == "before_commit":
+            service.vault.write_topics_index = stop_before_commit
+        else:
+            FilePublication.recover = stop_before_cleanup
+        service.set_topic_sources(topic_id, [{"entry_id": entry_id, "enabled": False}])
+    """, phase, topic_id, entry.id)
+
+    restarted = DouyinWikiService(service.config)
+    restarted.initialize_runtime()
+    expected_enabled = phase == "before_commit"
+    current = restarted.database.get_topic(topic_id)
+    [(stored, notes)] = restarted.vault.load_topics()
+    assert current.sources[0].enabled == stored.sources[0].enabled == expected_enabled
+    assert current.source_revision == stored.source_revision
+    assert notes[0].content_markdown == "保留之前的判断"
+    assert not (service.config.state_dir / "file-publication").exists()
+    assert restarted.rebuild_database_from_vault(apply=True)["status"] == "rebuilt"
+    assert restarted.database.get_topic(topic_id).sources[0].enabled == expected_enabled
+
+
+@pytest.mark.parametrize("phase", ["before_commit", "after_commit"])
 async def test_interrupted_topic_note_can_be_rebuilt_after_restart(service, phase):
     entry = await _capture_entry(service)
     topic_id = service.create_topic("恢复笔记", [entry.id])["topic"]["id"]
@@ -276,7 +314,40 @@ async def test_conflicting_note_directory_does_not_block_runtime(service, legacy
     assert restarted.database.list_topic_artifacts(topic_id) == []
 
 
-async def test_rollback_keeps_a_copy_of_manual_edits_to_an_existing_note(service):
+async def test_saving_another_note_never_replaces_a_concurrent_editor_save(service):
+    entry = await _capture_entry(service)
+    topic_id = service.create_topic("编辑中", [entry.id])["topic"]["id"]
+    first = service.save_topic_note(topic_id, "旧笔记", confirmed=True)
+    note = service.config.vault_path / "topics" / topic_id / "artifacts" / f"{first['id']}.md"
+    original = note.read_bytes()
+    addition = "\r\n编辑器刚补的手记。  \r\n"
+    edited = original + addition.encode()
+    write = service.vault._atomic_write_bytes
+    replaced = []
+
+    def editor_save(path, data):
+        # Interleave after the old writer's read, or on the final index write if
+        # publication correctly skips existing notes.
+        if path == note:
+            replaced.append(path)
+        if path in (note, service.config.vault_path / "topics/index.md") and not edited_once:
+            note.write_bytes(edited)
+            edited_once.append(note.stat().st_ino)
+        return write(path, data)
+
+    edited_once = []
+    with patch.object(service.vault, "_atomic_write_bytes", editor_save):
+        service.save_topic_note(topic_id, "新笔记", confirmed=True)
+    assert note.read_bytes() == edited
+    assert edited_once == [note.stat().st_ino]
+    assert not replaced
+    assert service.database.get_topic_artifact(first["id"]).content_markdown == "旧笔记" + addition
+    assert service.rebuild_database_from_vault(apply=True)["status"] == "rebuilt"
+    assert service.database.get_topic_artifact(first["id"]).content_markdown == "旧笔记" + addition
+
+
+@pytest.mark.parametrize("legacy_writer", [False, True])
+async def test_rollback_preserves_manual_edits_to_an_existing_note(service, legacy_writer):
     entry = await _capture_entry(service)
     topic_id = service.create_topic("保留手工补写", [entry.id])["topic"]["id"]
     first = service.save_topic_note(topic_id, "已有笔记", confirmed=True)
@@ -287,26 +358,36 @@ async def test_rollback_keeps_a_copy_of_manual_edits_to_an_existing_note(service
         write_index = service.vault.write_topics_index
 
         def stop_before_commit(topics):
+            if sys.argv[3] == "True":
+                # Pre-fix journals also recorded a replacement of the previous note.
+                note = Path(sys.argv[4])
+                service.vault._atomic_write_bytes(note, note.read_bytes())
             write_index(topics)
             os._exit(73)
 
         with patch.object(service.vault, "write_topics_index", stop_before_commit):
             service.save_topic_note(sys.argv[2], "未提交的笔记", confirmed=True)
-    """, topic_id)
+    """, topic_id, str(legacy_writer), str(note))
     edited = note.read_bytes() + "\n\n进程退出后手工补写。\n".encode()
     note.write_bytes(edited)
 
     restarted = DouyinWikiService(service.config)
     restarted.initialize_runtime()
-    assert note.read_bytes() == original
-    conflicts = service.config.state_dir / "file-publication-conflicts"
-    [copy] = conflicts.rglob(note.name)
-    assert copy.read_bytes() == edited
+    if legacy_writer:
+        assert note.read_bytes() == original
+        conflicts = service.config.state_dir / "file-publication-conflicts"
+        [copy] = conflicts.rglob(note.name)
+        assert copy.read_bytes() == edited
+    else:
+        assert note.read_bytes() == edited
     assert restarted.get_topic(topic_id)["artifacts"] == [first]
     assert restarted.rebuild_database_from_vault(apply=True)["status"] == "rebuilt"
     [saved] = restarted.get_topic(topic_id)["artifacts"]
     assert saved["id"] == first["id"]
-    assert saved["content_markdown"] == first["content_markdown"]
+    expected = first["content_markdown"]
+    if not legacy_writer:
+        expected += "\n\n进程退出后手工补写。\n"
+    assert saved["content_markdown"] == expected
 
 
 @pytest.mark.parametrize("cancel", [False, True])

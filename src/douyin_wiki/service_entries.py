@@ -3,7 +3,10 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sqlite3
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -176,59 +179,79 @@ class EntriesMixin:
         rows, revisions = self._topic_material([s.entry_id for s in topic.sources if s.enabled])
         revision = revision_id(revisions, rows)
         if revision != topic.source_revision:
-            topic = self.database.update_topic_revision(
-                topic_id, source_revision=revision,
-                source_versions={r.entry_id: r.updated_at.isoformat() for r in revisions},
-            )
-            self.persist_topic(topic)
+            with self._topic_source_publication_locked(topic_id) as conn:
+                topic = self.database.update_topic_revision(
+                    topic_id, source_revision=revision,
+                    source_versions={r.entry_id: r.updated_at.isoformat() for r in revisions},
+                    conn=conn,
+                )
         return topic, rows, revisions
+
+    @contextmanager
+    def _topic_source_publication_locked(self, topic_id: str) -> Iterator[sqlite3.Connection]:
+        """Publish the selection and both indexes before committing its SQLite receipt."""
+        with self.vault.locked():
+            with (
+                self.vault.entry_publication() as receipt,
+                self.database.topic_publication(receipt) as conn,
+            ):
+                yield conn
+                changed = self._write_topic_locked(topic_id, conn=conn)
+            self.commit_vault(changed, f"docs: update topic {topic_id}")
 
     def persist_topic(
         self, topic: ResearchTopic, *, artifact: TopicArtifact | None = None
     ) -> list[Path]:
         with self.vault.entry_operations_locked(), self.vault.locked():
-            topic = self.database.get_topic(topic.id)
-            entries = {
-                source.entry_id: self.database.get_entry(source.entry_id)
-                for source in topic.sources
-            }
-            topics = self.database.list_topics()
-            changed: list[Path] = []
-
-            def publish_documents(artifacts: list[TopicArtifact]) -> list[TopicArtifact]:
-                edits = []
-                request_hashes = {}
-                for note in artifacts:
-                    if not note.user_authored:
-                        continue
-                    content, digest = note.content_markdown, None
-                    if artifact is None or note.id != artifact.id:
-                        content, digest = self.vault.read_topic_note(note)
-                    if re.fullmatch(r"note-[0-9a-f]{32}", note.id):
-                        # A retry must still match the original request after a handwritten edit.
-                        request_hashes[note.id] = digest or hashlib.sha256(
-                            note.content_markdown.encode()
-                        ).hexdigest()
-                    if content != note.content_markdown:
-                        note.content_markdown = content
-                        edits.append(note)
-                changed.extend(self.vault.write_topic(
-                    topic, artifacts, entries, request_hashes=request_hashes,
-                    preserve_note_ids={
-                        note.id for note in artifacts
-                        if note.user_authored and (artifact is None or note.id != artifact.id)
-                    },
-                ))
-                changed.append(self.vault.write_topics_index(topics))
-                return edits
-
-            if artifact is None:
-                for edited in publish_documents(self.database.list_topic_artifacts(topic.id)):
-                    self.database.save_topic_artifact(edited)
-            else:
-                with self.vault.recoverable_writes("topic_note", artifact.id):
-                    self.database.save_topic_artifact(artifact, publish_documents=publish_documents)
+            changed = self._write_topic_locked(topic.id, artifact=artifact)
             self.commit_vault(changed, f"docs: update topic {topic.id}")
+        return changed
+
+    def _write_topic_locked(
+        self, topic_id: str, *, artifact: TopicArtifact | None = None,
+        conn: sqlite3.Connection | None = None,
+    ) -> list[Path]:
+        topic = self.database.get_topic(topic_id, conn=conn)
+        entries = {
+            source.entry_id: self.database.get_entry(source.entry_id)
+            for source in topic.sources
+        }
+        topics = self.database.list_topics(conn=conn)
+        changed: list[Path] = []
+
+        def publish_documents(artifacts: list[TopicArtifact]) -> list[TopicArtifact]:
+            preserved = {
+                note.id for note in artifacts
+                if note.user_authored and (artifact is None or note.id != artifact.id)
+            }
+            # Only newly created files receive a digest. Existing files retain
+            # their original request digest even after a handwritten edit.
+            request_hashes = {
+                note.id: hashlib.sha256(note.content_markdown.encode()).hexdigest()
+                for note in artifacts
+                if note.user_authored and re.fullmatch(r"note-[0-9a-f]{32}", note.id)
+            }
+            changed.extend(self.vault.write_topic(
+                topic, artifacts, entries, request_hashes=request_hashes,
+                preserve_note_ids=preserved,
+            ))
+            changed.append(self.vault.write_topics_index(topics))
+            # Read the editor's version after publishing the managed files.
+            edits = []
+            for note in artifacts:
+                if note.id in preserved:
+                    content, _ = self.vault.read_topic_note(note)
+                    if content != note.content_markdown:
+                        edits.append(note.model_copy(update={"content_markdown": content}))
+            return edits
+
+        if artifact is None:
+            notes = self.database.list_topic_artifacts(topic_id, conn=conn)
+            for edited in publish_documents(notes):
+                self.database.save_topic_artifact(edited, conn=conn)
+        else:
+            with self.vault.recoverable_writes("topic_note", artifact.id):
+                self.database.save_topic_artifact(artifact, publish_documents=publish_documents)
         return changed
 
     def create_topic(
@@ -261,20 +284,23 @@ class EntriesMixin:
             raise ValueError("请至少选择一篇文章作为专题来源")
         entries = [self.database.get_entry(entry_id) for entry_id in unique_ids]
         revision, _ = self.topic_revision([(entry, True) for entry in entries])
-        topic = self.database.create_topic(
-            topic_id=f"topic-{uuid.uuid4().hex[:12]}",
-            title=normalized_title[:200],
-            goal=goal.strip()[:4000],
-            instructions=instructions.strip()[:8000],
-            source_revision=revision,
-        )
-        topic = self.database.set_topic_sources(
-            topic.id,
-            [(entry.id, True, entry.updated_at.isoformat()) for entry in entries],
-            source_revision=revision,
-        )
-        self.persist_topic(topic)
-        return self.get_topic(topic.id)
+        topic_id = f"topic-{uuid.uuid4().hex[:12]}"
+        with self._topic_source_publication_locked(topic_id) as conn:
+            self.database.create_topic(
+                topic_id=topic_id,
+                title=normalized_title[:200],
+                goal=goal.strip()[:4000],
+                instructions=instructions.strip()[:8000],
+                source_revision=revision,
+                conn=conn,
+            )
+            self.database.set_topic_sources(
+                topic_id,
+                [(entry.id, True, entry.updated_at.isoformat()) for entry in entries],
+                source_revision=revision,
+                conn=conn,
+            )
+        return self.get_topic(topic_id)
 
     def get_topic(self, topic_id: str) -> dict[str, Any]:
         return self._topic_payload(topic_id, include_changes=True)
@@ -309,7 +335,8 @@ class EntriesMixin:
             if report_date is not None:
                 ids = list(dict.fromkeys(str(s.get("entry_id") or "") for s in sources))
                 self.daily_reports.validate_topic_selection(report_date, ids)
-                current = self.database.get_topic(topic_id).sources
+                topic = self.database.get_topic(topic_id)
+                current = topic.sources
                 known = {s.entry_id: s.enabled for s in current}
                 if any(not s.get("enabled", True) for s in sources) or any(
                     not known.get(entry_id, True) for entry_id in ids
@@ -317,6 +344,10 @@ class EntriesMixin:
                     raise ValueError("日报只能追加来源。请在专题中手动启用已停用的作品")
                 additions = [{"entry_id": i} for i in ids if i not in known]
                 if not additions:
+                    if not self.vault.topic_sources_match(topic):
+                        # Repair an old, already committed selection without changing its version.
+                        with self._topic_source_publication_locked(topic_id):
+                            pass
                     return self.get_topic(topic_id)
                 sources = [s.model_dump() for s in current] + additions
             return self._set_topic_sources_locked(topic_id, sources)
@@ -339,12 +370,13 @@ class EntriesMixin:
         if not ordered:
             raise ValueError("专题必须保留至少一篇来源")
         revision, _ = self.topic_revision(ordered)
-        topic = self.database.set_topic_sources(
-            topic_id,
-            [(entry.id, enabled, entry.updated_at.isoformat()) for entry, enabled in ordered],
-            source_revision=revision,
-        )
-        self.persist_topic(topic)
+        with self._topic_source_publication_locked(topic_id) as conn:
+            self.database.set_topic_sources(
+                topic_id,
+                [(entry.id, enabled, entry.updated_at.isoformat()) for entry, enabled in ordered],
+                source_revision=revision,
+                conn=conn,
+            )
         return self.get_topic(topic_id)
 
     def search_topic(

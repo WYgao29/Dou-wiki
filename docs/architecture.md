@@ -56,7 +56,8 @@ flowchart TD
 | `collections.py`、`collection_models.py`、`collection_store.py` | 合集清点、逐条选择、原子确认、批次状态和持久合集关系 |
 | `batch_capture.py` | 收藏、博主和合集共用的作品身份及活动任务查重 |
 | `daily_reports.py`、`daily_report_store.py`、`daily_report_render.py`、`daily_report_file.py` | 管理博主日报的订阅、补抓、内容汇总和会话通知，保存与恢复 Vault 中的日报 |
-| `topic_changes.py` | 为启用来源分别计算原文与分析的内容摘要，核对引文位置并对照最近一次保存的专题笔记 |
+| `topic_changes.py` | 为启用来源分别计算原文与分析的内容摘要，对照最近一次保存的专题笔记 |
+| `evidence.py` | 校验引文里的完整数字和字符，按时间、图片或正文定位原话，供分析、检索、时间标注和专题比较共用 |
 | `capture_sharing.py` | 短链解析后的活动采集复用、持久等待者、批次关联重指及结果同步 |
 | `tags.py` | 标签、别名与资料关联；沿用数据库事务和解析约定 |
 | `analysis_rules.py` | Gateway 校正 / 分析的提示版本、内容标签规则和数量上限 |
@@ -104,6 +105,8 @@ flowchart TD
 共享只比较当前有效的 `retention`；`allow_long` 和 `approve_cloud_analysis` 继续接收，但不影响执行或共享。等待者保留原请求和 Gateway 上下文，材料读取和校正 / 分析提交使用 `result.shared_capture_job_id` 对应的执行任务。
 
 ### 检索与资料关联
+
+检索分析观点时，`source_quote` 和片段中的“原文”来自当前资料。程序按观点声明的位置回查转写、画面文字、图片文字或图文正文，允许空白差异，保留资料里的原始写法。无法定位时只显示分析内容，`source_quote` 为空。这项核对在读取时执行，旧索引也适用。提交分析时，数字连同小数点、正负号和百分号等符号一起核对，避免将“1.2 小时”误认成“12 小时”。
 
 `search.py` 按片段内容分别建立全文索引和语义向量。灵感独立成段。作品标签只允许命中该作品的摘要记录，返回时标明匹配的是标签。旧的 `chunks.purposes_text` 列仍在，新索引将它留空。片段不再重复加入灵感、作品标题或内容类型。标题和类型只出现在作品摘要记录。
 

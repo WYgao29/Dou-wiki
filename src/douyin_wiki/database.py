@@ -3792,6 +3792,13 @@ class Database:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    @contextmanager
+    def topic_publication(self, publication_id: str) -> Iterable[sqlite3.Connection]:
+        """Commit the topic, source selection and file recovery receipt together."""
+        with self.connect() as conn:
+            self._set_index_metadata_conn(conn, "entry_publication_id", publication_id)
+            yield conn
+
     def create_topic(
         self,
         *,
@@ -3800,19 +3807,22 @@ class Database:
         goal: str = "",
         instructions: str = "",
         source_revision: str,
+        conn: sqlite3.Connection | None = None,
     ) -> ResearchTopic:
         now = iso_now()
-        with self.connect() as conn:
+        with (self.connect() if conn is None else nullcontext(conn)) as conn:
             conn.execute(
                 """INSERT INTO research_topics
                    (id, title, goal, instructions, source_revision, created_at, updated_at)
                    VALUES (?, ?, ?, ?, ?, ?, ?)""",
                 (topic_id, title, goal, instructions, source_revision, now, now),
             )
-        return self.get_topic(topic_id)
+            return self.get_topic(topic_id, conn=conn)
 
-    def get_topic(self, topic_id: str) -> ResearchTopic:
-        with self.connect() as conn:
+    def get_topic(
+        self, topic_id: str, *, conn: sqlite3.Connection | None = None,
+    ) -> ResearchTopic:
+        with (self.connect() if conn is None else nullcontext(conn)) as conn:
             row = conn.execute("SELECT * FROM research_topics WHERE id=?", (topic_id,)).fetchone()
             sources = conn.execute(
                 """SELECT s.*, e.title
@@ -3824,10 +3834,10 @@ class Database:
             raise KeyError(f"专题不存在：{topic_id}")
         return self._topic_from_rows(row, sources)
 
-    def list_topics(self) -> list[ResearchTopic]:
-        with self.connect() as conn:
+    def list_topics(self, *, conn: sqlite3.Connection | None = None) -> list[ResearchTopic]:
+        with (self.connect() if conn is None else nullcontext(conn)) as conn:
             rows = conn.execute("SELECT * FROM research_topics ORDER BY updated_at DESC").fetchall()
-        return [self.get_topic(row["id"]) for row in rows]
+            return [self.get_topic(row["id"], conn=conn) for row in rows]
 
     def delete_topic_projection(self, topic_id: str) -> None:
         """Remove only the topic, its source associations, and its saved notes."""
@@ -3841,11 +3851,12 @@ class Database:
         sources: list[tuple[str, bool, str]],
         *,
         source_revision: str,
+        conn: sqlite3.Connection | None = None,
     ) -> ResearchTopic:
-        self.get_topic(topic_id)
         if len({entry_id for entry_id, _, _ in sources}) != len(sources):
             raise ValueError("专题来源不能重复")
-        with self.connect() as conn:
+        with (self.connect() if conn is None else nullcontext(conn)) as conn:
+            self.get_topic(topic_id, conn=conn)
             for entry_id, _, _ in sources:
                 if conn.execute("SELECT 1 FROM entries WHERE id=?", (entry_id,)).fetchone() is None:
                     raise EntryNotFoundError(f"entry not found: {entry_id}")
@@ -3869,7 +3880,7 @@ class Database:
                    WHERE topic_id=? AND user_authored=0 AND source_revision<>?""",
                 (now, topic_id, source_revision),
             )
-        return self.get_topic(topic_id)
+            return self.get_topic(topic_id, conn=conn)
 
     def update_topic_revision(
         self,
@@ -3877,9 +3888,10 @@ class Database:
         *,
         source_revision: str,
         source_versions: dict[str, str],
+        conn: sqlite3.Connection | None = None,
     ) -> ResearchTopic:
         now = iso_now()
-        with self.connect() as conn:
+        with (self.connect() if conn is None else nullcontext(conn)) as conn:
             conn.execute(
                 "UPDATE research_topics SET source_revision=?, updated_at=? WHERE id=?",
                 (source_revision, now, topic_id),
@@ -3894,7 +3906,7 @@ class Database:
                    WHERE topic_id=? AND user_authored=0 AND source_revision<>?""",
                 (now, topic_id, source_revision),
             )
-        return self.get_topic(topic_id)
+            return self.get_topic(topic_id, conn=conn)
 
     def enabled_topic_entry_ids(
         self, topic_id: str, *, conn: sqlite3.Connection | None = None
@@ -3917,9 +3929,10 @@ class Database:
         publish_documents: Callable[
             [list[TopicArtifact]], list[TopicArtifact] | None
         ] | None = None,
+        conn: sqlite3.Connection | None = None,
     ) -> TopicArtifact:
         """Save a note and any handwritten edits returned by its publisher in one transaction."""
-        with self.connect() as conn:
+        with (self.connect() if conn is None else nullcontext(conn)) as conn:
             self._save_topic_artifact_conn(conn, artifact)
             row = conn.execute(
                 "SELECT * FROM topic_artifacts WHERE id=?", (artifact.id,)
@@ -4020,9 +4033,11 @@ class Database:
             raise KeyError(f"专题成果不存在：{artifact_id}")
         return self._topic_artifact_from_row(row)
 
-    def list_topic_artifacts(self, topic_id: str) -> list[TopicArtifact]:
-        self.get_topic(topic_id)
-        with self.connect() as conn:
+    def list_topic_artifacts(
+        self, topic_id: str, *, conn: sqlite3.Connection | None = None,
+    ) -> list[TopicArtifact]:
+        with (self.connect() if conn is None else nullcontext(conn)) as conn:
+            self.get_topic(topic_id, conn=conn)
             return self._list_topic_artifacts_conn(conn, topic_id)
 
     def _list_topic_artifacts_conn(

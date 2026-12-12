@@ -1037,6 +1037,30 @@ class VaultWriter:
             raise ValueError(f"笔记文件与专题记录不一致：{path.name}")
         return self._topic_note_body(metadata, body), metadata.get("request_content_sha256")
 
+    @staticmethod
+    def _topic_index_line(topic: ResearchTopic) -> str:
+        return f"- [[topics/{topic.id}/index|{topic.title}]] · {len(topic.sources)} 个来源"
+
+    def topic_sources_match(self, topic: ResearchTopic) -> bool:
+        """Check the rebuild source on retries of pre-transaction daily selections."""
+        root = self.vault_path / "topics"
+        path = root / topic.id / ".data" / "topic.md"
+        index = root / "index.md"
+        self._reject_vault_symlinks(path, field="topic.machine_path")
+        self._reject_vault_symlinks(index, field="topics_index")
+        if not path.exists() or not index.exists():
+            return False
+        metadata, _ = self._parse_document_strict(path)
+        saved = ResearchTopic.model_validate(metadata)
+        if saved.id != topic.id:
+            raise ValueError("专题文件与专题记录不一致")
+        return (
+            saved.source_revision == topic.source_revision
+            and [(s.entry_id, s.enabled) for s in saved.sources]
+            == [(s.entry_id, s.enabled) for s in topic.sources]
+            and self._topic_index_line(topic) in index.read_text(encoding="utf-8").splitlines()
+        )
+
     def write_topic(
         self,
         topic: ResearchTopic,
@@ -1102,14 +1126,14 @@ class VaultWriter:
 
         for artifact in artifacts:
             artifact_path = topic_dir / "artifacts" / f"{artifact.id}.md"
-            if preserve_note_ids and artifact.id in preserve_note_ids and artifact_path.is_file():
-                # Keep the user's original frontmatter and body. A new note's recovery
-                # transaction also protects edits to earlier notes during publication.
-                if _file_publication.get():
-                    self._reject_vault_symlinks(artifact_path, field="topic_note")
-                    self._atomic_write_bytes(artifact_path, artifact_path.read_bytes())
-                    changed.append(artifact_path)
-                continue
+            if preserve_note_ids and artifact.id in preserve_note_ids:
+                self._reject_vault_symlinks(artifact_path, field="topic_note")
+                # Never replace or roll back an existing note while publishing another file.
+                if artifact_path.is_file():
+                    continue
+            if artifact.user_authored and (publication := _file_publication.get()):
+                # A missing file can be recreated by an editor before our exclusive install.
+                publication.expect_source(artifact_path, None)
             artifact_document = self._frontmatter(
                 {
                     "type": "topic_note",
@@ -1155,10 +1179,7 @@ class VaultWriter:
             "",
         ]
         if topics:
-            lines.extend(
-                f"- [[topics/{topic.id}/index|{topic.title}]] · {len(topic.sources)} 个来源"
-                for topic in topics
-            )
+            lines.extend(self._topic_index_line(topic) for topic in topics)
         else:
             lines.append("暂无专题。")
         self._atomic_write(path, "\n".join(lines).rstrip() + "\n")

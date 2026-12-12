@@ -13,6 +13,7 @@ import numpy as np
 from .adapters.embeddings import EmbeddingService, cosine_similarity
 from .database import Database, lexical_tokens
 from .errors import EntryNotFoundError
+from .evidence import locate_quote
 from .models import AnalysisResult, EntryRecord, Evidence, OCRObservation, TranscriptSegment
 from .timing import audio_timing, coarse_label
 
@@ -368,11 +369,18 @@ class KnowledgeIndexer:
                     "original_url": entry.original_url,
                     "claim_id": claim.get("id"),
                     "claim_text": claim.get("statement") or claim.get("text") or row["text"],
-                    "source_quote": claim.get("quote") or claim.get("source_quote"),
+                    "source_quote": _verified_quote(entry_data, claim),
                     "similarity": round(score, 4),
                 }
             )
         return results
+
+
+def _verified_quote(data: dict[str, Any], claim: dict[str, Any]) -> str | None:
+    if "source_quote" in claim and "quote" not in claim:
+        claim = {"quote": claim["source_quote"], "timestamp_ms": claim.get("start_ms")}
+    location = locate_quote(data, claim)
+    return location["quote"] if location else None
 
 
 def _atom(entry_id: str, chunk_id: str, analysis: dict[str, Any]) -> dict[str, Any]:
@@ -462,12 +470,14 @@ def _evidence(
     elif kind == "knowledge_atom":
         atom = _atom(entry.id, row["id"], saved.get("analysis", {}))
         provenance = atom.get("provenance")
-        if provenance and provenance != "ai_inference":
-            quote = atom.get("quote")
         if atom:
             locator = {"field": field, "id": atom["id"]}
-        if quote and text.endswith(quote):
-            text = text.removesuffix(quote) + "原文：" + quote
+            # Old index rows may include an unverified model quote. Construct
+            # the snippet from the analysis and a fresh excerpt of the material.
+            quote = _verified_quote(saved, atom)
+            text = "\n".join(filter(None, (atom.get("context"), atom.get("statement"))))
+            if quote:
+                text += "\n原文：" + quote
     elif kind == "summary":
         if method == "tags":
             category, field, reason = "metadata", "tags", "作品标签与问题匹配"

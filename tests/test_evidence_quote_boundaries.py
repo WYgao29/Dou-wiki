@@ -3,7 +3,9 @@
 import pytest
 
 from douyin_wiki.errors import JobStateError
+from douyin_wiki.evidence import locate_quote
 from douyin_wiki.models import AnalysisResult, TranscriptSegment
+from douyin_wiki.timing import audio_timing
 
 KINDS = [
     "audio",
@@ -72,6 +74,54 @@ def chapter_citation(kind, text, quote, *, actual_quote_later=False):
         ],
     )
     return analysis, context
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("text,quote", [
+    ("工期是1.2小时。", "工期是12小时。"),
+    ("工期是12小时。", "工期是1.2小时。"),
+    ("约.5小时", "约5小时"),
+    ("气温为-5℃。", "气温为5℃。"),
+    ("气温为−5℃。", "5℃"),
+    ("需时1.2小时。", "2小时"),
+    ("增长了3%。", "增长了3。"),
+])
+def test_numeric_changes_cannot_pass_quote_validation(service, kind, text, quote):
+    analysis, context = citation(kind, text, quote)
+    with pytest.raises(JobStateError):
+        service.validate_analysis_evidence(analysis, context)
+    _, removed = service.prune_unverified_analysis_evidence(analysis, context)
+    assert removed == 1
+    if kind != "reminder":
+        assert locate_quote(context, analysis.knowledge_atoms[0].model_dump()) is None
+
+
+def test_decimal_quote_across_segments_selects_only_the_correct_time_window(service):
+    rows = [
+        {"start_ms": 0, "end_ms": 1000, "text": "工期是1.", "timestamp_precision": "window"},
+        {"start_ms": 1000, "end_ms": 2000, "text": "2 小时。", "timestamp_precision": "window"},
+        {"start_ms": 2000, "end_ms": 3000, "text": "工期是12小时", "timestamp_precision": "window"},
+    ]
+    analysis, context = citation("audio", "unused", "工期是1.2小时。")
+    context["transcript_corrected"] = rows
+    service.validate_analysis_evidence(analysis, context)
+    atom = analysis.knowledge_atoms[0].model_dump()
+    assert locate_quote(context, atom)["quote"] == "工期是1.2 小时。"
+    assert locate_quote(context, {**atom, "quote": "工期是12小时。"}) is None
+    timing = audio_timing(rows, 1000, atom["quote"])
+    assert (timing["timestamp_start_ms"], timing["timestamp_end_ms"]) == (0, 2000)
+
+
+@pytest.mark.parametrize("separator", [".", "/"])
+def test_excerpt_cannot_start_inside_a_number_split_across_three_segments(separator):
+    rows = [
+        {"start_ms": i * 3000, "end_ms": i * 3000 + 1000, "text": text}
+        for i, text in enumerate(["工期是1", separator, "2小时"])
+    ]
+    data = {"transcript_corrected": rows}
+    assert locate_quote(data, {"timestamp_ms": 6000, "quote": "2小时"}) is None
+    full = f"1{separator}2小时"
+    assert locate_quote(data, {"timestamp_ms": 0, "quote": full})["quote"] == full
 
 
 @pytest.mark.parametrize("kind", KINDS)

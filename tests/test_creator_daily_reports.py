@@ -2493,7 +2493,7 @@ async def test_daily_rescan_generic_failure_keeps_dispatched_children(daily) -> 
     assert sum(refreshed.result["child_status_counts"].values()) == 1
 
 
-async def test_daily_topic_selection_appends_only_chosen_entries_and_preserves_disabled(daily):
+async def _daily_topic_candidates(daily):
     service, feeds, now = daily
     service.daily_reports.configure([ALICE])
     feeds[ALICE] = feed(ALICE, "甲", [
@@ -2507,6 +2507,75 @@ async def test_daily_topic_selection_appends_only_chosen_entries_and_preserves_d
         await complete_gateway_job(service, child.id)
     report = mcp_server.get_creator_daily_report()
     first, second, third = [row["entry_id"] for row in report["topic_candidates"]]
+    return service, report, first, second, third
+
+
+@pytest.mark.parametrize("failure", ["write_topic", "write_topics_index", "legacy", "legacy_index"])
+async def test_daily_topic_append_retry_survives_rebuild(daily, monkeypatch, failure):
+    service, report, first, second, _ = await _daily_topic_candidates(daily)
+    day = date.fromisoformat(report["report_date"])
+    tid = service.create_topic("可重试的来源", [first], report_date=day)["topic"]["id"]
+    service.set_topic_sources(tid, [{"entry_id": first, "enabled": False}])
+    root = service.config.vault_path / "topics"
+    before = {p: p.read_bytes() for p in root.rglob("*.md")}
+
+    def append():
+        return service.set_topic_sources(tid, [{"entry_id": second}], report_date=day)
+
+    if failure.startswith("legacy"):
+        # The previous version could leave the new selection only in SQLite.
+        append()
+        for path, content in before.items():
+            if failure == "legacy" or path == root / "index.md":
+                path.write_bytes(content)
+    else:
+        write = getattr(service.vault, failure)
+
+        def fail(*args, **kwargs):
+            if failure == "write_topics_index":
+                write(*args, **kwargs)
+            raise OSError("写入专题中断")
+
+        with monkeypatch.context() as interrupted:
+            interrupted.setattr(service.vault, failure, fail)
+            with pytest.raises(OSError, match="写入专题中断"):
+                append()
+        assert [s.entry_id for s in service.database.get_topic(tid).sources] == [first]
+        assert {p: p.read_bytes() for p in root.rglob("*.md")} == before
+
+    result = append()
+    assert len(result["topic"]["sources"]) == 2
+    assert "· 2 个来源" in (root / "index.md").read_text()
+    with monkeypatch.context() as retry:
+        retry.setattr(service.vault, "write_topic", lambda *a, **kw: pytest.fail("重复写入"))
+        assert append() == result
+    expected = [(first, False), (second, True)]
+    [stored] = service.vault.load_topics()
+    assert [(s.entry_id, s.enabled) for s in stored[0].sources] == expected
+    assert service.rebuild_database_from_vault(apply=True)["status"] == "rebuilt"
+    assert [(s.entry_id, s.enabled) for s in service.database.get_topic(tid).sources] == expected
+
+
+async def test_daily_topic_creation_failure_does_not_leave_an_empty_topic(daily, monkeypatch):
+    service, report, first, _, _ = await _daily_topic_candidates(daily)
+    day = date.fromisoformat(report["report_date"])
+
+    def fail_index(topics):
+        raise OSError("写入索引失败")
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(service.vault, "write_topics_index", fail_index)
+        with pytest.raises(OSError, match="写入索引失败"):
+            service.create_topic("从日报新建", [first], report_date=day)
+    assert service.database.list_topics() == service.vault.load_topics() == []
+    result = service.create_topic("从日报新建", [first], report_date=day)
+    [(topic, _)] = service.vault.load_topics()
+    assert topic.id == result["topic"]["id"]
+    assert [source.entry_id for source in topic.sources] == [first]
+
+
+async def test_daily_topic_selection_appends_only_chosen_entries_and_preserves_disabled(daily):
+    service, report, first, second, third = await _daily_topic_candidates(daily)
     day = report["report_date"]
     assert not service.database.list_topics()
     value = await mcp_server.mcp.call_tool("create_topic", {

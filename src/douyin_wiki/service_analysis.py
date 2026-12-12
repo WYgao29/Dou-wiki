@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import re
-from bisect import bisect_right
-from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +11,7 @@ from .errors import (
     InvalidAnalysisError,
     JobStateError,
 )
+from .evidence import quote_spans, transcript_matches
 from .gateway_protocol import (
     GatewayProtocol,
     _batch_contexts,
@@ -628,8 +627,7 @@ class AnalysisMixin:
 
         def repair_timestamp(item: Any, provenance: str) -> Any:
             raw_quote = getattr(item, "quote", "") or ""
-            quote = _normalize_evidence_text(raw_quote)
-            if not quote or provenance not in {"audio", "ocr", "audio+ocr"}:
+            if not raw_quote or provenance not in {"audio", "ocr", "audio+ocr"}:
                 return item
             matching: list[int] = []
             if provenance in {"audio", "audio+ocr"}:
@@ -936,42 +934,8 @@ class AnalysisMixin:
         analysis.synchronize_claim_timing()
 
 
-def _normalize_evidence_text(value: str) -> str:
-    """Use context-independent Unicode casing before removing separators."""
-    return re.sub(r"[\W_]+", "", value.casefold(), flags=re.UNICODE)
-
-
-def _evidence_quote_positions(source: str, quote: str) -> Iterator[int]:
-    """Find quotes that consume complete original characters after normalization."""
-    normalized_quote = _normalize_evidence_text(quote)
-    if not normalized_quote:
-        return
-    normalized_source = _normalize_evidence_text(source)
-    position = normalized_source.find(normalized_quote)
-    if position < 0:
-        return
-    interior_offsets: set[int] = set()
-    offset = 0
-    for character in source:
-        folded = character.casefold()
-        if len(folded) == 1:
-            # The normalizer retains Unicode alphanumerics and removes underscores.
-            offset += folded.isalnum()
-        else:
-            length = len(_normalize_evidence_text(character))
-            interior_offsets.update(range(offset + 1, offset + length))
-            offset += length
-    while position >= 0:
-        if (
-            position not in interior_offsets
-            and position + len(normalized_quote) not in interior_offsets
-        ):
-            yield position
-        position = normalized_source.find(normalized_quote, position + 1)
-
-
 def _evidence_quote_matches(source: str, quote: str) -> bool:
-    return next(_evidence_quote_positions(source, quote), None) is not None
+    return next(quote_spans(source, quote), None) is not None
 
 
 def _audio_quote_ranges(transcript: list[Any], quote: str) -> list[tuple[int, int]]:
@@ -979,16 +943,10 @@ def _audio_quote_ranges(transcript: list[Any], quote: str) -> list[tuple[int, in
     texts = [
         str(item.get("text", "") if isinstance(item, dict) else item.text) for item in transcript
     ]
-    ends = []
-    offset = 0
-    for text in texts:
-        offset += len(_normalize_evidence_text(text))
-        ends.append(offset)
     ranges = []
     seen = set()
-    for position in _evidence_quote_positions("".join(texts), quote):
-        # bisect_right skips empty segments and assigns a boundary to the next one.
-        item = transcript[bisect_right(ends, position)]
+    for first, _, _ in transcript_matches(texts, quote):
+        item = transcript[first]
         start = int(item.get("start_ms", 0) if isinstance(item, dict) else item.start_ms)
         end = int(item.get("end_ms", 0) if isinstance(item, dict) else item.end_ms)
         if (start, end) not in seen:

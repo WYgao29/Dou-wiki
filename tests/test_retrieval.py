@@ -10,10 +10,43 @@ import pytest
 from douyin_wiki import mcp_server
 from douyin_wiki.adapters.embeddings import EmbeddingService
 from douyin_wiki.config import EmbeddingSettings
+from douyin_wiki.errors import JobStateError
 from douyin_wiki.models import InspirationInput
 from douyin_wiki.service import DouyinWikiService
 from tests.support.retrieval import QUESTIONS, evaluate, seed
 from tests.test_quality_baseline_fixes import capture
+from tests.test_topic_changes import _video
+
+
+@pytest.mark.parametrize("quote,expected", [
+    ("工期是12小时。", None),
+    ("工期是1.2小时。", "工期是1.2 小时。"),
+])
+def test_analysis_quote_is_read_from_material_even_for_existing_indexes(service, quote, expected):
+    entry, data = _video(service, "1234567890123456781", "工期是1.2 小时。")
+    atom = data["analysis"]["knowledge_atoms"][0]
+    atom.update(statement="耗时评估", quote=quote)
+    if expected is None:
+        with pytest.raises(JobStateError, match="引文无法"):
+            service.submit_analysis(entry.id, data["analysis"], producer="test")
+
+    # Simulate an existing analysis and chunk created before quote validation changed.
+    service.database.upsert_entry(entry, data)
+    chunks = service.indexer.index_entry(entry, data)
+    topic = service.create_topic("工期", [entry.id])["topic"]
+    for hits in (
+        service.search_knowledge("耗时评估"), service.search_topic(topic["id"], "耗时评估"),
+    ):
+        hit = next(item for item in hits if item.match_kind == "knowledge_atom")
+        assert hit.source_type == "analysis" and hit.source_quote == expected
+        assert "耗时评估" in hit.snippet
+        if expected is None:
+            assert "原文：" not in hit.snippet and quote not in hit.snippet
+        else:
+            assert f"原文：{expected}" in hit.snippet
+    text = next(chunk["text"] for chunk in chunks if chunk["kind"] == "knowledge_atom")
+    [related] = service.indexer.find_related_claims(text)
+    assert related["source_quote"] == expected
 
 
 def test_fixed_retrieval_questions(tmp_path):

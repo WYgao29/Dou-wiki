@@ -1,5 +1,6 @@
 """Server-owned precision annotations for audio evidence."""
 
+from .evidence import transcript_matches
 from .models import TimestampQuality
 
 
@@ -14,20 +15,12 @@ def audio_timing(transcript, timestamp_ms, quote=None) -> dict:
         return default
     selected = []
     if quote:
-        text, owners = "", []
-        for index, row in enumerate(rows):
-            normalized = "".join(c for c in row.get("text", "").casefold() if c.isalnum())
-            text += normalized
-            owners.extend([index] * len(normalized))
-        needle = "".join(c for c in quote.casefold() if c.isalnum())
-        position = text.find(needle) if needle else -1
-        while position >= 0:
-            first, last = owners[position], owners[position + len(needle) - 1]
+        texts = [row.get("text", "") for row in rows]
+        for first, last, _ in transcript_matches(texts, quote):
             if timestamp_ms is None or (
                 rows[first]["start_ms"] - 1000 <= timestamp_ms <= rows[last]["end_ms"] + 1000
             ):
                 selected.extend(rows[first : last + 1])
-            position = text.find(needle, position + 1)
     if not selected and timestamp_ms is not None:
         selected = [row for row in rows if row["start_ms"] <= timestamp_ms <= row["end_ms"]]
     coarse = [row for row in selected if row.get("timestamp_precision") == "window"]

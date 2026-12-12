@@ -6,6 +6,7 @@ import hashlib
 import json
 from typing import Any
 
+from .evidence import locate_quote
 from .models import EntryRecord, SourceRevision, TopicArtifact
 from .time_utils import parse_datetime, utc_now
 
@@ -80,65 +81,8 @@ def _compact(text):
     return "".join((text or "").split())
 
 
-def _excerpt(text: str, needle: str) -> str | None:
-    """Match across whitespace but return the spelling and spacing of the source."""
-    start = _compact(text).find(needle)
-    if start < 0:
-        return None
-    offsets = [i for i, char in enumerate(text) if not char.isspace()]
-    return text[offsets[start]:offsets[start + len(needle) - 1] + 1]
-
-
-def _locate(data: dict, atom: dict) -> dict | None:
-    """Require literal text at the claimed location. Never quote the AI paraphrase."""
-    origin = atom.get("provenance", "audio")
-    quote = (atom.get("quote") or "").strip()
-    needle = _compact(quote)
-    if not needle or atom.get("atom_type") == "inference" or origin == "ai_inference":
-        return None
-    time = atom.get("timestamp_ms")
-    if "audio" in origin and time is not None:
-        rows = _transcript(data)
-        for index, row in enumerate(rows):
-            start = row["start_ms"]
-            if not start - 1000 <= time <= row["end_ms"] + 1000:
-                continue
-            text = _compact(row["text"])
-            length = len(text)
-            last = index
-            coarse = row.get("timestamp_precision") == "window"
-            while last + 1 < len(rows) and needle not in text and len(text) < length + len(needle):
-                last += 1
-                text += _compact(rows[last]["text"])
-                coarse |= rows[last].get("timestamp_precision") == "window"
-            if 0 <= text.find(needle) < length:
-                original = "".join(r["text"] for r in rows[index:last + 1])
-                return {
-                    "quote": _excerpt(original, needle),
-                    "match_kind": "transcript", "timestamp_ms": start,
-                    "timestamp_start_ms": start, "timestamp_end_ms": rows[last]["end_ms"],
-                    "timestamp_precision": "window" if coarse else row.get("timestamp_precision"),
-                }
-    if "ocr" in origin:
-        for row in data.get("ocr") or []:
-            if not (quote := _excerpt(row["text"], needle)):
-                continue
-            image = row.get("image_index")
-            if "image_ocr" in origin and image and image == atom.get("image_index"):
-                return {"quote": quote, "match_kind": "ocr", "image_index": image}
-            observed = row.get("timestamp_ms")
-            if (origin in {"ocr", "audio+ocr"} and time is not None
-                    and observed is not None and abs(time - observed) <= 1500):
-                return {"quote": quote, "match_kind": "ocr", "timestamp_ms": observed}
-    if "post_text" in origin:
-        post = (data.get("metadata") or {}).get("post_text") or ""
-        if quote := _excerpt(post, needle):
-            return {"quote": quote, "match_kind": "post_text"}
-    return None
-
-
 def quote_hashes(data: dict) -> list[str]:
-    return sorted({_digest(_compact(a["quote"])) for a in _atoms(data) if _locate(data, a)})
+    return sorted({_digest(_compact(a["quote"])) for a in _atoms(data) if locate_quote(data, a)})
 
 
 def _review_reason(atom, now):
@@ -214,7 +158,7 @@ def compare_sources(
         known = set(previous.quote_hashes or []) if previous else set()
         located = False
         for atom in _atoms(data):
-            if not (location := _locate(data, atom)):
+            if not (location := locate_quote(data, atom)):
                 continue
             located = True
             point = {**source, **location, "statement": atom.get("statement") or ""}
