@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -21,10 +22,28 @@ from .models import (
     SourceKind,
     VideoMetadata,
 )
-from .time_utils import beijing_date
+from .time_utils import beijing_date, utc_now
 
 
 class MaintenanceMixin:
+    def _update_entry_files_locked(
+        self, entry: EntryRecord, data: dict[str, Any], *, remove_media: bool = False
+    ) -> list[Path]:
+        changed: list[Path] = []
+
+        def publish() -> None:
+            changed.extend(self.vault.write_entry(entry, data).changed_paths)
+            if remove_media:
+                self.trash_assets(
+                    entry, mark_database=False, preserve_keyframes=self._preserve_keyframes(entry)
+                )
+
+        with self.vault.entry_publication() as receipt:
+            self.database.upsert_entry(
+                entry, data, publish_documents=publish, publication_id=receipt,
+            )
+        return changed
+
     def backfill_video_covers(self) -> dict[str, Any]:
         with self.vault.entry_operations_locked():
             return self._backfill_video_covers_locked()
@@ -80,8 +99,7 @@ class MaintenanceMixin:
                 data["cover_path"] = cover_path
                 data["cover_kind"] = cover_kind
                 data["metadata"] = metadata
-                self.database.upsert_entry(entry, data)
-                changed.extend(self.vault.write_entry(entry, data).changed_paths)
+                changed.extend(self._update_entry_files_locked(entry, data))
                 updated_entries.append(entry.id)
             if changed:
                 log = self.vault.append_log(
@@ -395,6 +413,7 @@ class MaintenanceMixin:
     def run_maintenance(self, *, apply: bool = False) -> dict[str, Any]:
         if apply:
             with self.vault.entry_operations_locked():
+                self.cleanup_stopped_media_restore_attempts()
                 return self._run_maintenance_locked(apply=True)
         return self._run_maintenance_locked(apply=False)
 
@@ -413,12 +432,14 @@ class MaintenanceMixin:
         }
         changed: list[Path] = []
         if apply:
-            report["stale_chunks"], stale_entries = self.database.mark_stale_claims()
+            def publish(entry: EntryRecord, data: dict[str, Any]) -> None:
+                changed.extend(self.vault.write_entry(entry, data).changed_paths)
+
             with self.vault.locked():
-                for entry_id in stale_entries:
-                    stale_entry = self.database.get_entry(entry_id)
-                    stale_data = self.database.get_entry_data(entry_id)
-                    changed.extend(self.vault.write_entry(stale_entry, stale_data).changed_paths)
+                with self.vault.entry_publication() as receipt:
+                    report["stale_chunks"], _ = self.database.mark_stale_claims(
+                        publish_entry=publish, publication_id=receipt,
+                    )
                 for entry in self.database.list_entries():
                     data = self.database.get_entry_data(entry.id)
                     previous_relations = json.dumps(
@@ -428,16 +449,23 @@ class MaintenanceMixin:
                     current_relations = json.dumps(relations, ensure_ascii=False, sort_keys=True)
                     if current_relations == previous_relations:
                         continue
-                    written = self.vault.write_entry(entry, data)
-                    changed.extend(written.changed_paths)
-                    self.database.persist_entry_bundle(entry, data, chunks, relations, reminders)
+                    with self.vault.entry_publication() as receipt:
+                        self.database.persist_entry_bundle(
+                            entry, data, chunks, relations, reminders,
+                            publish_documents=partial(publish, entry, data),
+                            publication_id=receipt,
+                        )
                     report["relation_updates"].append(entry.id)
                 for entry in expired:
-                    self.trash_assets(entry, preserve_keyframes=self._preserve_keyframes(entry))
-                    report["media_removed"].append(entry.id)
-                    refreshed = self.database.get_entry(entry.id)
+                    current = self.database.get_entry(entry.id)
+                    refreshed = current.model_copy(
+                        update={"media_status": "removed", "updated_at": utc_now()}
+                    )
                     data = self.database.get_entry_data(entry.id)
-                    changed.extend(self.vault.write_entry(refreshed, data).changed_paths)
+                    changed.extend(self._update_entry_files_locked(
+                        refreshed, data, remove_media=True,
+                    ))
+                    report["media_removed"].append(entry.id)
                 report_path = self.vault.write_maintenance_report(report)
                 index = self.vault.rebuild_index(self.database.list_entries())
                 log = self.vault.append_log(
@@ -480,9 +508,9 @@ class MaintenanceMixin:
                 for path in assets.iterdir():
                     if path.name == "frames" and path.is_dir() and not path.is_symlink():
                         continue
-                    send2trash(str(path))
+                    self.vault.retire_media(path, send2trash)
             else:
-                send2trash(str(assets))
+                self.vault.retire_media(assets, send2trash)
         if mark_database:
             self.database.mark_media_removed(entry.id)
 

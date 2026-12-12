@@ -65,12 +65,14 @@ MCP 服务和 Worker 运行在你的 Mac 上。只有文字（逐字稿、OCR、
 ### 环境要求
 
 - macOS；Qwen3-ASR 需要 Apple Silicon（`mlx` / `qwen3` extras）
-- Python 3.12–3.13、[`uv`](https://github.com/astral-sh/uv)、`ffmpeg`
+- Python 3.12–3.13、[`uv`](https://github.com/astral-sh/uv)、`ffmpeg` 和 `yt-dlp`
 - Obsidian（推荐，用于阅读 Vault）
 
 ### 安装（开发环境）
 
 项目对外名称现为 **抖库 Dou-wiki**。Python 包名、`douyin-wiki` / `douyin-wiki-mcp` 命令、MCP 服务器名、配置路径和环境变量名继续沿用原标识。下面显式指定 clone 目录，以保留原有安装命令。
+
+使用 Homebrew 时，运行 `brew install ffmpeg yt-dlp` 安装媒体工具，再用 `yt-dlp --version` 检查下载工具。
 
 ```bash
 git clone https://github.com/WYgao29/Dou-wiki.git douyin-wiki
@@ -98,8 +100,9 @@ uv run --no-sync hf download mlx-community/Qwen3-ForcedAligner-0.6B-8bit --revis
 ```bash
 uv run --no-sync douyin-wiki auth douyin              # 在专用浏览器 Profile 中登录一次
 uv run --no-sync douyin-wiki worker run --forever     # 或：douyin-wiki service install
-uv run --no-sync douyin-wiki web open                 # 可选：本机 Web
 ```
+
+如需使用本机网页，在另一个终端运行 `uv run --no-sync douyin-wiki web run` 并让它保持运行。然后运行 `uv run --no-sync douyin-wiki web open`，在浏览器中打开网页。
 
 ### 默认位置
 
@@ -110,19 +113,37 @@ uv run --no-sync douyin-wiki web open                 # 可选：本机 Web
 | 状态库 | `<Vault>/.douyin-wiki/state.sqlite3` |
 | 浏览器 Profile | `~/Library/Application Support/douyin-wiki/browser-profile/` |
 
+### 在 Obsidian 里写批注
+
+在作品页顶部属性下方、`<!-- douyin-wiki:generated:start … -->` 之前，或在
+`<!-- douyin-wiki:generated:end -->` 之后写批注。收藏和取消收藏只改相关属性。
+旧页首次更新正文时，抖库会比对上次生成的内容，保留前后的批注。无法识别生成范围、也没有
+版本字段的手工导入页会将原文整段保存在「原有正文」下。若已生成的正文中间也有改动，
+抖库会停止本次更新，提示原文件和待更新稿的位置。核对两个版本，把手写内容移到生成区外，
+保留原有生成区的正文与标记，再重试。中断后重新启动抖库会自动检查未完成的写入。
+
+### 发行与升级
+
 <details>
 <summary><b>正式安装（独立 runtime 中的 wheel，适合使用镜像）</b></summary>
 
-正式运行使用构建好的 wheel，安装到仓库外的独立 runtime；Worker、维护、Web 和 MCP 应共用它。通过镜像安装并保留锁定版本与哈希：
+用 `uv build` 生成源码包和可安装的 wheel。每份包的 `douyin_wiki/_build.json` 记录 Git 提交、
+构建时是否有未提交改动，以及运行文件的 SHA-256 校验值。正式运行时，Worker、维护、Web 和
+MCP 共用仓库外的独立环境。下面的安装命令使用镜像并保留锁定版本和哈希。
 
 ```bash
+uv build --out-dir /absolute/path/douyin-build
 uv export --locked --no-dev --extra asr --extra ocr --extra embeddings --no-emit-project --output-file /absolute/path/douyin-requirements.txt
 uv venv /absolute/path/douyin-runtime
 uv pip install --python /absolute/path/douyin-runtime/bin/python --require-hashes --index-url https://pypi.tuna.tsinghua.edu.cn/simple -r /absolute/path/douyin-requirements.txt
-uv pip install --python /absolute/path/douyin-runtime/bin/python --no-deps /absolute/path/douyin_wiki.whl
+uv pip install --python /absolute/path/douyin-runtime/bin/python --no-deps /absolute/path/douyin-build/douyin_wiki-*.whl
 ```
 
 Playwright 浏览器单独执行 `python -m playwright install chromium` 安装（自定义来源设置 `PLAYWRIGHT_DOWNLOAD_HOST`）。详见 [`docs/agents/quickstart.md`](docs/agents/quickstart.md)。
+
+升级后重启 Web 和 Worker，重新连接 MCP。在「设置 → 系统设置 → 运行状态」核对网页和后台构建编号，
+再与 MCP `doctor` 的 `build.build_id` 比较。`-dirty` 表示构建时有未提交改动或安装文件发生了变化。
+未收到新版 Worker 心跳时，后台编号显示「未记录」。
 
 </details>
 

@@ -856,6 +856,17 @@ def test_topic_web_flow_notes_and_retired_generation(tmp_path: Path) -> None:
         assert saved.status_code == 201
         assert saved.json()["content_markdown"] == "逐字保存"
 
+        request = {"content": "逐字保存", "confirmed": True, "request_id": "web-note-1"}
+        first = client.post(f"/api/topics/{topic_id}/notes", json=request)
+        retry = client.post(f"/api/topics/{topic_id}/notes", json=request)
+        assert first.status_code == retry.status_code == 201
+        assert retry.json()["id"] == first.json()["id"] != saved.json()["id"]
+        changed = client.post(
+            f"/api/topics/{topic_id}/notes", json={**request, "content": "这次正文不同"}
+        )
+        assert changed.status_code == 400
+        assert len(service.database.list_topic_artifacts(topic_id)) == 2
+
 
 def test_model_settings_page_shares_theme_and_accessible_controls(tmp_path: Path) -> None:
     config, service = _web_fixture(tmp_path)

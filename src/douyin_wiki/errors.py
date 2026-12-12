@@ -111,3 +111,7 @@ class JobLeaseLostError(JobStateError):
 
 class EntryNotFoundError(DouyinWikiError):
     code = "entry_not_found"
+
+
+class SourceConflictError(DouyinWikiError):
+    code = "source_conflict"

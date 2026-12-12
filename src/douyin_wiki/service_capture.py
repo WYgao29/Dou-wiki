@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import shutil
-from contextlib import asynccontextmanager
+from collections.abc import Iterator
+from contextlib import asynccontextmanager, contextmanager
 from copy import deepcopy
 from datetime import timedelta
+from errno import EXDEV
 from pathlib import Path
+from sqlite3 import Connection
 from typing import Any
 
 from .adapters.asr_checkpoints import digest, file_digest
@@ -16,6 +19,12 @@ from .errors import (
     EntryNotFoundError,
     ExternalToolError,
     JobStateError,
+)
+from .media_restore_work import (
+    ATTEMPT_PREFIX,
+    discard_legacy_download,
+    discard_stopped_attempts,
+    download_attempt,
 )
 from .models import (
     AnalysisResult,
@@ -40,20 +49,15 @@ from .vault import safe_filename
 class CaptureMixin:
     async def process_media_restore(self, job: JobRecord) -> JobRecord:
         entry_id = str(job.artifacts.get("entry_id") or "")
-        try:
-            entry = self.database.get_entry(entry_id)
-        except EntryNotFoundError:
-            return self._skip_media_restore(job, entry_id, reason="entry_not_found")
-        if not entry.favorite:
-            return self._skip_media_restore(job, entry.id)
-        raw_parent = Path(entry.raw_path).parent
-        raw_root = raw_parent.parent if raw_parent.name == "records" else raw_parent
-        assets_dir = self.config.vault_path / raw_root / "assets" / entry.video_id
-        # Download outside the entry lock into a job-private directory; only the
-        # locked publish below may place files in the vault.
-        staging_dir = self.config.work_dir / job.id / "media-restore"
-        shutil.rmtree(staging_dir, ignore_errors=True)
-        try:
+        with self.vault.entry_operations_locked():
+            try:
+                entry = self.database.get_entry(entry_id)
+            except EntryNotFoundError:
+                return self._skip_media_restore(job, entry_id, reason="entry_not_found")
+            if not entry.favorite:
+                return self._skip_media_restore(job, entry.id)
+        work_dir = self.config.work_dir / job.id
+        with download_attempt(work_dir, self.vault.entry_operations_locked) as staging_dir:
             self.database.update_job(job.id, status=JobStatus.DOWNLOADING, progress=0.2)
             async with self.download_semaphore:
                 self.check_job_cancelled(job)
@@ -62,6 +66,9 @@ class CaptureMixin:
                     entry.video_id,
                     staging_dir,
                 )
+            legacy = work_dir / "media-restore"
+            if legacy.is_dir():
+                await asyncio.to_thread(discard_legacy_download, legacy)
             with self.vault.entry_operations_locked():
                 self.check_job_cancelled(job)
                 try:
@@ -70,50 +77,70 @@ class CaptureMixin:
                     return self._skip_media_restore(job, entry.id, reason="entry_not_found")
                 if not current.favorite:
                     return self._skip_media_restore(job, entry.id)
+                raw_parent = Path(current.raw_path).parent
+                raw_root = raw_parent.parent if raw_parent.name == "records" else raw_parent
+                assets_dir = self.config.vault_path / raw_root / "assets" / current.video_id
                 data = self.database.get_entry_data(entry.id)
-                placed: list[Path] = []
-                try:
-                    self._place_staged_media(staging_dir, assets_dir, placed)
-                    downloaded = self._rebase_media_paths(
-                        metadata.model_dump(mode="json"), staging_dir, assets_dir
-                    )
-                    latest_metadata = dict(data.get("metadata") or downloaded)
-                    for field in ("media_path", "thumbnail_path", "thumbnail_kind", "image_paths"):
-                        latest_metadata[field] = downloaded[field]
-                    data["metadata"] = latest_metadata
-                    now = utc_now()
-                    updated = current.model_copy(
-                        update={
-                            "media_status": "present",
-                            "retention": RetentionPolicy.KEEP,
-                            "media_expires_at": None,
-                            "updated_at": now,
-                        }
-                    )
-                    chunks, relations, reminders = self.prepare_entry_bundle(updated, data)
-                    self.persist_entry_documents_and_bundle_locked(
-                        updated,
-                        data,
-                        chunks,
-                        relations,
-                        reminders,
-                        action="media_restore",
-                        log_summary="恢复收藏视频媒体",
-                        commit_message=f"media: restore {current.video_id} {current.title}",
-                    )
-                except BaseException:
-                    for path in placed:
-                        path.unlink(missing_ok=True)
-                    raise
-                return self.database.update_job(
-                    job.id,
-                    status=JobStatus.COMPLETED,
-                    progress=1,
-                    result={"entry_id": entry.id, "media_restored": True},
-                    unlock=True,
+                downloaded = self._rebase_media_paths(
+                    metadata.model_dump(mode="json"), staging_dir, assets_dir
                 )
-        finally:
-            shutil.rmtree(staging_dir, ignore_errors=True)
+                required_paths = [
+                    Path(path) for path in (
+                        downloaded["media_path"], downloaded["thumbnail_path"],
+                        *downloaded["image_paths"],
+                    ) if path
+                ]
+                latest_metadata = dict(data.get("metadata") or downloaded)
+                for field in ("media_path", "thumbnail_path", "thumbnail_kind", "image_paths"):
+                    latest_metadata[field] = downloaded[field]
+                data["metadata"] = latest_metadata
+                now = utc_now()
+                updated = current.model_copy(
+                    update={
+                        "media_status": "present",
+                        "retention": RetentionPolicy.KEEP,
+                        "media_expires_at": None,
+                        "updated_at": now,
+                    }
+                )
+                chunks, relations, reminders = self.prepare_entry_bundle(updated, data)
+                completed: JobRecord | None = None
+
+                def finalize_job(connection: Connection) -> None:
+                    nonlocal completed
+                    completed = self.database.update_job(
+                        job.id,
+                        status=JobStatus.COMPLETED,
+                        progress=1,
+                        result={"entry_id": entry.id, "media_restored": True},
+                        unlock=True,
+                        connection=connection,
+                    )
+
+                self.persist_entry_documents_and_bundle_locked(
+                    updated,
+                    data,
+                    chunks,
+                    relations,
+                    reminders,
+                    action="media_restore",
+                    log_summary="恢复收藏视频媒体",
+                    commit_message=f"media: restore {current.video_id} {current.title}",
+                    place_media=self._place_staged_media(
+                        job.id, staging_dir, assets_dir, required_paths
+                    ),
+                    finalize_job=finalize_job,
+                )
+                assert completed is not None
+                return completed
+
+    def cleanup_stopped_media_restore_attempts(self) -> None:
+        work_dir = self.config.work_dir
+        if not work_dir.is_dir():
+            return
+        with self.vault.entry_operations_locked(blocking=False) as acquired:
+            if acquired:
+                discard_stopped_attempts(work_dir.glob(f"*/{ATTEMPT_PREFIX}*"))
 
     def _skip_media_restore(
         self, job: JobRecord, entry_id: str, *, reason: str | None = None
@@ -125,36 +152,47 @@ class CaptureMixin:
             job.id, status=JobStatus.COMPLETED, progress=1, result=result, unlock=True
         )
 
-    @staticmethod
-    def _place_staged_media(staging_dir: Path, assets_dir: Path, placed: list[Path]) -> None:
-        """Move staged downloads into the entry's assets; record new files as they land."""
-        for source in sorted(path for path in staging_dir.rglob("*") if path.is_file()):
-            target = assets_dir / source.relative_to(staging_dir)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if not target.exists():
-                # Record before the move so a failed copy still gets cleaned up.
-                placed.append(target)
-            shutil.move(str(source), str(target))
+    @contextmanager
+    def _place_staged_media(
+        self, job_id: str, staging_dir: Path, assets_dir: Path, required_paths: list[Path]
+    ) -> Iterator[None]:
+        with self.vault.recoverable_writes("media_restore", job_id) as publication:
+            downloads = publication.directory / "downloads"
+            try:
+                staging_dir.rename(downloads)
+            except OSError as exc:
+                if exc.errno != EXDEV:
+                    raise
+                shutil.move(str(staging_dir), str(downloads))
+            for source in sorted(path for path in downloads.rglob("*") if path.is_file()):
+                publication.install_media(source, assets_dir / source.relative_to(downloads))
+            if any(not path.is_file() or path.stat().st_size == 0 for path in required_paths):
+                raise ExternalToolError("媒体恢复未写入所需文件")
+            yield
 
     @staticmethod
     def _rebase_media_paths(
         metadata: dict[str, Any], staging_dir: Path, assets_dir: Path
     ) -> dict[str, Any]:
-        def rebase(value: Any) -> Any:
+        if not metadata.get("media_path"):
+            raise ExternalToolError("媒体恢复未生成视频文件")
+        staging_root = staging_dir.resolve()
+
+        def rebase(value: str | None) -> str | None:
             if not value:
-                return value
-            path = Path(str(value))
-            for candidate, root in ((path, staging_dir), (path.resolve(), staging_dir.resolve())):
-                try:
-                    return str(assets_dir / candidate.relative_to(root))
-                except ValueError:
-                    continue
-            return value
+                return None
+            path = Path(value).resolve()
+            if (
+                not path.is_relative_to(staging_root)
+                or not path.is_file()
+                or path.stat().st_size == 0
+            ):
+                raise ExternalToolError(f"媒体恢复的下载文件缺失或无效：{path.name}")
+            return str(assets_dir / path.relative_to(staging_root))
 
         for field in ("media_path", "thumbnail_path"):
             metadata[field] = rebase(metadata.get(field))
-        if metadata.get("image_paths"):
-            metadata["image_paths"] = [rebase(item) for item in metadata["image_paths"]]
+        metadata["image_paths"] = [rebase(item) for item in metadata.get("image_paths", [])]
         return metadata
 
     async def process_capture(self, job: JobRecord) -> JobRecord:

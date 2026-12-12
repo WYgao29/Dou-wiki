@@ -50,6 +50,8 @@ flowchart TD
 | `worker.py`、`runtime.py` | 队列调度、租约续期、失效任务恢复、代码更新检测 |
 | `service.py`、`service_*.py` | 服务门面；采集、分析、批量导入、资料、维护、废纸篓六个 mixin |
 | `database.py`、`vault.py` | SQLite 持久状态与索引；Markdown、侧车和 Vault Git |
+| `source_document.py`、`file_publication.py` | 保留作品页批注，检测编辑冲突，根据同一事务中的提交记录恢复文件 |
+| `hatch_build.py`、`build_info.py`、`runtime.py` | 构建清单、进程加载时的构建编号和 Worker 源码变化检测 |
 | `favorites.py`、`favorites_models.py`、`favorites_store.py` | 收藏清点、选择、幂等派发和批次汇总；数据契约及批次持久存储 |
 | `collections.py`、`collection_models.py`、`collection_store.py` | 合集清点、逐条选择、原子确认、批次状态和持久合集关系 |
 | `batch_capture.py` | 收藏、博主和合集共用的作品身份及活动任务查重 |
@@ -108,4 +110,15 @@ uv run --no-sync pytest -q -m 'not live'
 
 真实博主日报清点用例需要显式设置 `DOUYIN_WIKI_RUN_LIVE=1` 和 `DOUYIN_WIKI_DAILY_LIVE_CASE`。后者指向 JSON 文件，包含带时区的 `window_start`、`window_end`，以及至少两位不同博主的 `profiles`。每项提供直接打开博主主页的 `url` 和独立核对的本期视频 ID 字符串列表 `video_ids`，无更新时填空列表。整组样本至少包含一条已人工核对的当期视频。用例在临时目录复制浏览器会话，核对账号、主页结果和半开统计时段，然后清理副本。
 
-正式服务由仓库外独立 runtime 的 wheel 安装提供，开发和浏览器验证只使用隔离工作区与临时 Vault；部署入口及安装验收见[README](../README.md#本地发行包与运行安装)。
+正式服务由仓库外独立 runtime 的 wheel 安装提供。开发和浏览器验证使用隔离工作区与临时 Vault。
+安装步骤见 [README](../README.zh-CN.md#发行与升级)。运行 `uv build` 后，核对源码包和 wheel 中的
+`_build.json`，确认清单与实际 Python 文件、Swift 资源、模板、样式、脚本及字体逐一匹配。
+从源码包构建 wheel 会沿用原提交信息。缺少 Git 和原清单时，提交号与工作区状态为 `null`，
+构建编号以 `source` 开头，仍可按文件摘要比较。
+
+安装验收在仓库外的临时环境安装 wheel 及锁定的测试依赖，复制 `tests/` 与 `pyproject.toml`，
+在副本运行 `python -m pytest -q tests/test_build_info.py tests/test_publication_transactions.py`。
+确认实际导入路径位于临时环境。用例覆盖模拟采集、校正、分析、检索、收藏、媒体恢复以及进程中断。
+检查 `/api/system/health` 的 `web.build.build_id`、`worker.build.build_id` 和 MCP `doctor` 的
+`build.build_id`。Worker 编号来自最近一次心跳，需同时检查心跳是否有效。长连接进程保留
+启动时的编号。Worker 仍单独比较 Python 文件摘要，检测运行期间的代码变动。

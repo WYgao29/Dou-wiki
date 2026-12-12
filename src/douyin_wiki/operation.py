@@ -17,6 +17,9 @@ from .localization import (
 from .models import CANCELLABLE_JOB_STATUSES, AnalysisMode, JobRecord, JobStatus
 from .time_utils import beijing_iso, format_beijing
 
+_AUTH_RETRY_KEYS = frozenset({"retry_tool", "retry_arguments"})
+AUTH_RESULT_KEYS = _AUTH_RETRY_KEYS | {"reason", "auth_scope", "next_command", "retry_command"}
+
 USER_STAGES: dict[str, str] = {
     "prepare": "准备",
     "read_source": "读取来源",
@@ -521,6 +524,21 @@ def message_for_user(
     return JOB_STATUS_LABELS.get(job.status.value, job.status.value)
 
 
+def auth_retry_guidance(job_id: str) -> dict[str, Any]:
+    return {"retry_tool": "retry_job", "retry_arguments": {"job_id": job_id}}
+
+
+def normalize_auth_retry(result: dict[str, Any], job_id: str, status: JobStatus) -> None:
+    """Present the current retry tool for persisted jobs and events from older releases."""
+    legacy_command = result.pop("retry_command", None)
+    if status == JobStatus.NEEDS_AUTH:
+        if legacy_command is not None:
+            result.update(auth_retry_guidance(job_id))
+    else:
+        for key in _AUTH_RETRY_KEYS:
+            result.pop(key, None)
+
+
 def present_job(
     job: JobRecord,
     *,
@@ -574,7 +592,9 @@ def present_job(
     }
     if extra:
         payload.update(extra)
-    return sanitize_public_payload(payload)
+    public = sanitize_public_payload(payload)
+    normalize_auth_retry(public["result"], job.id, job.status)
+    return public
 
 
 def _strip_check_loop(message: str) -> str:

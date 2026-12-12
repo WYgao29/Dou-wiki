@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import warnings
 from datetime import date
+from threading import Lock
 from typing import Any, Literal
 
 from mcp.server import MCPServer
@@ -61,9 +62,9 @@ submit_gateway_analysis；视频校正后重新读取分析上下文再提交，
 版本 2 用 get_job 获取简短状态，阶段变化后重新取上下文；业务契约以 Gateway 接入指南为准。
 历史任务若显示
 “需要人工复核”，仅在用户明确要求继续该任务时调用 retry_job，不自动重跑；显示“需要登录授权”时
-先调用 get_auth_status，再根据 auth_scope
-提示用户运行
-douyin-wiki auth video 或 douyin-wiki auth douyin，并在登录后重试；
+先调用 get_auth_status，再根据 auth_scope 提示用户运行
+douyin-wiki auth video 或 douyin-wiki auth douyin。
+登录成功后重新读取任务状态，仍在等待授权时用 result.retry_arguments 调用 retry_job。
 旧版本的“等待用户确认”任务，已有授权覆盖继续处理时直接调用 approve_job 恢复。
 事件处理成功或结果已交付后调用 acknowledge_job_event，不确认其他 Gateway/会话的事件。
 查询时优先调用 search_knowledge，并保留 original_url，以及视频 timestamp_ms 或图文 image_index。
@@ -89,7 +90,8 @@ set_favorites_selection 保存选择，confirm_favorites_import 按已有授权�
 专题研究使用 search_knowledge / get_entry 找资料、create_topic / set_topic_sources 保存范围；
 get_topic 读取专题与笔记，search_topic 只检索当前启用来源。专题没有相关证据时
 明确回复“当前专题没有相关证据”，不得调用 search_knowledge 回退到全库。用户要求保存或已有授权
-覆盖保存专题笔记时调用 save_topic_note，不重复确认。
+覆盖保存专题笔记时调用 save_topic_note，不重复确认。为每次保存生成一个 request_id，
+同一次保存重试时复用该标识。
 持续执行到完成（含提示）、失败、取消或确实需要用户补充信息。
 completed、completed_with_warnings、failed、cancelled 都是终态；回复对应结果并按事件确认规则处理后，
 停止该任务的轮询和自动接续，保留其他任务与共用调度；取消后不自动 retry_job。
@@ -122,14 +124,17 @@ with warnings.catch_warnings():
     mcp = DouyinWikiMCP("抖库", instructions=INSTRUCTIONS)
 
 _SERVICE: DouyinWikiService | None = None
+_SERVICE_LOCK = Lock()
 
 
 def _service() -> DouyinWikiService:
     global _SERVICE
-    if _SERVICE is None:
-        _SERVICE = DouyinWikiService(load_config())
-        _SERVICE.initialize_runtime()
-    return _SERVICE
+    with _SERVICE_LOCK:
+        if _SERVICE is None:
+            service = DouyinWikiService(load_config())
+            service.initialize_runtime()
+            _SERVICE = service
+        return _SERVICE
 
 
 def _payload(value: Any) -> Any:
@@ -558,9 +563,12 @@ def save_topic_note(
     content: str,
     title: str = "专题笔记",
     confirmed: bool = False,
+    request_id: str | None = None,
 ) -> dict[str, Any]:
-    """按用户任务和已有授权传 confirmed=true，把内容逐字保存为专题笔记。"""
-    return _payload(_service().save_topic_note(topic_id, content, title=title, confirmed=confirmed))
+    """传 confirmed=true 逐字保存。为每次保存生成 request_id，重试时复用它。"""
+    return _payload(_service().save_topic_note(
+        topic_id, content, title=title, confirmed=confirmed, request_id=request_id,
+    ))
 
 
 @mcp.tool()

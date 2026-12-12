@@ -25,6 +25,7 @@ from .operation import (
     shared_capture_job_id,
     worker_is_fresh,
 )
+from .runtime import LOADED_BUILD
 from .setup import doctor
 from .time_utils import beijing_iso, format_beijing, parse_datetime
 from .web_auth import WebAuthManager
@@ -294,20 +295,20 @@ class WebOperationService:
         job = self.core.get_job(job_id)
         if job.artifacts.get("user_deleted"):
             raise JobStateError("任务不存在")
-        timeline = [
-            {
+        timeline = []
+        for event in self.core.database.list_job_timeline(job_id):
+            event_job = present_job(
+                job.model_copy(update={"status": event.status, "result": event.result}),
+                analysis_mode=self.analysis_mode,
+            )
+            timeline.append({
                 "id": event.id,
                 "status": event.status.value,
-                "state_label": present_job(
-                    job.model_copy(update={"status": event.status, "result": event.result}),
-                    analysis_mode=self.analysis_mode,
-                )["state_label"],
-                "result": event.result,
+                "state_label": event_job["state_label"],
+                "result": event_job["result"],
                 "created_at": beijing_iso(event.created_at),
                 "created_display": format_beijing(event.created_at),
-            }
-            for event in self.core.database.list_job_timeline(job_id)
-        ]
+            })
         children = []
         for child_id in job.result.get("child_job_ids") or []:
             try:
@@ -762,6 +763,7 @@ class WebOperationService:
             {
                 "web": {
                     "version": WEB_VERSION,
+                    "build": LOADED_BUILD,
                     "running": True,
                     "bind": f"{self.core.config.web.host}:{self.core.config.web.port}",
                 },
@@ -778,6 +780,7 @@ class WebOperationService:
                         format_beijing(heartbeat_at) if heartbeat_at else "尚无心跳"
                     ),
                     "worker_id": (heartbeat or {}).get("worker_id"),
+                    "build": (heartbeat or {}).get("build"),
                     "running_job_id": (heartbeat or {}).get("running_job_id"),
                     "queue_length": counts["queued"],
                     "reload_requested_at": self.core.database.worker_reload_requested_at(),

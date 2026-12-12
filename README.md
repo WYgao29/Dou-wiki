@@ -65,12 +65,14 @@ The MCP server and worker run on your Mac. Only text (transcript, OCR, page text
 ### Requirements
 
 - macOS, Apple Silicon for Qwen3-ASR (the `mlx` / `qwen3` extras)
-- Python 3.12–3.13, [`uv`](https://github.com/astral-sh/uv), `ffmpeg`
+- Python 3.12–3.13, [`uv`](https://github.com/astral-sh/uv), `ffmpeg`, and `yt-dlp`
 - Obsidian (recommended for reading the Vault)
 
 ### Install (development)
 
 The project is now **抖库 Dou-wiki**. The Python package, `douyin-wiki` / `douyin-wiki-mcp` commands, MCP server name, configuration paths and environment variables keep their existing identifiers. The explicit clone directory below preserves the existing setup commands.
+
+With Homebrew, install the media tools with `brew install ffmpeg yt-dlp` and check the downloader with `yt-dlp --version`.
 
 ```bash
 git clone https://github.com/WYgao29/Dou-wiki.git douyin-wiki
@@ -98,8 +100,9 @@ Optional embeddings: `hf download BAAI/bge-small-zh-v1.5`. Set `HF_ENDPOINT` if 
 ```bash
 uv run --no-sync douyin-wiki auth douyin              # sign in once in the dedicated browser profile
 uv run --no-sync douyin-wiki worker run --forever     # or: douyin-wiki service install
-uv run --no-sync douyin-wiki web open                 # optional local Web UI
 ```
+
+For the optional local Web UI, run `uv run --no-sync douyin-wiki web run` in a separate terminal and leave it running. Then run `uv run --no-sync douyin-wiki web open` to open it in your browser.
 
 ### Default locations
 
@@ -110,19 +113,41 @@ uv run --no-sync douyin-wiki web open                 # optional local Web UI
 | State DB | `<Vault>/.douyin-wiki/state.sqlite3` |
 | Browser profile | `~/Library/Application Support/douyin-wiki/browser-profile/` |
 
+### Annotating source pages in Obsidian
+
+Write notes below the page properties and before `<!-- douyin-wiki:generated:start … -->`,
+or after `<!-- douyin-wiki:generated:end -->`. Toggling a favorite only changes properties.
+The first full update of a legacy page matches the previously generated body and keeps surrounding notes.
+For an unversioned import with no identifiable generated text, the entire original body stays below
+the new analysis under `原有正文`.
+If the body has conflicting edits, the update stops and reports paths to the original and proposed files.
+Compare the two, move your notes outside the generated region, restore the original generated text
+and markers, then retry. Restarting the service recovers interrupted writes.
+
+### Builds and upgrades
+
 <details>
 <summary><b>Production install (wheel in a separate runtime, mirror-friendly)</b></summary>
 
-Production runs from a built wheel installed into a runtime outside the repo; the worker, maintenance, Web UI and MCP should all share it. To install through a mirror while keeping locked versions and hashes:
+Run `uv build` to create the source archive and wheel. Each contains a `douyin_wiki/_build.json`
+manifest with the Git commit, working tree status and SHA-256 hashes of the runtime files.
+Install the wheel into a separate runtime shared by the worker, maintenance, Web UI and MCP.
+The commands below use a mirror and preserve the locked versions and hashes.
 
 ```bash
+uv build --out-dir /absolute/path/douyin-build
 uv export --locked --no-dev --extra asr --extra ocr --extra embeddings --no-emit-project --output-file /absolute/path/douyin-requirements.txt
 uv venv /absolute/path/douyin-runtime
 uv pip install --python /absolute/path/douyin-runtime/bin/python --require-hashes --index-url https://pypi.tuna.tsinghua.edu.cn/simple -r /absolute/path/douyin-requirements.txt
-uv pip install --python /absolute/path/douyin-runtime/bin/python --no-deps /absolute/path/douyin_wiki.whl
+uv pip install --python /absolute/path/douyin-runtime/bin/python --no-deps /absolute/path/douyin-build/douyin_wiki-*.whl
 ```
 
 Install the Playwright browser separately with `python -m playwright install chromium` (`PLAYWRIGHT_DOWNLOAD_HOST` for a custom source). See [`docs/agents/quickstart.md`](docs/agents/quickstart.md).
+
+After an upgrade, restart the Web UI and worker and reconnect MCP. Compare the Web and worker
+build IDs in System Settings with `build.build_id` from the MCP `doctor` tool. A `-dirty` suffix
+indicates uncommitted changes at build time or modified files in the installed package.
+A worker that has not yet reported a build ID is shown as unknown.
 
 </details>
 

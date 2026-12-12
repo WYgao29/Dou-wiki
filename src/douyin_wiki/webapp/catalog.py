@@ -12,6 +12,7 @@ import yaml
 from ..database import Database
 from ..errors import EntryNotFoundError
 from ..models import InspirationInput, LibraryItem, SourceKind
+from ..source_document import generated_body, visible_body
 from ..tags import TagManager
 from ..time_utils import parse_datetime
 from ..vault import VaultWriter
@@ -75,10 +76,12 @@ def _inspirations(value: Any, body: str) -> list[InspirationInput]:
 class LibraryCatalog:
     """Read-only projection of visible source notes in a Vault."""
 
-    def __init__(self, vault_path: Path, database: Database) -> None:
+    def __init__(
+        self, vault_path: Path, database: Database, *, tags: TagManager | None = None
+    ) -> None:
         self.vault_path = vault_path.expanduser().resolve()
         self.database = database
-        self.tags = TagManager(database, VaultWriter(self.vault_path))
+        self.tags = tags or TagManager(database, VaultWriter(self.vault_path))
         self._items: dict[str, LibraryItem] = {}
         self._load_errors: list[dict[str, str]] = []
         self._fingerprint: tuple[tuple[str, int, int], ...] = ()
@@ -321,9 +324,10 @@ class LibraryCatalog:
             return None
         entry = db_entries.get(work_id)
         entry_id = entry.id if entry else f"dy-{work_id}"
+        generated = generated_body(body)
         title = str(frontmatter.get("title") or "").strip()
         if not title:
-            match = re.search(r"(?m)^#\s+(.+)$", body)
+            match = re.search(r"(?m)^#\s+(.+)$", generated)
             title = match.group(1).strip() if match else path.stem
         author = str(frontmatter.get("author") or "未知作者").strip()
         content_type = str(frontmatter.get("content_type") or "other")
@@ -352,11 +356,11 @@ class LibraryCatalog:
             author=author,
             cover_path=cover,
             cover_url=cover_url,
-            summary=_plain(_section(body, "一句话").split("\n\n", 1)[0])
+            summary=_plain(_section(generated, "一句话").split("\n\n", 1)[0])
             or (entry.summary if entry else ""),
             content_type=content_type,
             tags=tags,
-            inspirations=_inspirations(frontmatter.get("inspirations"), body),
+            inspirations=_inspirations(frontmatter.get("inspirations"), generated),
             published_at=parse_datetime(published),
             captured_at=parse_datetime(captured),
             status=str(frontmatter.get("status") or "已入库"),
@@ -367,7 +371,7 @@ class LibraryCatalog:
             source_path=str(path.relative_to(self.vault_path)),
             original_url=original_url,
             creator_id=str(frontmatter.get("creator_id") or "") or None,
-            body_markdown=body,
+            body_markdown=visible_body(body),
         )
 
     def safe_media_path(self, relative: str) -> Path | None:

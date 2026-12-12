@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import warnings
-from contextlib import suppress
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext, suppress
 from importlib.resources import files
 from pathlib import Path
+from sqlite3 import Connection
 from typing import Any
 
 from .adapters.creator import DouyinCreatorAdapter
@@ -31,6 +33,7 @@ from .errors import (
     JobLeaseLostError,
     JobStateError,
 )
+from .file_publication import PublicationKind
 from .models import (
     AuthCheckResult,
     CaptureOptions,
@@ -43,7 +46,12 @@ from .models import (
     JobStatus,
     ReminderCandidate,
 )
-from .operation import error_blocks_retry
+from .operation import (
+    AUTH_RESULT_KEYS,
+    auth_retry_guidance,
+    error_blocks_retry,
+    normalize_auth_retry,
+)
 from .search import KnowledgeIndexer, KnowledgeSearch
 from .service_analysis import AnalysisMixin
 from .service_capture import CaptureMixin
@@ -54,8 +62,6 @@ from .service_topic_trash import TopicTrashMixin
 from .service_trash import TrashMixin
 from .tags import TagManager
 from .vault import VaultWriter
-
-_AUTH_RESULT_KEYS = frozenset({"reason", "auth_scope", "next_command", "retry_command"})
 
 
 class DouyinWikiService(
@@ -87,7 +93,10 @@ class DouyinWikiService(
     ) -> None:
         self.config = config
         self.database = Database(config.database_path)
-        self.vault = VaultWriter(config.vault_path)
+        self.vault = VaultWriter(
+            config.vault_path, publication_committed=self._file_publication_committed,
+            previous_source=self._previous_source,
+        )
         self.tags = TagManager(self.database, self.vault)
         self.capture_sharing = CaptureSharing(self)
         self.daily_reports = CreatorDailyReports(self)
@@ -118,12 +127,38 @@ class DouyinWikiService(
         script = Path(str(files("douyin_wiki").joinpath("resources/vision_ocr.swift")))
         self.ocr = ocr or SelectedOCR(config.media, script)
         self.embeddings = embeddings or EmbeddingService(config.embeddings)
-        self.indexer = KnowledgeIndexer(self.database, self.embeddings)
+        self.indexer = KnowledgeIndexer(
+            self.database, self.embeddings,
+            entry_operations_locked=self.vault.entry_operations_locked,
+        )
         self.searcher = KnowledgeSearch(self.database, self.embeddings)
         self.reminders = reminders or MacOSReminderAdapter()
         self.auth_guidance_launcher = auth_guidance_launcher or NoopAuthGuidanceLauncher()
         self.download_semaphore = asyncio.Semaphore(config.worker.download_concurrency)
         self.media_semaphore = asyncio.Semaphore(config.worker.media_concurrency)
+
+    def _previous_source(self, entry_id: str) -> tuple[EntryRecord, dict[str, Any]]:
+        # A separate connection sees the last committed version during publication.
+        return self.database.get_entry(entry_id), self.database.get_entry_data(entry_id)
+
+    def _file_publication_committed(self, kind: PublicationKind, record_id: str) -> bool:
+        if kind == "entry":
+            return self.database.get_index_metadata("entry_publication_id") == record_id
+        if kind == "topic_note":
+            try:
+                self.database.get_topic_artifact(record_id)
+            except KeyError:
+                return False
+            return True
+        try:
+            job = self.database.get_job(record_id)
+        except JobStateError:
+            return False
+        return (
+            job.kind == "media_restore"
+            and job.status == JobStatus.COMPLETED
+            and job.result.get("media_restored") is True
+        )
 
     def initialize(self, *, initialize_git: bool = True) -> None:
         # Reject unsupported state before any Vault files or Git history are changed.
@@ -303,20 +338,23 @@ class DouyinWikiService(
                 issue.model_dump(mode="json")
                 for issue in self.database.get_review_issues(job_id, open_only=True)
             ]
+        normalize_auth_retry(job.result, job.id, job.status)
         return job
 
     def list_jobs(self, status: JobStatus | None = None, limit: int = 50) -> list[JobRecord]:
         jobs = self.database.list_jobs(status, limit)
         for index, job in enumerate(jobs):
             if job.artifacts.get("shared_capture_job_id"):
-                jobs[index] = self.capture_sharing.refresh(job.id)
+                job = self.capture_sharing.refresh(job.id)
             self._apply_live_creator_selection(job)
             if job.kind == "favorites_import":
-                jobs[index] = self.favorites.refresh(job.id)
+                job = self.favorites.refresh(job.id)
             elif job.kind == "collection_import":
-                jobs[index] = self.collections.refresh(job.id)
+                job = self.collections.refresh(job.id)
             elif job.kind == "creator_daily_report":
                 self.daily_reports.refresh_delivery_path(job.result)
+            normalize_auth_retry(job.result, job.id, job.status)
+            jobs[index] = job
         return jobs
 
     def _apply_live_creator_selection(self, job: JobRecord) -> None:
@@ -342,10 +380,13 @@ class DouyinWikiService(
         for event in events:
             if event.acknowledged_at is None and event.superseded_at is None:
                 self.daily_reports.refresh_delivery_path(event.result)
+            normalize_auth_retry(event.result, event.job_id, event.status)
         return events
 
     def acknowledge_job_event(self, event_id: int) -> JobEvent:
-        return self.database.acknowledge_job_event(event_id)
+        event = self.database.acknowledge_job_event(event_id)
+        normalize_auth_retry(event.result, event.job_id, event.status)
+        return event
 
     def retry_job(self, job_id: str) -> JobRecord:
         """Retry a failed job or explicitly reprocess a legacy review job."""
@@ -360,11 +401,14 @@ class DouyinWikiService(
             job.artifacts.get("creator_action") == "daily_report"
             and job.status == JobStatus.NEEDS_AUTH
         ):
-            return self.daily_reports.retry_partial(job)
+            updated = self.daily_reports.retry_partial(job)
+            normalize_auth_retry(updated.result, updated.id, updated.status)
+            return updated
         if job.kind == "media_restore":
             updated = self.database.requeue_job_deduplicated(job_id, match_artifact="entry_id")
             if updated.id == job_id and updated.artifacts.get("user_dismissed"):
-                return self.database.update_job(job_id, remove_artifacts={"user_dismissed"})
+                updated = self.database.update_job(job_id, remove_artifacts={"user_dismissed"})
+            normalize_auth_retry(updated.result, updated.id, updated.status)
             return updated
         if job.status == JobStatus.NEEDS_REVIEW:
             archived = [
@@ -398,12 +442,15 @@ class DouyinWikiService(
             raise JobStateError("只有“失败”“需要登录授权”或历史“需要人工复核”的任务可以重试")
         # Sticky analysis_candidate would skip the next model call and replay a
         # previously failed candidate forever — clear it on ordinary retries.
-        result = None
+        remove_result_keys = set()
+        if job.status == JobStatus.NEEDS_AUTH:
+            remove_result_keys.update(AUTH_RESULT_KEYS)
         if job.artifacts.get("shared_capture_job_id"):
-            result = {
-                key: value for key, value in job.result.items()
-                if key not in {"shared_capture_job_id", "shared_job_status"}
-            }
+            remove_result_keys.update({"shared_capture_job_id", "shared_job_status"})
+        result = (
+            {key: value for key, value in job.result.items() if key not in remove_result_keys}
+            if remove_result_keys else None
+        )
         updated = self.database.requeue_job(
             job_id,
             remove_artifacts={
@@ -506,7 +553,11 @@ class DouyinWikiService(
     def _daily_report_result_to_retain(self, job: JobRecord) -> dict[str, Any]:
         # A failed daily rescan keeps the period's dispatched children and summary.
         if job.kind == "creator_import" and job.artifacts.get("creator_action") == "daily_report":
-            return dict(self.database.get_job(job.id).result)
+            return {
+                key: value
+                for key, value in self.database.get_job(job.id).result.items()
+                if key not in AUTH_RESULT_KEYS
+            }
         return {}
 
     async def process_claimed_job(self, job: JobRecord) -> JobRecord:
@@ -553,7 +604,7 @@ class DouyinWikiService(
                     "reason": exc.code,
                     "auth_scope": auth_scope,
                     "next_command": next_command,
-                    "retry_command": f"douyin-wiki jobs retry {job.id}",
+                    **auth_retry_guidance(job.id),
                     "details": exc.details,
                 },
                 unlock=True,
@@ -571,11 +622,7 @@ class DouyinWikiService(
                 error_code=exc.code,
                 error_message=str(exc),
                 result={
-                    **{
-                        key: value
-                        for key, value in self._daily_report_result_to_retain(job).items()
-                        if key not in _AUTH_RESULT_KEYS
-                    },
+                    **self._daily_report_result_to_retain(job),
                     "details": exc.details,
                 },
                 unlock=True,
@@ -636,19 +683,16 @@ class DouyinWikiService(
         log_summary: str,
         commit_message: str | None,
     ) -> list[Path]:
-        entries = [item for item in self.database.list_entries() if item.id != entry.id]
-        entries.append(entry)
         with self.vault.locked():
-            written = self.vault.write_entry(entry, data)
-            index = self.vault.rebuild_index(entries)
-            changed = [*written.changed_paths, index]
+            if action == "favorite":
+                changed = self.vault.write_favorite(entry, data)
+            else:
+                entries = [item for item in self.database.list_entries() if item.id != entry.id]
+                entries.append(entry)
+                written = self.vault.write_entry(entry, data)
+                changed = [*written.changed_paths, self.vault.rebuild_index(entries)]
             if not data.get("creator", {}).get("folder_path"):
-                log = self.vault.append_log(
-                    action,
-                    entry.title,
-                    log_summary,
-                    [*written.changed_paths, index],
-                )
+                log = self.vault.append_log(action, entry.title, log_summary, changed)
                 changed.append(log)
             if commit_message is not None:
                 self.commit_vault(changed, commit_message)
@@ -693,6 +737,8 @@ class DouyinWikiService(
         log_summary: str,
         commit_message: str,
         require_existing: bool = False,
+        place_media: AbstractContextManager[None] | None = None,
+        finalize_job: Callable[[Connection], None] | None = None,
     ) -> EntryRecord:
         """Persist an entry while the caller already owns the operation lock."""
         if require_existing:
@@ -717,9 +763,11 @@ class DouyinWikiService(
                 or []
             )
 
-        with self.vault.reversible_writes():
+        with (place_media or nullcontext()), self.vault.entry_publication() as publication_id:
             persisted = self.database.persist_entry_bundle(
-                entry, data, chunks, relations, reminders, publish_documents=publish
+                entry, data, chunks, relations, reminders,
+                publish_documents=publish, finalize_job=finalize_job,
+                publication_id=publication_id,
             )
         self.commit_vault(changed, commit_message)
         return persisted

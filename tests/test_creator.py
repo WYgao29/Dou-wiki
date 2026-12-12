@@ -9,13 +9,16 @@ import pytest
 from douyin_wiki.adapters.creator import _collect_post_payload, creator_id_for
 from douyin_wiki.adapters.embeddings import EmbeddingService
 from douyin_wiki.adapters.share import ResolvedShare, extract_creator_sec_uid
+from douyin_wiki.errors import JobStateError
 from douyin_wiki.models import (
+    CaptureOptions,
     CreatorInventoryResult,
     CreatorInventoryWork,
     CreatorProfile,
     CreatorWorkDecision,
     GatewayContext,
     JobStatus,
+    RetentionPolicy,
     SourceKind,
 )
 from douyin_wiki.service import DouyinWikiService
@@ -451,6 +454,80 @@ async def test_empty_partial_inventory_does_not_claim_no_new_works(creator_servi
     assert service.confirm_creator_import(job.id, accept_partial=True).status == JobStatus.COMPLETED
 
 
+async def test_retry_manual_import_after_document_failure_has_one_parent(
+    creator_service, monkeypatch,
+):
+    service, adapter, _ = creator_service
+    inventory = service.capture_douyin_creator(adapter.inventory_result.profile.canonical_url)
+    ready = await service.process_claimed_job(service.database.claim_next_job())
+    creator_id = ready.result["creator_id"]
+    work_id = adapter.inventory_result.works[0].work_id
+    service.set_creator_work_selection(inventory.id, CreatorWorkDecision.SKIPPED)
+    service.confirm_creator_import(inventory.id)
+    directory = service.config.vault_path / service.database.get_creator(creator_id).folder_path
+    original = {path: path.read_bytes() for path in directory.rglob("*.md")}
+    before = {job.id for job in service.database.list_jobs()}
+    write = service.vault.write_creator
+
+    def fail_after_write(*args, **kwargs):
+        write(*args, **kwargs)
+        raise OSError("博主文档写入中断")
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(service.vault, "write_creator", fail_after_write)
+        with pytest.raises(OSError, match="博主文档写入中断"):
+            service.import_creator_works(creator_id, [work_id])
+    after_failure = {path: path.read_bytes() for path in directory.rglob("*.md")}
+    retried = service.import_creator_works(creator_id, [work_id])
+    new_jobs = [job for job in service.database.list_jobs() if job.id not in before]
+    assert [job.id for job in new_jobs if job.kind == "creator_import"] == [retried.id]
+    [child] = [job for job in new_jobs if job.kind == "capture"]
+    assert retried.result["child_job_ids"] == [child.id]
+    assert child.artifacts["creator_context"]["parent_job_id"] == retried.id
+    assert after_failure == original
+    _, works = service.vault.load_creators()[0]
+    assert next(work for work in works if work.work_id == work_id).last_job_id == child.id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conflicting_job", [False, True])
+async def test_manual_creator_import_failure_leaves_no_parent_or_selection(
+    creator_service, conflicting_job,
+) -> None:
+    service, adapter, _ = creator_service
+    inventory = service.capture_douyin_creator(adapter.inventory_result.profile.canonical_url)
+    ready = await service.process_claimed_job(service.database.claim_next_job())
+    creator_id = ready.result["creator_id"]
+    work_ids = [work.work_id for work in adapter.inventory_result.works]
+    service.set_creator_work_selection(inventory.id, CreatorWorkDecision.SKIPPED, work_ids=work_ids)
+    service.confirm_creator_import(inventory.id)
+
+    selected_ids = [work_ids[0], "missing-work"]
+    expected_error = "creator work not found"
+    retention = RetentionPolicy.TEMPORARY
+    if conflicting_job:
+        retention = RetentionPolicy.KEEP
+        work = adapter.inventory_result.works[-1]
+        service.capture_douyin(work.canonical_url, options=CaptureOptions(retention=retention))
+        selected_ids = work_ids
+        expected_error = "已有不同处理选项的活动任务"
+    before = service.database.list_jobs()
+
+    with pytest.raises(JobStateError, match=expected_error):
+        service.import_creator_works(creator_id, selected_ids)
+
+    assert service.database.list_jobs() == before
+    assert {work.decision for work in service.database.list_creator_works(creator_id)} == {
+        CreatorWorkDecision.SKIPPED,
+    }
+    imported = service.import_creator_works(
+        creator_id, [*work_ids, work_ids[0]], retention=retention,
+    )
+    assert imported.status == JobStatus.MONITORING
+    assert imported.result["selection"]["total"] == len(work_ids)
+    assert len(imported.result["child_job_ids"]) == len(work_ids)
+
+
 @pytest.mark.asyncio
 async def test_direct_capture_of_known_creator_uses_creator_folder(creator_service) -> None:
     service, _, _ = creator_service
@@ -480,7 +557,6 @@ async def test_late_creator_selection_keeps_confirmed_child_jobs(
     creator_service, monkeypatch
 ) -> None:
     """A selection that overlaps confirmation must not erase the parent's child jobs."""
-    from douyin_wiki.errors import JobStateError
     from douyin_wiki.web_operation import WebOperationService
     from douyin_wiki.webapp.app import create_app
     from tests.support.web import local_client

@@ -74,6 +74,30 @@ def test_patch_preserves_unsubmitted_segments_and_raw_artifacts(service):
     assert updated.status == JobStatus.AWAITING_AGENT_ANALYSIS
 
 
+def test_cancellation_after_correction_keeps_the_cancel_event(service, monkeypatch):
+    job = make_gateway_job(service)
+    update = service.database.update_job
+
+    def cancel_after_commit(job_id, **kwargs):
+        updated = update(job_id, **kwargs)
+        service.cancel_job(job_id)
+        return updated
+
+    monkeypatch.setattr(service.database, "update_job", cancel_after_commit)
+    service.submit_transcript_correction(
+        job.id, [], producer="test-agent", gateway_protocol=2,
+        context_revision=context_revision(job),
+    )
+
+    assert service.database.get_job(job.id).status == JobStatus.CANCELLED
+    [event] = service.list_job_events()
+    assert event.status == JobStatus.CANCELLED
+    assert event.gateway_context == job.request.gateway_context
+    correction, cancellation = service.database.list_job_timeline(job.id)
+    assert correction.result["phase"] == "analysis"
+    assert correction.superseded_at and cancellation.id == event.id
+
+
 def test_empty_patch_completes_correction_and_legacy_empty_is_rejected(service):
     compact = make_gateway_job(service)
     legacy = make_gateway_job(service)

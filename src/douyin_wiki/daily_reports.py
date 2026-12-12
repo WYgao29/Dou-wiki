@@ -361,6 +361,7 @@ class CreatorDailyReports:
                        "daily_auto_retry": None},
             expected_statuses={job.status}, expected_updated_at=job.updated_at,
             remove_artifacts={"user_dismissed"},
+            result=self.service._daily_report_result_to_retain(job) if needs_auth else None,
             error_code="", error_message="", unlock=True,
         )
 

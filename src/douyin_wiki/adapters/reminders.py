@@ -11,7 +11,7 @@ function run(argv) {
   const title = argv[0];
   const dueAt = argv[1];
   const notes = argv[2];
-  const marker = argv[3];
+  const marker = '[' + argv[3] + ']';
   const app = Application('Reminders');
   app.includeStandardAdditions = true;
   const lists = app.lists();
@@ -19,7 +19,7 @@ function run(argv) {
   for (const list of lists) {
     for (const existing of list.reminders()) {
       const body = existing.body() || '';
-      if (body.includes(marker)) {
+      if (body.split(/\r\n|\r|\n/).some(line => line.trim() === marker)) {
         return JSON.stringify({id: existing.id(), name: existing.name(), existing: true});
       }
     }

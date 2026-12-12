@@ -26,6 +26,7 @@ from ..errors import (
     RegionRestrictedError,
     VideoUnavailableError,
 )
+from ..media_restore_work import download_child_fds
 from ..models import AuthCheckResult, OCRObservation, VideoMetadata
 from .image_download import ImageDownloadRejected, download_image_httpx
 from .image_note import _acquire_file_lock, _release_file_lock
@@ -513,13 +514,15 @@ def _merge_info(*parts: dict[str, Any]) -> dict[str, Any]:
 
 def _run(command: list[str], *, timeout: float = 3600) -> subprocess.CompletedProcess[str]:
     try:
-        process = subprocess.Popen(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-        )
+        with download_child_fds() as descriptors:
+            process = subprocess.Popen(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+                pass_fds=descriptors,
+            )
     except FileNotFoundError as exc:
         raise ExternalToolError(f"缺少外部工具：{command[0]}") from exc
     try:

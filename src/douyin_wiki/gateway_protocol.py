@@ -566,6 +566,8 @@ def compact_job_payload(job: JobRecord) -> dict[str, Any]:
         "shared_capture_job_id",
         "shared_job_status",
     }
+    if job.status == JobStatus.NEEDS_AUTH:
+        allowed.update({"next_command", "retry_tool", "retry_arguments"})
     result = {key: value for key, value in job.result.items() if key in allowed}
     if job.artifacts.get("creator_action") == "daily_report":
         result["report_date"] = job.artifacts["report_date"]

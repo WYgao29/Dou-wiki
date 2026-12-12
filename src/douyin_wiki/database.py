@@ -7,7 +7,7 @@ import time
 import unicodedata
 import uuid
 from collections.abc import Callable, Collection, Iterable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -45,6 +45,7 @@ from .models import (
     TopicArtifact,
     TopicSource,
 )
+from .runtime import LOADED_BUILD
 from .time_utils import iso_now, parse_datetime, utc_now
 
 STATE_SCHEMA_VERSION = 16
@@ -1251,6 +1252,7 @@ class Database:
         payload = {
             "worker_id": worker_id,
             "at": iso_now(),
+            "build": LOADED_BUILD,
             "running_job_id": running_job_id,
             "queue_length": queue_length,
         }
@@ -1319,7 +1321,7 @@ class Database:
         return bool(changed)
 
     def recover_expired_jobs(self, now: datetime | None = None) -> int:
-        """Requeue only abandoned in-flight jobs whose worker lease has expired."""
+        """Recover abandoned work and deliver cancellations left by expired workers."""
         timestamp = (now or datetime.now(UTC)).isoformat()
         recoverable = (
             JobStatus.QUEUED.value,
@@ -1333,22 +1335,26 @@ class Database:
         )
         placeholders = ",".join("?" for _ in recoverable)
         with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             cancelled = conn.execute(
-                f"""UPDATE jobs
-                    SET status=?, locked_at=NULL, lock_owner=NULL, lease_expires_at=NULL,
-                        error_message=?, updated_at=?
+                f"""SELECT * FROM jobs
                     WHERE status IN ({placeholders})
-                      AND locked_at IS NOT NULL
-                      AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
-                      AND json_extract(artifacts_json, '$.cancel_requested') = 1""",
-                (
-                    JobStatus.CANCELLED.value,
-                    "已取消",
-                    iso_now(),
-                    *recoverable,
-                    timestamp,
-                ),
-            )
+                      AND json_extract(artifacts_json, '$.cancel_requested') = 1
+                      AND (
+                        (locked_at IS NOT NULL
+                         AND (lease_expires_at IS NULL OR lease_expires_at <= ?))
+                        OR (kind='creator_import' AND status=? AND locked_at IS NULL)
+                      )""",
+                (*recoverable, timestamp, JobStatus.DISPATCHING.value),
+            ).fetchall()
+            for row in cancelled:
+                job = self._job_from_row(row)
+                conn.execute(
+                    """UPDATE jobs SET status=?, locked_at=NULL, lock_owner=NULL,
+                           lease_expires_at=NULL, error_message=?, updated_at=? WHERE id=?""",
+                    (JobStatus.CANCELLED.value, "已取消", iso_now(), job.id),
+                )
+                self._emit_job_event_conn(conn, job, JobStatus.CANCELLED, job.result)
             result = conn.execute(
                 f"""UPDATE jobs
                     SET status=?, locked_at=NULL, lock_owner=NULL, lease_expires_at=NULL,
@@ -1362,18 +1368,13 @@ class Database:
             # Older confirmations committed dispatching without a Worker lease.
             # Their linked children can be reused by a fresh atomic confirmation.
             dispatches = conn.execute(
-                """UPDATE jobs SET status=CASE
-                       WHEN json_extract(artifacts_json, '$.cancel_requested')=1 THEN ?
-                       ELSE ? END, updated_at=?
-                   WHERE kind='creator_import' AND status=? AND locked_at IS NULL""",
-                (
-                    JobStatus.CANCELLED.value,
-                    JobStatus.NEEDS_SELECTION.value,
-                    iso_now(),
-                    JobStatus.DISPATCHING.value,
-                ),
-            )
-        return cancelled.rowcount + result.rowcount + dispatches.rowcount
+                """SELECT id FROM jobs WHERE kind='creator_import'
+                   AND status=? AND locked_at IS NULL""",
+                (JobStatus.DISPATCHING.value,),
+            ).fetchall()
+            for row in dispatches:
+                self.update_job(row["id"], status=JobStatus.NEEDS_SELECTION, connection=conn)
+        return len(cancelled) + result.rowcount + len(dispatches)
 
     def unlock_all_jobs(self) -> int:
         """Compatibility escape hatch. Runtime recovery must use recover_expired_jobs()."""
@@ -1400,11 +1401,16 @@ class Database:
         expected_child_updates: dict[str, str] | None = None,
         expected_updated_at: datetime | None = None,
         expected_statuses: set[JobStatus] | None = None,
+        emit_event: bool = False,
+        connection: sqlite3.Connection | None = None,
     ) -> JobRecord:
+        """Update and notify within a write transaction, using the caller's if supplied."""
         active_claim = _ACTIVE_CLAIM.get()
         expected_owner = active_claim[1] if active_claim and active_claim[0] == job_id else None
-        with self.connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        transaction = self.connect() if connection is None else nullcontext(connection)
+        with transaction as conn:
+            if connection is None:
+                conn.execute("BEGIN IMMEDIATE")
             current_row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
             if current_row is None:
                 raise JobStateError(f"job not found: {job_id}")
@@ -1475,7 +1481,7 @@ class Database:
                 conn.execute("DELETE FROM review_issues WHERE job_id=?", (job_id,))
             if (
                 status is not None
-                and status != current.status
+                and (status != current.status or emit_event)
                 and current.request.gateway_context is not None
                 and status
                 in {
@@ -2058,8 +2064,10 @@ class Database:
                     conn.execute("INSERT OR IGNORE INTO creator_daily_index_pending VALUES (1)")
         return persisted, result
 
-    def list_creator_works(self, creator_id: str) -> list[CreatorWorkRecord]:
-        with self.connect() as conn:
+    def list_creator_works(
+        self, creator_id: str, *, connection: sqlite3.Connection | None = None,
+    ) -> list[CreatorWorkRecord]:
+        with self.connect() if connection is None else nullcontext(connection) as conn:
             rows = conn.execute(
                 """SELECT * FROM creator_works WHERE creator_id=?
                    ORDER BY is_pinned DESC, published_at DESC, first_seen_at DESC""",
@@ -2254,25 +2262,60 @@ class Database:
 
     def create_creator_run_items(self, job_id: str, creator_id: str, work_ids: list[str]) -> None:
         with self.connect() as conn:
-            conn.execute("DELETE FROM creator_run_items WHERE job_id=?", (job_id,))
-            for ordinal, work_id in enumerate(work_ids, start=1):
-                exists = conn.execute(
-                    """SELECT 1 FROM creator_works
-                       WHERE creator_id=? AND work_id=?""",
-                    (creator_id, work_id),
-                ).fetchone()
-                if exists is None:
-                    raise JobStateError(f"creator work not found: {creator_id}/{work_id}")
-                conn.execute(
-                    """INSERT INTO creator_run_items
-                       (job_id, creator_id, work_id, ordinal, is_new)
-                       VALUES (?, ?, ?, ?, 0)""",
-                    (job_id, creator_id, work_id, ordinal),
-                )
+            self._replace_creator_run_items_conn(conn, job_id, creator_id, work_ids)
+
+    @staticmethod
+    def _replace_creator_run_items_conn(
+        conn: sqlite3.Connection, job_id: str, creator_id: str, work_ids: list[str],
+    ) -> None:
+        conn.execute("DELETE FROM creator_run_items WHERE job_id=?", (job_id,))
+        for ordinal, work_id in enumerate(work_ids, start=1):
+            inserted = conn.execute(
+                """INSERT INTO creator_run_items (job_id, creator_id, work_id, ordinal, is_new)
+                   SELECT ?, creator_id, work_id, ?, 0 FROM creator_works
+                   WHERE creator_id=? AND work_id=?""",
+                (job_id, ordinal, creator_id, work_id),
+            ).rowcount
+            if not inserted:
+                raise JobStateError(f"creator work not found: {creator_id}/{work_id}")
+
+    def create_manual_creator_import(
+        self, request: CaptureRequest, creator_id: str, work_ids: list[str],
+        *, publish_documents: Callable[[list[CreatorWorkRecord]], None] | None = None,
+    ) -> JobRecord:
+        """Commit the manual selection, parent, and dispatched children together."""
+        unique_work_ids = list(dict.fromkeys(work_ids))
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            job_id = self._insert_job_conn(
+                conn, request, kind="creator_import",
+                artifacts={
+                    "creator_action": "manual-import",
+                    "creator_id": creator_id,
+                    "inventory_partial": False,
+                },
+                status=JobStatus.NEEDS_SELECTION,
+                progress=0.5,
+            )
+            self._replace_creator_run_items_conn(conn, job_id, creator_id, unique_work_ids)
+            conn.execute(
+                """UPDATE creator_works SET decision=?
+                   WHERE creator_id=? AND decision<>?
+                   AND work_id IN (SELECT work_id FROM creator_run_items WHERE job_id=?)""",
+                (
+                    CreatorWorkDecision.SELECTED.value, creator_id,
+                    CreatorWorkDecision.IMPORTED.value, job_id,
+                ),
+            )
+            job = self.dispatch_creator_import(job_id, connection=conn)
+            if publish_documents is not None:
+                publish_documents(self.list_creator_works(creator_id, connection=conn))
+            return job
 
     def dispatch_creator_import(
         self, job_id: str, *, accept_partial: bool = False,
         deleted_work_ids: set[str] | None = None,
+        connection: sqlite3.Connection | None = None,
     ) -> JobRecord:
         """Publish the complete child set and its parent in one transaction."""
         from .batch_capture import active_capture_jobs
@@ -2283,8 +2326,10 @@ class Database:
             JobStatus.COMPLETED,
             JobStatus.COMPLETED_WITH_WARNINGS,
         }
-        with self.connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        transaction = self.connect() if connection is None else nullcontext(connection)
+        with transaction as conn:
+            if connection is None:
+                conn.execute("BEGIN IMMEDIATE")
             self.assert_job_claim(conn, job_id)
             parent_row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
             if parent_row is None:
@@ -2435,7 +2480,9 @@ class Database:
             )
             if not child_ids:
                 self._emit_job_event_conn(conn, parent, finished, result)
-        return self.get_job(job_id)
+            return self._job_from_row(
+                conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            )
 
     def creator_inventory_summary(self, job_id: str) -> dict[str, int]:
         with self.connect() as conn:
@@ -2800,6 +2847,7 @@ class Database:
         data: dict[str, Any],
         *,
         publish_documents: Callable[[], None] | None = None,
+        publication_id: str | None = None,
     ) -> EntryRecord:
         """Update metadata without rebuilding the existing search and reminder projections."""
         with self.connect() as conn:
@@ -2812,6 +2860,8 @@ class Database:
                 self._remember_tags_conn(conn, entry.tags, entry.created_at.isoformat())
             if publish_documents is not None:
                 publish_documents()
+            if publication_id is not None:
+                self._set_index_metadata_conn(conn, "entry_publication_id", publication_id)
             row = conn.execute("SELECT * FROM entries WHERE id=?", (entry.id,)).fetchone()
             persisted = self._entry_from_row(row)
         return persisted
@@ -2908,6 +2958,8 @@ class Database:
         reminders: list[ReminderCandidate],
         *,
         publish_documents: Callable[[], None] | None = None,
+        finalize_job: Callable[[sqlite3.Connection], None] | None = None,
+        publication_id: str | None = None,
     ) -> EntryRecord:
         """Atomically replace one entry and every rebuildable SQLite projection."""
         with self.connect() as conn:
@@ -2919,6 +2971,10 @@ class Database:
             self._persist_entry_bundle_conn(conn, entry, data, chunks, relations, reminders)
             if publish_documents is not None:
                 publish_documents()
+            if finalize_job is not None:
+                finalize_job(conn)
+            if publication_id is not None:
+                self._set_index_metadata_conn(conn, "entry_publication_id", publication_id)
             # Read and decode the response before commit: a response failure must
             # not make the caller restore files after SQLite has already committed.
             row = conn.execute("SELECT * FROM entries WHERE id=?", (entry.id,)).fetchone()
@@ -3780,10 +3836,26 @@ class Database:
             ).fetchall()
         return [row["entry_id"] for row in rows]
 
-    def save_topic_artifact(self, artifact: TopicArtifact) -> TopicArtifact:
+    def save_topic_artifact(
+        self,
+        artifact: TopicArtifact,
+        *,
+        publish_documents: Callable[
+            [list[TopicArtifact]], list[TopicArtifact] | None
+        ] | None = None,
+    ) -> TopicArtifact:
+        """Save a note and any handwritten edits returned by its publisher in one transaction."""
         with self.connect() as conn:
             self._save_topic_artifact_conn(conn, artifact)
-        return self.get_topic_artifact(artifact.id)
+            row = conn.execute(
+                "SELECT * FROM topic_artifacts WHERE id=?", (artifact.id,)
+            ).fetchone()
+            persisted = self._topic_artifact_from_row(row)
+            if publish_documents is not None:
+                edits = publish_documents(self._list_topic_artifacts_conn(conn, persisted.topic_id))
+                for edited in edits or ():
+                    self._save_topic_artifact_conn(conn, edited)
+        return persisted
 
     @staticmethod
     def _save_topic_artifact_conn(conn: sqlite3.Connection, artifact: TopicArtifact) -> None:
@@ -3877,11 +3949,16 @@ class Database:
     def list_topic_artifacts(self, topic_id: str) -> list[TopicArtifact]:
         self.get_topic(topic_id)
         with self.connect() as conn:
-            rows = conn.execute(
-                """SELECT * FROM topic_artifacts WHERE topic_id=?
-                   ORDER BY created_at DESC""",
-                (topic_id,),
-            ).fetchall()
+            return self._list_topic_artifacts_conn(conn, topic_id)
+
+    def _list_topic_artifacts_conn(
+        self, conn: sqlite3.Connection, topic_id: str
+    ) -> list[TopicArtifact]:
+        rows = conn.execute(
+            """SELECT * FROM topic_artifacts WHERE topic_id=?
+               ORDER BY created_at DESC""",
+            (topic_id,),
+        ).fetchall()
         return [self._topic_artifact_from_row(row) for row in rows]
 
 
@@ -3903,11 +3980,18 @@ class Database:
                 (iso_now(), entry_id),
             )
 
-    def mark_stale_claims(self, now: datetime | None = None) -> tuple[int, list[str]]:
+    def mark_stale_claims(
+        self,
+        now: datetime | None = None,
+        *,
+        publish_entry: Callable[[EntryRecord, dict[str, Any]], None] | None = None,
+        publication_id: str | None = None,
+    ) -> tuple[int, list[str]]:
         current = now or utc_now()
         changed = 0
         entry_ids: list[str] = []
         with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             rows = conn.execute("SELECT id, data_json FROM entries").fetchall()
             for row in rows:
                 data = json.loads(row["data_json"])
@@ -3945,6 +4029,13 @@ class Database:
                         "UPDATE entries SET data_json=?, updated_at=? WHERE id=?",
                         (json.dumps(data, ensure_ascii=False), iso_now(), row["id"]),
                     )
+                    if publish_entry is not None:
+                        updated = conn.execute(
+                            "SELECT * FROM entries WHERE id=?", (row["id"],)
+                        ).fetchone()
+                        publish_entry(self._entry_from_row(updated), data)
+            if publication_id is not None and entry_ids:
+                self._set_index_metadata_conn(conn, "entry_publication_id", publication_id)
         return changed, entry_ids
 
     def record_maintenance(self, kind: str, report: dict[str, Any]) -> str:

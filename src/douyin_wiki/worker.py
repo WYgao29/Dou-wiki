@@ -6,6 +6,7 @@ import uuid
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
+from time import monotonic
 from zoneinfo import ZoneInfo
 
 from .errors import JobLeaseLostError
@@ -25,6 +26,7 @@ class Worker:
         self.worker_id = f"worker-{uuid.uuid4().hex}"
         self.loaded_signature = loaded_signature
         self.signature_provider = signature_provider
+        self.next_download_cleanup = 0.0
         self.max_parallel_jobs = max(
             2,
             service.config.worker.download_concurrency
@@ -50,8 +52,15 @@ class Worker:
         except Exception as exc:
             sys.stderr.write(f"博主日报更新失败，后台将重试。{type(exc).__name__}: {exc}\n")
 
+    def _recover_jobs(self, *, startup: bool = False) -> None:
+        recovered = self.service.database.recover_expired_jobs()
+        now = monotonic()
+        if recovered or startup or now >= self.next_download_cleanup:
+            self.service.cleanup_stopped_media_restore_attempts()
+            self.next_download_cleanup = now + self.service.config.worker.heartbeat_seconds
+
     async def run_once(self):
-        self.service.database.recover_expired_jobs()
+        self._recover_jobs()
         self.service.refresh_batch_parents()
         await self._check_daily_reports()
         self._heartbeat()
@@ -67,7 +76,7 @@ class Worker:
         return outcome
 
     async def run_forever(self) -> None:
-        self.service.database.recover_expired_jobs()
+        self._recover_jobs(startup=True)
         self.service.refresh_batch_parents()
         try:
             self.run_due_maintenance()
@@ -98,7 +107,7 @@ class Worker:
                 else:
                     sys.stderr.write("抖库代码已更新，Worker 正在退出并由 LaunchAgent 重启。\n")
                 return
-            self.service.database.recover_expired_jobs()
+            self._recover_jobs()
             self.service.refresh_batch_parents()
             await self._check_daily_reports()
             self._heartbeat()

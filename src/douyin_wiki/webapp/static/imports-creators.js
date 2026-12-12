@@ -153,8 +153,7 @@
       polling ? "正在清点，大约每 2.5 秒自动刷新。" : "",
     ].filter(Boolean).join(" ");
     D.$("creator-partial-row").hidden = !current.partial || status !== "needs_selection";
-    const selected = Number(summary.selected || 0);
-    D.$("creator-selected-count").textContent = `已选 ${selected} / 共 ${Number(summary.total || 0)}`;
+    D.$("creator-selected-count").textContent = `已选 ${selectedCount} / 共 ${Number(summary.total || 0)}`;
     const canSelect = status === "needs_selection" && !selectionBusy;
     for (const item of current.items || []) {
       const row = D.node("label", null, "work-row row--check");
@@ -189,7 +188,11 @@
       root.append(D.node("p", polling ? "清点还没写出作品，请稍等自动刷新。" : "当前筛选下没有作品。"));
     }
     D.$("creator-page").textContent = `第 ${current.page || page} 页`;
-    D.$("creator-confirm").disabled = !canSelect || !selected || (current.partial && !D.$("creator-partial").checked);
+    const pendingCount = Number(summary.pending || 0);
+    const needsPartialConsent = current.partial && !D.$("creator-partial").checked;
+    const confirm = D.$("creator-confirm");
+    confirm.textContent = !pendingCount && !selectedCount ? "确认清点结果" : "确认导入所选作品";
+    confirm.disabled = !canSelect || pendingCount > 0 || needsPartialConsent;
     D.$("creator-select-all").disabled = !canSelect;
     D.$("creator-exclude-all").disabled = !canSelect;
     applyFocusMode();
@@ -205,6 +208,7 @@
     if (D.$("creator-not-imported")?.checked) params.set("not_imported", "true");
     const data = await D.api(`/api/creator-imports/${encodeURIComponent(jobId)}?${params}`);
     if (token !== generation || !viewActive()) return;
+    if (!current) selectionBusy = false;
     current = data;
     renderInventory();
   }
@@ -225,9 +229,14 @@
     document.title = "博主导入 · Dou-wiki";
     D.warnIfWorkerDown("imports-creators-view");
     const params = new URLSearchParams(location.search);
-    jobId = params.get("job");
+    const nextJobId = params.get("job");
+    if (nextJobId !== jobId) D.$("creator-partial").checked = false;
+    jobId = nextJobId;
     page = 1;
     current = null;
+    D.$("creator-items").replaceChildren();
+    D.$("creator-partial-row").hidden = true;
+    lockSelectionControls();
     try {
       await loadCreators();
       if (jobId) await loadInventory();
@@ -261,7 +270,8 @@
   }
 
   async function saveSelection(body) {
-    if (selectionBusy || !jobId) return;
+    if (selectionBusy || !current || !jobId) return;
+    const token = generation;
     lockSelectionControls();
     try {
       await D.api(`/api/creator-imports/${encodeURIComponent(jobId)}/selection`, {
@@ -269,12 +279,14 @@
         body: JSON.stringify(body),
       });
     } catch (error) {
-      D.toast(error.message);
-    } finally {
-      selectionBusy = false;
+      if (token === generation) D.toast(error.message);
     }
+    if (token !== generation) return;
+    selectionBusy = false;
     try { await loadInventory(); }
-    catch (error) { renderInventory(); D.toast(error.message); }
+    catch (error) {
+      if (token === generation) { renderInventory(); D.toast(error.message); }
+    }
   }
 
   async function postBulkDecision(decision) {
@@ -292,12 +304,26 @@
   });
   D.$("creator-confirm")?.addEventListener("click", async () => {
     if (selectionBusy || D.$("creator-confirm").disabled) return;
-    const job = await D.api(`/api/creator-imports/${encodeURIComponent(jobId)}/confirm`, {
-      method: "POST",
-      body: JSON.stringify({accept_partial: D.$("creator-partial").checked}),
-    });
-    D.toast("已提交导入。入库后可在资料库多选文章，再创建专题。");
-    D.navigate(`/jobs/${job.id}`);
+    const token = generation;
+    lockSelectionControls();
+    try {
+      const job = await D.api(`/api/creator-imports/${encodeURIComponent(jobId)}/confirm`, {
+        method: "POST",
+        body: JSON.stringify({accept_partial: D.$("creator-partial").checked}),
+      });
+      if (token !== generation) return;
+      D.toast(job.status === "completed" ? "已确认清点结果。" : "已提交导入。入库后可在资料库多选文章，再创建专题。");
+      D.navigate(`/jobs/${job.id}`);
+    } catch (error) {
+      if (token !== generation) return;
+      D.toast(error.message);
+      await loadInventory().catch(() => {});
+    } finally {
+      if (token === generation) {
+        selectionBusy = false;
+        if (viewActive() && current) renderInventory();
+      }
+    }
   });
   D.$("creator-previous")?.addEventListener("click", async () => {
     page = Math.max(1, page - 1);

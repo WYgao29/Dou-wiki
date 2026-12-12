@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
@@ -13,20 +15,23 @@ from playwright.async_api import async_playwright, expect
 from douyin_wiki import mcp_server
 from douyin_wiki.models import CaptureRequest, InspirationInput, JobStatus
 from douyin_wiki.webapp.app import create_app
+from tests.conftest import isolate_home
 from tests.support.web import _web_fixture, local_client
 from tests.test_favorites import A, FakeFavoritesAdapter, scan, snapshot
 from tests.test_tags import source
 
 
 @pytest.fixture
-async def ui(tmp_path):
-    config, service = _web_fixture(tmp_path)
-    source(service, "1000", ["AI 代理"], managed=True)
-    source(service, "1001", ["AI Agent"], managed=True)
-    app = create_app(config, service=service, start_watcher=False)
-    with local_client(app) as client:
-        async with async_playwright() as playwright:
-            browser = await playwright.chromium.launch()
+async def ui(tmp_path, monkeypatch):
+    # Let the driver locate installed Chromium before isolating the app and browser.
+    async with async_playwright() as playwright:
+        isolate_home(tmp_path, monkeypatch)
+        config, service = _web_fixture(tmp_path)
+        source(service, "1000", ["AI 代理"], managed=True)
+        source(service, "1001", ["AI Agent"], managed=True)
+        app = create_app(config, service=service, start_watcher=False)
+        with local_client(app) as client:
+            browser = await playwright.chromium.launch(env=dict(os.environ))
             page = await browser.new_page(viewport={"width": 1440, "height": 1000})
             page.set_default_timeout(5000)
             errors, calls = [], []
@@ -68,6 +73,33 @@ async def ui(tmp_path):
                 assert not errors, errors
             finally:
                 await browser.close()
+
+
+async def test_browser_uses_temporary_home_and_login_profile(ui, tmp_path):
+    _page, service, _client, _calls = ui
+    assert Path.home().is_relative_to(tmp_path)
+    assert service.config.browser_profile_dir.is_relative_to(tmp_path)
+
+
+async def test_system_settings_shows_web_and_actual_worker_builds_at_minimum_width(ui):
+    from douyin_wiki.runtime import LOADED_BUILD
+    from douyin_wiki.worker import Worker
+
+    page, service, _client, _calls = ui
+    Worker(service)._heartbeat()
+    await page.set_viewport_size({"width": 960, "height": 800})
+    await page.goto("http://testserver/settings/system")
+    rows = page.locator("#system-health .system-row")
+    for label in ("网页构建编号", "后台构建编号"):
+        row = rows.filter(has_text=label)
+        await expect(row).to_contain_text(LOADED_BUILD["build_id"])
+        assert await row.evaluate("el => el.scrollWidth <= el.clientWidth")
+    previous = service.database.get_worker_heartbeat()
+    previous["build"]["build_id"] = "other-worker"
+    service.database.set_index_metadata("worker_heartbeat", json.dumps(previous))
+    await page.reload()
+    await expect(rows.filter(has_text="网页构建编号")).to_contain_text(LOADED_BUILD["build_id"])
+    await expect(rows.filter(has_text="后台构建编号")).to_contain_text("other-worker")
 
 
 async def test_agent_command_copy_failure_does_not_show_success(ui):
@@ -1385,6 +1417,145 @@ async def test_paused_job_can_be_cancelled_from_detail(ui, status):
     await cancel.wait_for(state="hidden")
 
 
+async def test_switching_creator_batch_blocks_old_selection_until_new_list_loads(ui):
+    from douyin_wiki.worker import Worker
+    from tests.test_creator import FakeCreatorAdapter, inventory_result
+
+    page, service, _client, calls = ui
+    worker = Worker(service)
+    jobs = []
+    first_work, second_work = "7676706580084141163", "7676383353574510070"
+    for work in (first_work, second_work):
+        inventory = inventory_result(work)
+        service.creator_adapter = FakeCreatorAdapter(inventory)
+        jobs.append(service.capture_douyin_creator(inventory.profile.canonical_url).id)
+        assert (await worker.run_once()).status == JobStatus.NEEDS_SELECTION
+    first, second = jobs
+    await page.goto(f"http://testserver/imports/creators?job={first}")
+    old_row = page.locator(f"input[data-work='{first_work}']")
+    await expect(old_row).to_be_enabled()
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def delay_inventory(route):
+        started.set()
+        await release.wait()
+        await route.fallback()
+
+    await page.route(f"**/api/creator-imports/{second}?*", delay_inventory)
+    select_all = page.locator("#creator-select-all")
+    endpoint = f"/api/creator-imports/{second}/selection"
+    try:
+        await page.evaluate(
+            "path => window.Douku.navigate(path)", f"/imports/creators?job={second}",
+        )
+        await asyncio.wait_for(started.wait(), timeout=5)
+        if await select_all.is_enabled():
+            async with page.expect_response(lambda r: r.url.endswith(endpoint)):
+                await select_all.click()
+        assert service.get_creator_inventory(second)["summary"]["selected"] == 0
+        assert ("POST", endpoint) not in calls
+        assert not await old_row.count() or await old_row.is_disabled()
+        assert await select_all.is_disabled()
+        assert await page.locator("#creator-exclude-all").is_disabled()
+    finally:
+        release.set()
+
+    new_row = page.locator(f"input[data-work='{second_work}']")
+    await expect(new_row).to_be_enabled()
+    async with page.expect_response(lambda r: r.url.endswith(endpoint)) as pending:
+        await new_row.check()
+    assert (await pending.value).ok
+    await expect(new_row).to_be_checked()
+    assert service.get_creator_inventory(second)["summary"]["selected"] == 1
+    assert service.get_creator_inventory(first)["summary"]["selected"] == 0
+
+
+@pytest.mark.parametrize("all_skipped", [False, True], ids=["pending", "all-skipped"])
+async def test_creator_confirm_matches_outstanding_decisions(ui, all_skipped):
+    from douyin_wiki.worker import Worker
+    from tests.test_creator import FakeCreatorAdapter, inventory_result
+
+    page, service, client, _calls = ui
+    inventory = inventory_result("7676706580084141163", "7676383353574510070", complete=False)
+    service.creator_adapter = FakeCreatorAdapter(inventory)
+    job = service.capture_douyin_creator(inventory.profile.canonical_url)
+    assert (await Worker(service).run_once()).status == JobStatus.NEEDS_SELECTION
+    await page.goto(f"http://testserver/imports/creators?job={job.id}")
+    rows = page.locator("#creator-items input[data-work]")
+    await expect(rows).to_have_count(2)
+    if all_skipped:
+        await page.locator("#creator-exclude-all").click()
+    else:
+        await rows.first.check()
+    await expect(page.locator("#creator-items .work-copy small").first).to_contain_text(
+        "已跳过" if all_skipped else "已勾选"
+    )
+    confirm = page.locator("#creator-confirm")
+    await expect(confirm).to_be_disabled()
+    await page.locator("#creator-partial").check()
+    if all_skipped:
+        assert await confirm.is_enabled()
+        await confirm.click()
+        await expect(page).to_have_url(f"http://testserver/jobs/{job.id}")
+        assert service.database.get_job(job.id).status == JobStatus.COMPLETED
+    else:
+        response = await asyncio.to_thread(
+            client.post, f"/api/creator-imports/{job.id}/confirm", json={"accept_partial": True},
+            headers={"x-douku-client": "web"},
+        )
+        assert response.is_error and "未决定" in response.text
+        assert await confirm.is_disabled()
+
+
+async def test_browser_confirms_empty_partial_creator_inventory(ui):
+    from douyin_wiki.worker import Worker
+    from tests.test_creator import FakeCreatorAdapter, inventory_result
+
+    page, service, _client, _calls = ui
+    inventory = inventory_result(complete=False)
+    service.creator_adapter = FakeCreatorAdapter(inventory)
+    worker = Worker(service)
+    first = service.capture_douyin_creator(inventory.profile.canonical_url)
+    assert (await worker.run_once()).status == JobStatus.NEEDS_SELECTION
+    second = service.capture_douyin_creator(inventory.profile.canonical_url)
+    assert (await worker.run_once()).status == JobStatus.NEEDS_SELECTION
+
+    await page.goto(f"http://testserver/imports/creators?job={first.id}")
+    partial = page.locator("#creator-partial")
+    confirm = page.locator("#creator-confirm")
+    await expect(partial).to_be_visible()
+    await expect(confirm).to_have_text("确认清点结果")
+    await expect(confirm).to_be_disabled()
+    await partial.check()
+    await expect(confirm).to_be_enabled()
+    async with page.expect_response(
+        lambda response: response.request.method == "POST"
+        and response.url.endswith(f"/api/creator-imports/{first.id}/confirm"),
+    ) as pending:
+        await confirm.click()
+    assert (await pending.value).ok
+    assert service.database.get_job(first.id).status == JobStatus.COMPLETED
+    await expect(page).to_have_url(f"http://testserver/jobs/{first.id}")
+
+    await page.evaluate(
+        "(path) => window.Douku.navigate(path)", f"/imports/creators?job={second.id}",
+    )
+    await expect(page.locator("#creator-back-job")).to_have_attribute("href", f"/jobs/{second.id}")
+    await expect(partial).to_be_visible()
+    await expect(partial).not_to_be_checked()
+    await expect(confirm).to_be_disabled()
+    assert service.database.get_job(second.id).status == JobStatus.NEEDS_SELECTION
+
+    await partial.check()
+    service.confirm_creator_import(second.id, accept_partial=True)
+    await confirm.click()
+    await expect(page.locator("#toast.show")).to_have_text(
+        "只有处于“待选择作品”状态的博主任务可以确认"
+    )
+    await expect(partial).to_be_hidden()
+    await expect(confirm).to_be_disabled()
+
+
 async def test_daily_report_retry_schedule_and_copy_path_in_job_details(ui, monkeypatch):
     from datetime import timedelta
 
@@ -1393,7 +1564,7 @@ async def test_daily_report_retry_schedule_and_copy_path_in_job_details(ui, monk
     from douyin_wiki.worker import Worker
     from tests.test_creator_daily_reports import ALICE, CUTOFF, feed
 
-    page, service, _client, calls = ui
+    page, service, _client, _calls = ui
     now = [CUTOFF - timedelta(minutes=1)]
     monkeypatch.setattr(daily_reports, "utc_now", lambda: now[0])
     incomplete = True
@@ -1414,8 +1585,12 @@ async def test_daily_report_retry_schedule_and_copy_path_in_job_details(ui, monk
     await expect(page.get_by_text("去导入页重贴")).to_have_count(0)
     await expect(page.get_by_text("链接未能识别博主", exact=False)).to_have_count(0)
     incomplete = False
-    await page.get_by_role("button", name="补抓本期").click()
-    assert ("POST", f"/api/jobs/{scan.id}/retry") in calls
+    async with page.expect_response(
+        lambda response: response.request.method == "POST"
+        and response.url.endswith(f"/api/jobs/{scan.id}/retry"),
+    ) as pending:
+        await page.get_by_role("button", name="补抓本期").click()
+    assert (await pending.value).ok
     partial = await worker.run_once()
     assert partial.status == JobStatus.COMPLETED_WITH_WARNINGS
     reports.configure([])

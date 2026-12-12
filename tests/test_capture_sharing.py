@@ -4,7 +4,8 @@ import asyncio
 
 import pytest
 
-from douyin_wiki.errors import JobLeaseLostError
+from douyin_wiki.adapters.share import DouyinShareResolver
+from douyin_wiki.errors import EntryNotFoundError, JobLeaseLostError
 from douyin_wiki.models import (
     AnalysisMode,
     CaptureOptions,
@@ -19,7 +20,7 @@ from douyin_wiki.service import DouyinWikiService
 from douyin_wiki.worker import Worker
 from tests.conftest import FakeResolver
 from tests.support.gateway import complete_gateway_job
-from tests.test_collection_flow import A, ready
+from tests.test_collection_flow import A, B, ready
 
 SHORT = "https://v.douyin.com/unresolved/"
 URL = f"https://www.douyin.com/video/{A}"
@@ -132,6 +133,45 @@ async def test_late_capture_follows_gateway_owner_and_keeps_its_event_route(serv
     assert len(events) == 1 and events[0].gateway_context == context
     service.get_job(duplicate.id)
     assert len(service.database.list_job_timeline(duplicate.id)) == 1
+
+
+@pytest.mark.parametrize("inspirations", [[], [InspirationInput(text="等待任务的灵感")]])
+async def test_worker_finishes_shared_waiter_after_entry_is_trashed(
+    service, monkeypatch, inspirations
+):
+    worker = Worker(service)
+    owner = service.capture_douyin(URL)
+    assert (await worker.run_once()).status == JobStatus.AWAITING_AGENT_ANALYSIS
+    context = GatewayContext(gateway="caller", conversation_id="trashed-entry")
+    follower = service.capture_douyin(SHORT, inspirations=inspirations, gateway_context=context)
+    assert (await worker.run_once()).status == JobStatus.MONITORING
+
+    # Simulate a restart after publication and before the owner refreshes its followers.
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(service.capture_sharing, "refresh_for_owner", lambda _: None)
+        completed = await finish_gateway(service, owner.id)
+    assert service.database.get_job(follower.id).status == JobStatus.MONITORING
+    entry_id = completed.result["entry_id"]
+    service.trash_entry(entry_id, confirmed=True)
+
+    service.resolver = DouyinShareResolver()
+    unrelated = service.capture_douyin(f"https://www.douyin.com/video/{B}")
+    claimed = await worker.run_once()
+    assert claimed.id == unrelated.id and claimed.status == JobStatus.AWAITING_AGENT_ANALYSIS
+    with pytest.raises(EntryNotFoundError):
+        service.database.get_entry(entry_id)
+    assert not (service.config.vault_path / completed.result["source_path"]).exists()
+
+    finished = service.get_job(follower.id)
+    assert finished.status == JobStatus.COMPLETED_WITH_WARNINGS
+    assert finished.progress == 1
+    assert finished.result["shared_capture_job_id"] == owner.id
+    assert finished.result["reason"] == "entry_not_found"
+    assert finished.result["warnings"]
+    assert "entry_id" not in finished.result and "source_path" not in finished.result
+    [event] = service.database.list_job_timeline(follower.id)
+    assert event.status == finished.status and event.result == finished.result
+    assert event.gateway_context == context
 
 
 async def test_late_capture_with_conflicting_options_does_not_download_again(service):

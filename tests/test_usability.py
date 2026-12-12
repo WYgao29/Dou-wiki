@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 
 import httpx
 
+from douyin_wiki.models import GatewayContext, JobStatus
 from douyin_wiki.webapp.app import create_app
 from douyin_wiki.webapp.catalog import LibraryCatalog
 from douyin_wiki.webapp.rendering import render_article
@@ -19,6 +20,30 @@ def _client(tmp_path):
     config, service = _web_fixture(tmp_path)
     app = create_app(config, service=service, start_watcher=False)
     return config, service, app
+
+
+def test_web_jobs_translate_legacy_auth_retry_guidance(tmp_path) -> None:
+    _config, service, app = _client(tmp_path)
+    job = service.capture_douyin(
+        LONG_URL, gateway_context=GatewayContext(gateway="g", conversation_id="auth"),
+    )
+    service.database.update_job(
+        job.id, status=JobStatus.NEEDS_AUTH,
+        result={
+            "auth_scope": "video",
+            "next_command": "douyin-wiki auth video",
+            "retry_command": f"douyin-wiki jobs retry {job.id}",
+        },
+    )
+    with local_client(app) as client:
+        listing = client.get("/api/jobs")
+        detail = client.get(f"/api/jobs/{job.id}")
+    assert listing.is_success and detail.is_success
+    for job_payload in (listing.json()["items"][0], detail.json(), detail.json()["timeline"][0]):
+        result = job_payload["result"]
+        assert result["retry_tool"] == "retry_job"
+        assert result["retry_arguments"] == {"job_id": job.id}
+        assert "retry_command" not in result
 
 
 def test_missing_article_and_topic_pages_render_shell(tmp_path) -> None:

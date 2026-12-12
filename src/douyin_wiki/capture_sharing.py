@@ -6,7 +6,7 @@ import json
 from contextlib import suppress
 
 from .batch_capture import TERMINAL, capture_keys
-from .errors import JobCancelledError, JobStateError
+from .errors import EntryNotFoundError, JobCancelledError, JobStateError
 from .models import JobStatus
 from .time_utils import iso_now
 
@@ -186,22 +186,32 @@ class CaptureSharing:
             if owner.status not in TERMINAL:
                 job.result["shared_job_status"] = owner.status.value
                 return job
+            status = owner.status
             result = {
                 "shared_capture_job_id": owner_id,
                 "shared_job_status": owner.status.value,
             }
-            if owner.status in {JobStatus.COMPLETED, JobStatus.COMPLETED_WITH_WARNINGS}:
+            if status in {JobStatus.COMPLETED, JobStatus.COMPLETED_WITH_WARNINGS}:
                 entry_id = owner.result.get("entry_id")
-                if entry_id:
-                    for inspiration in job.request.inspirations:
-                        self.core.add_inspiration_locked(entry_id, inspiration)
-                result.update({
-                    "entry_id": entry_id, "source_path": owner.result.get("source_path"),
-                    "duplicate": True,
-                })
+                result["duplicate"] = True
+                try:
+                    if entry_id:
+                        self.database.get_entry(entry_id)
+                        for inspiration in job.request.inspirations:
+                            self.core.add_inspiration_locked(entry_id, inspiration)
+                except EntryNotFoundError:
+                    status = JobStatus.COMPLETED_WITH_WARNINGS
+                    result.update({
+                        "reason": "entry_not_found",
+                        "warnings": ["共享采集已完成，但同步结果时资料已不存在。"],
+                    })
+                else:
+                    result.update({
+                        "entry_id": entry_id, "source_path": owner.result.get("source_path"),
+                    })
             with suppress(JobStateError, JobCancelledError):
                 return self.database.update_job(
-                    job_id, status=owner.status, progress=1, result=result,
+                    job_id, status=status, progress=1, result=result,
                     error_code=owner.error_code or "", error_message=owner.error_message or "",
                     expected_updated_at=job.updated_at,
                     expected_child_updates={owner.id: owner.updated_at.isoformat()}, unlock=True,

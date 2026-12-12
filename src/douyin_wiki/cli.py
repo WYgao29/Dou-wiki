@@ -14,7 +14,7 @@ from .config import (
     default_config_path,
     load_config,
 )
-from .errors import DouyinWikiError
+from .errors import DouyinWikiError, ExternalToolError
 from .localization import (
     localize_for_user,
 )
@@ -681,7 +681,11 @@ def doctor_command(config_path: Path | None = None) -> None:
 
 @service_app.command("install")
 def service_install(config_path: Path | None = None) -> None:
-    paths = LaunchAgentInstaller(config_path).install()
+    try:
+        paths = LaunchAgentInstaller(config_path).install()
+    except ExternalToolError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
     _print({"installed": [str(path) for path in paths]})
 
 
@@ -712,7 +716,11 @@ def web_open(config_path: Path | None = None) -> None:
 def web_install(config_path: Path | None = None) -> None:
     """登录 macOS 后自动运行并保持抖库网页存活。"""
     target = config_path or default_config_path()
-    path = WebLaunchAgentInstaller(target).install()
+    try:
+        path = WebLaunchAgentInstaller(target).install()
+    except ExternalToolError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
     config = load_config(target)
     _print(
         {

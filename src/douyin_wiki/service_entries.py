@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import uuid
 from datetime import timedelta
 from pathlib import Path
@@ -10,6 +11,7 @@ from typing import Any
 from .errors import (
     FeatureDisabledError,
     JobStateError,
+    SourceConflictError,
 )
 from .models import (
     CaptureOptions,
@@ -95,9 +97,9 @@ class EntriesMixin:
                     ) or []
                 )
 
-            with self.vault.reversible_writes():
+            with self.vault.entry_publication() as publication_id:
                 persisted = self.database.upsert_entry(
-                    updated, data, publish_documents=publish
+                    updated, data, publish_documents=publish, publication_id=publication_id,
                 )
             self.commit_vault(
                 changed,
@@ -130,14 +132,15 @@ class EntriesMixin:
         entry_ids: list[str] | None = None,
         scope_cosine_floor: bool = True,
     ):
-        self.indexer.ensure_embedding_compatibility()
-        return self.searcher.search(
-            query,
-            include_stale=include_stale,
-            limit=limit,
-            entry_ids=entry_ids,
-            scope_cosine_floor=scope_cosine_floor,
-        )
+        with self.vault.entry_operations_locked():
+            self.indexer.ensure_embedding_compatibility()
+            return self.searcher.search(
+                query,
+                include_stale=include_stale,
+                limit=limit,
+                entry_ids=entry_ids,
+                scope_cosine_floor=scope_cosine_floor,
+            )
 
     @staticmethod
     def topic_revision(
@@ -176,17 +179,47 @@ class EntriesMixin:
                 self.persist_topic(topic)
             return topic
 
-    def persist_topic(self, topic: ResearchTopic) -> list[Path]:
+    def persist_topic(
+        self, topic: ResearchTopic, *, artifact: TopicArtifact | None = None
+    ) -> list[Path]:
         with self.vault.entry_operations_locked(), self.vault.locked():
             topic = self.database.get_topic(topic.id)
-            artifacts = self.database.list_topic_artifacts(topic.id)
             entries = {
                 source.entry_id: self.database.get_entry(source.entry_id)
                 for source in topic.sources
             }
-            changed = self.vault.write_topic(topic, artifacts, entries)
-            topics_index = self.vault.write_topics_index(self.database.list_topics())
-            changed.append(topics_index)
+            topics = self.database.list_topics()
+            changed: list[Path] = []
+
+            def publish_documents(artifacts: list[TopicArtifact]) -> list[TopicArtifact]:
+                edits = []
+                request_hashes = {}
+                for note in artifacts:
+                    if not note.user_authored:
+                        continue
+                    content, digest = note.content_markdown, None
+                    if artifact is None or note.id != artifact.id:
+                        content, digest = self.vault.read_topic_note(note)
+                    if re.fullmatch(r"note-[0-9a-f]{32}", note.id):
+                        # A retry must still match the original request after a handwritten edit.
+                        request_hashes[note.id] = digest or hashlib.sha256(
+                            note.content_markdown.encode()
+                        ).hexdigest()
+                    if content != note.content_markdown:
+                        note.content_markdown = content
+                        edits.append(note)
+                changed.extend(self.vault.write_topic(
+                    topic, artifacts, entries, request_hashes=request_hashes,
+                ))
+                changed.append(self.vault.write_topics_index(topics))
+                return edits
+
+            if artifact is None:
+                for edited in publish_documents(self.database.list_topic_artifacts(topic.id)):
+                    self.database.save_topic_artifact(edited)
+            else:
+                with self.vault.recoverable_writes("topic_note", artifact.id):
+                    self.database.save_topic_artifact(artifact, publish_documents=publish_documents)
             self.commit_vault(changed, f"docs: update topic {topic.id}")
         return changed
 
@@ -307,17 +340,37 @@ class EntriesMixin:
         *,
         title: str = "专题笔记",
         confirmed: bool = False,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
         if not confirmed:
             raise ValueError("保存专题笔记前需要用户明确确认")
-        literal = content.strip()
-        if not literal:
+        if not content.strip():
             raise ValueError("专题笔记不能为空")
+        title = title.strip()[:200] or "专题笔记"
+        if request_id is not None:
+            if not request_id.strip() or len(request_id) > 200:
+                raise ValueError("专题笔记的 request_id 须为 1 至 200 个字符")
+            payload = json.dumps([topic_id, request_id], ensure_ascii=False).encode()
+            note_id = f"note-{hashlib.sha256(payload).hexdigest()[:32]}"
+        else:
+            note_id = f"note-{uuid.uuid4().hex[:12]}"
         with self.vault.entry_operations_locked():
-            return self._save_topic_note_locked(topic_id, literal, title)
+            if request_id is not None:
+                try:
+                    saved = self.database.get_topic_artifact(note_id)
+                except KeyError:
+                    pass
+                else:
+                    _, digest = self.vault.read_topic_note(saved)
+                    matches = (hashlib.sha256(content.encode()).hexdigest() == digest
+                               if digest else saved.content_markdown == content)
+                    if saved.title != title or not matches:
+                        raise ValueError("此 request_id 已用于不同的专题笔记")
+                    return saved.model_dump(mode="json")
+            return self._save_topic_note_locked(topic_id, content, title, note_id)
 
     def _save_topic_note_locked(
-        self, topic_id: str, literal: str, title: str
+        self, topic_id: str, literal: str, title: str, note_id: str
     ) -> dict[str, Any]:
         topic = self.refresh_topic(topic_id)
         sources = [source for source in topic.sources if source.enabled]
@@ -328,10 +381,10 @@ class EntriesMixin:
         )
         now = utc_now()
         artifact = TopicArtifact(
-            id=f"note-{uuid.uuid4().hex[:12]}",
+            id=note_id,
             topic_id=topic_id,
             kind="note",
-            title=title.strip()[:200] or "专题笔记",
+            title=title,
             content_markdown=literal,
             source_revision=topic.source_revision,
             source_revisions=revisions,
@@ -340,11 +393,16 @@ class EntriesMixin:
             created_at=now,
             updated_at=now,
         )
-        artifact = self.database.save_topic_artifact(artifact)
-        self.persist_topic(topic)
+        self.persist_topic(topic, artifact=artifact)
         return artifact.model_dump(mode="json")
 
     def get_entry(self, entry_id: str, *, include_documents: bool = False) -> dict[str, Any]:
+        if include_documents:
+            with self.vault.entry_operations_locked():
+                return self._read_entry(entry_id, include_documents=True)
+        return self._read_entry(entry_id, include_documents=False)
+
+    def _read_entry(self, entry_id: str, *, include_documents: bool) -> dict[str, Any]:
         entry = self.database.get_entry(entry_id)
         entry_data = self.database.get_entry_data(entry_id)
         result: dict[str, Any] = {
@@ -507,7 +565,10 @@ class EntriesMixin:
         with self.vault.entry_operations_locked(), self.vault.locked():
             entry = self.database.get_entry(entry_id)
             data = self.database.get_entry_data(entry_id)
-            written = self.vault.write_entry(entry, data)
+            try:
+                written = self.vault.write_entry(entry, data)
+            except SourceConflictError as exc:
+                return f"提醒已创建，但资料页未更新。{exc}"
             commit_failed = (
                 bool(written.changed_paths)
                 and (self.config.vault_path / ".git").exists()

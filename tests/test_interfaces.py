@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import importlib.metadata
 import json
+import os
 import plistlib
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -14,6 +16,8 @@ from typer.testing import CliRunner
 
 import douyin_wiki
 from douyin_wiki import cli, mcp_server
+from douyin_wiki.adapters.reminders import JXA_SCRIPT
+from douyin_wiki.database import STATE_SCHEMA_VERSION
 from douyin_wiki.errors import JobStateError
 from douyin_wiki.mcp_server import mcp
 from douyin_wiki.models import AnalysisMode, GatewayContext, JobStatus
@@ -206,6 +210,26 @@ def test_mcp_preserves_structured_douyin_wiki_error(monkeypatch) -> None:
     }
 
 
+async def test_mcp_rejects_unsupported_state_until_initialization_succeeds(
+    service, monkeypatch
+) -> None:
+    monkeypatch.setattr(mcp_server, "_SERVICE", None)
+    monkeypatch.setattr(mcp_server, "load_config", lambda: service.config)
+    with service.database.connect() as conn:
+        conn.execute("PRAGMA user_version=15")
+
+    request = {"share_text": "https://www.douyin.com/video/7672717300746907078"}
+    for _ in range(2):
+        with pytest.raises(ToolError, match="不支持此状态库"):
+            await mcp.call_tool("capture_douyin", request)
+    assert service.database.count_jobs() == 0
+
+    with service.database.connect() as conn:
+        conn.execute(f"PRAGMA user_version={STATE_SCHEMA_VERSION}")
+    await mcp.call_tool("capture_douyin", request)
+    assert service.database.count_jobs(status=JobStatus.QUEUED) == 1
+
+
 @pytest.mark.asyncio
 async def test_mcp_gateway_video_order_validation_and_reanalysis(service, monkeypatch) -> None:
     service.config.analysis_mode = AnalysisMode.GATEWAY
@@ -370,7 +394,9 @@ def test_launch_agent_has_homebrew_path_and_unbuffered_logs(monkeypatch, tmp_pat
     installer = LaunchAgentInstaller(tmp_path / "config.toml")
     installer.launch_agents = tmp_path / "LaunchAgents"
     installer.logs = tmp_path / "Logs"
-    monkeypatch.setattr("douyin_wiki.setup.subprocess.run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        subprocess, "run", lambda command, **kw: subprocess.CompletedProcess(command, 0),
+    )
     worker_path, maintenance_path = installer.install()
     with worker_path.open("rb") as handle:
         payload = plistlib.load(handle)
@@ -385,7 +411,114 @@ def test_web_launch_agent_has_unbuffered_logs(monkeypatch, tmp_path: Path) -> No
     installer = WebLaunchAgentInstaller(tmp_path / "config.toml")
     installer.launch_agents = tmp_path / "LaunchAgents"
     installer.logs = tmp_path / "Logs"
-    monkeypatch.setattr("douyin_wiki.setup.subprocess.run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        subprocess, "run", lambda command, **kw: subprocess.CompletedProcess(command, 0),
+    )
     with installer.install().open("rb") as handle:
         payload = plistlib.load(handle)
     assert payload["EnvironmentVariables"]["PYTHONUNBUFFERED"] == "1"
+
+
+@pytest.mark.parametrize(
+    ("group", "installer_type", "label"),
+    [
+        ("service", LaunchAgentInstaller, LaunchAgentInstaller.WORKER_LABEL),
+        ("service", LaunchAgentInstaller, LaunchAgentInstaller.MAINTENANCE_LABEL),
+        ("web", WebLaunchAgentInstaller, WebLaunchAgentInstaller.LABEL),
+    ],
+)
+def test_install_cli_reports_failed_launchctl_load(
+    monkeypatch, tmp_path, group, installer_type, label,
+) -> None:
+    installer = installer_type(tmp_path / "config.toml")
+    installer.launch_agents = tmp_path / "LaunchAgents"
+    installer.logs = tmp_path / "Logs"
+    monkeypatch.setattr(cli, installer_type.__name__, lambda config: installer)
+
+    def launchctl(command, **_kwargs):
+        _, action, path = command
+        if action == "unload":
+            return subprocess.CompletedProcess(command, 3, stdout="", stderr="Not loaded")
+        if Path(path).stem == label:
+            return subprocess.CompletedProcess(command, 5, stdout="", stderr="Load failed")
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", launchctl)
+    result = CliRunner().invoke(cli.app, [group, "install"])
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert label in result.stderr
+    assert "Load failed" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("load_error", "registered", "expected_error"),
+    [
+        ("Load failed: 5: Input/output error", True, "Load failed"),
+        ("", False, "Could not find service"),
+        ("", True, None),
+    ],
+    ids=["reported-load-error", "missing-service", "registered-service"],
+)
+def test_install_checks_launchctl_service_after_zero_exit(
+    tmp_path, monkeypatch, load_error, registered, expected_error,
+):
+    installer = WebLaunchAgentInstaller(tmp_path / "config.toml")
+    installer.launch_agents = tmp_path / "LaunchAgents"
+    installer.logs = tmp_path / "Logs"
+    monkeypatch.setattr(cli, "WebLaunchAgentInstaller", lambda config: installer)
+    queries = []
+
+    def launchctl(command, **_kwargs):
+        if command[1] == "print":
+            queries.append(command[2])
+            if not registered:
+                return subprocess.CompletedProcess(command, 113, "", "Could not find service")
+        detail = load_error if command[1] == "load" else ""
+        return subprocess.CompletedProcess(command, 0, "", detail)
+
+    monkeypatch.setattr(subprocess, "run", launchctl)
+    result = CliRunner().invoke(
+        cli.app, ["web", "install", "--config-path", str(installer.config_path)],
+    )
+    if expected_error:
+        assert result.exit_code == 1 and not result.stdout
+        assert installer.LABEL in result.stderr and expected_error in result.stderr
+    else:
+        assert result.exit_code == 0 and installer.LABEL in result.stdout
+    if not load_error:
+        assert queries == [f"gui/{os.getuid()}/{installer.LABEL}"]
+
+
+@pytest.mark.parametrize("suffix", ["\n", "\r\n用户补写的备注"], ids=["trailing-newline", "edited"])
+def test_macos_reminder_script_matches_the_entire_marker(suffix) -> None:
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node is needed to run the JXA script with fake Reminders objects")
+    stub = r"""
+const rows = [{
+  body: () => 'notes\n\n[douyin-wiki:entry:reminder-10]',
+  id: () => 'reminder-10',
+  name: () => 'Other reminder'
+}];
+const reminders = () => rows;
+reminders.push = row => rows.push(row);
+function Application() {
+  return {
+    lists: () => [{reminders}],
+    Reminder: ({name, body}) => ({
+      body: () => body + process.argv[1], id: () => 'reminder-1', name: () => name
+    })
+  };
+}
+const marker = 'douyin-wiki:entry:reminder-1';
+const argv = ['This reminder', '2026-12-09T12:00:00Z', 'notes\n\n[' + marker + ']', marker];
+console.log(JSON.stringify([JSON.parse(run(argv)), JSON.parse(run(argv)), rows.length]));
+"""
+    result = subprocess.run(
+        [node, "-e", JXA_SCRIPT + stub, suffix], check=True, capture_output=True, text=True,
+    )
+    created, reused, count = json.loads(result.stdout)
+    assert created == {"id": "reminder-1", "name": "This reminder"}
+    assert count == 2  # The separate reminder-10 is still present.
+    assert reused == {**created, "existing": True}

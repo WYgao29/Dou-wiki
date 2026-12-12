@@ -76,7 +76,8 @@ class EmbeddingService:
     def signature(self) -> str:
         """Return the effective provider/model/dimension tuple used by stored vectors."""
         probe = self.embed(["douyin-wiki-index-signature"])[0]
-        return f"v1:{self.provider_name}:dim={len(probe)}"
+        # Older signatures could describe a partially rebuilt index.
+        return f"v2:{self.provider_name}:dim={len(probe)}"
 
     def _hashed_embedding(self, text: str) -> list[float]:
         dimensions = self.settings.fallback_dimensions

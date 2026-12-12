@@ -18,6 +18,7 @@ from .models import (
     CreatorInventoryResult,
     CreatorInventoryWork,
     CreatorWorkDecision,
+    CreatorWorkRecord,
     GatewayContext,
     InspirationInput,
     JobRecord,
@@ -162,38 +163,31 @@ class ImportMixin:
         retention: RetentionPolicy = RetentionPolicy.TEMPORARY,
         keep_keyframes: bool | None = None,
     ) -> JobRecord:
-        creator = self.database.get_creator(creator_id)
-        request = CaptureRequest(
-            share_text=creator.canonical_url,
-            inspirations=creator.inspirations,
-            gateway_context=gateway_context,
-            options=self.resolve_capture_options(
-                CaptureOptions(retention=retention, keep_keyframes=keep_keyframes)
-            ),
-        )
-        job = self.database.create_job(
-            request,
-            kind="creator_import",
-            artifacts={
-                "creator_action": "manual-import",
-                "creator_id": creator_id,
-                "inventory_partial": False,
-            },
-            status=JobStatus.NEEDS_SELECTION,
-            progress=0.5,
-        )
-        self.database.create_creator_run_items(job.id, creator_id, work_ids)
-        self.database.set_creator_run_selection(
-            job.id, CreatorWorkDecision.SELECTED, work_ids=work_ids
-        )
-        self.database.update_job(
-            job.id,
-            status=JobStatus.NEEDS_SELECTION,
-            progress=0.5,
-            result={"selection": self.database.creator_inventory_summary(job.id)},
-            unlock=True,
-        )
-        return self.confirm_creator_import(job.id)
+        with self.vault.entry_operations_locked(), self.vault.locked():
+            creator = self.database.get_creator(creator_id)
+            request = CaptureRequest(
+                share_text=creator.canonical_url,
+                inspirations=creator.inspirations,
+                gateway_context=gateway_context,
+                options=self.resolve_capture_options(
+                    CaptureOptions(retention=retention, keep_keyframes=keep_keyframes)
+                ),
+            )
+            changed: list[Path] = []
+
+            def publish_documents(works: list[CreatorWorkRecord]) -> None:
+                entries = self.database.list_entries()
+                changed.extend(self.vault.write_creator(
+                    creator, works, entries, action="confirm-import",
+                ))
+                changed.append(self.vault.rebuild_index(entries))
+
+            with self.vault.reversible_writes():
+                job = self.database.create_manual_creator_import(
+                    request, creator_id, work_ids, publish_documents=publish_documents,
+                )
+            self.commit_vault(changed, f"creator: {creator.nickname} confirm-import")
+        return job
 
     def get_creator(self, creator_id: str) -> dict[str, Any]:
         creator = self.database.get_creator(creator_id)
@@ -250,7 +244,9 @@ class ImportMixin:
                             ),
                         },
                         result={
-                            **job.result, "partial": True, "report_date": artifacts["report_date"],
+                            **self._daily_report_result_to_retain(job),
+                            "partial": True, "report_date": artifacts["report_date"],
+                            "reason": "creator_scan_network",
                         },
                         unlock=True,
                     )

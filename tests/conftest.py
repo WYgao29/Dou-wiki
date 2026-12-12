@@ -127,6 +127,18 @@ class FakeReminderAdapter:
         return "system-reminder-1"
 
 
+def isolate_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("DOUYIN_WIKI_BROWSER_PROFILE", str(tmp_path / "browser-profile"))
+
+
+@pytest.fixture
+def isolated_home(tmp_path, monkeypatch):
+    isolate_home(tmp_path, monkeypatch)
+
+
 @pytest.fixture
 def config(tmp_path: Path) -> AppConfig:
     return AppConfig(

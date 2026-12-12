@@ -33,16 +33,27 @@ async def test_retired_model_features_service_generation_is_disabled(service, ki
         assert not conn.execute("SELECT id FROM topic_artifacts").fetchall()
 
 
-def test_topic_note_roundtrip_and_rebuild_without_chat_tables(service):
+@pytest.mark.parametrize(
+    ("literal", "legacy"),
+    [
+        ("## 我的笔记\n\n逐字保留 **判断**。\n\n<script>alert('x')</script>", False),
+        ("\n\n    print('保留代码缩进')\r\n    print(2)  \r\n\r\n", False),
+        ("从旧版 Vault 恢复的笔记", True),
+    ],
+    ids=["markdown", "whitespace", "legacy-vault"],
+)
+def test_topic_note_roundtrip_and_rebuild_without_chat_tables(service, literal, legacy):
     entry = _add_entry(service, "dy-1234567890123456789", "专题来源", "保留来源证据")
     data = service.database.get_entry_data(entry.id)
     data["metadata"] = {"source_kind": "video"}
     service.vault.write_entry(entry, data)
     topic_id = service.create_topic("笔记专题", [entry.id])["topic"]["id"]
-    literal = "## 我的笔记\n\n逐字保留 **判断**。\n\n<script>alert('x')</script>"
     note = service.save_topic_note(topic_id, literal, confirmed=True)
     assert note["kind"] == "note" and note["content_markdown"] == literal
     assert note["model"] is None and note["total_tokens"] is None
+    artifacts_dir = service.config.vault_path / "topics" / topic_id / "artifacts"
+    artifact_path = artifacts_dir / f"{note['id']}.md"
+    assert artifact_path.read_bytes().endswith(literal.encode("utf-8"))
     updated = entry.model_copy(update={"updated_at": entry.updated_at + timedelta(minutes=1)})
     service.database.upsert_entry(updated, data)
     service.vault.write_entry(updated, data)
@@ -51,10 +62,76 @@ def test_topic_note_roundtrip_and_rebuild_without_chat_tables(service):
         assert not conn.execute(
             "SELECT name FROM sqlite_master WHERE name IN ('web_chat_sessions','web_chat_messages')"
         ).fetchall()
+    if legacy:
+        artifact_path.write_bytes(
+            artifact_path.read_bytes().replace(b"content_format: literal\n", b"", 1) + b"\n"
+        )
     service.rebuild_database_from_vault(apply=True)
     restored = service.get_topic(topic_id)["artifacts"][0]
     assert restored["id"] == note["id"] and restored["content_markdown"] == literal
     assert restored["kind"] == "note"
+
+
+def test_saving_second_topic_note_keeps_handwritten_first_note(service):
+    entry = _add_entry(service, "dy-two-notes", "专题来源", "来源证据")
+    topic_id = service.create_topic("两篇笔记", [entry.id])["topic"]["id"]
+    first_request = dict(
+        topic_id=topic_id, content="第一篇正文", confirmed=True, request_id="first",
+    )
+    first = service.save_topic_note(**first_request)
+    directory = service.config.vault_path / "topics" / topic_id / "artifacts"
+    first_path = directory / f"{first['id']}.md"
+    addition = "\r\n    手工补写，保留缩进和行尾。  \r\n"
+    edited = first_path.read_bytes() + addition.encode()
+    first_path.write_bytes(edited)
+    updated = entry.model_copy(update={"updated_at": entry.updated_at + timedelta(minutes=1)})
+    service.database.upsert_entry(updated, service.database.get_entry_data(entry.id))
+
+    request = dict(topic_id=topic_id, content="第二篇正文", confirmed=True, request_id="second")
+    second = service.save_topic_note(**request)
+    assert service.save_topic_note(**request)["id"] == second["id"]
+
+    assert first_path.read_bytes() == edited
+    expected = {first["id"]: first["content_markdown"] + addition, second["id"]: "第二篇正文"}
+    assert {path.stem for path in directory.glob("*.md")} == set(expected)
+    stored = service.database.list_topic_artifacts(topic_id)
+    assert {n.id: n.content_markdown for n in stored} == expected
+    assert {n.id: n.content_markdown for n in service.vault.load_topics()[0][1]} == expected
+    assert service.save_topic_note(**first_request)["content_markdown"] == expected[first["id"]]
+    with pytest.raises(ValueError, match="request_id"):
+        service.save_topic_note(**{**first_request, "content": "不同的请求"})
+
+
+def test_topic_note_publication_failure_leaves_artifacts_intact_and_can_be_retried(
+    service, monkeypatch
+):
+    entry = _add_entry(service, "dy-topic-note-retry", "专题来源", "保留旧笔记")
+    topic_id = service.create_topic("专题笔记重试", [entry.id])["topic"]["id"]
+    previous = service.save_topic_note(topic_id, "已有笔记", confirmed=True)
+    topics_root = service.config.vault_path / "topics"
+
+    def snapshot():
+        return {path: path.read_bytes() for path in topics_root.rglob("*.md")}
+
+    before = snapshot()
+    write_index = service.vault.write_topics_index
+
+    def fail_after_writing_index(topics):
+        write_index(topics)
+        raise OSError("模拟笔记文件写入失败")
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(service.vault, "write_topics_index", fail_after_writing_index)
+        with pytest.raises(OSError, match="模拟笔记文件写入失败"):
+            service.save_topic_note(topic_id, "重试同一份笔记", confirmed=True)
+
+    assert service.get_topic(topic_id)["artifacts"] == [previous]
+    assert snapshot() == before
+    saved = service.save_topic_note(topic_id, "重试同一份笔记", confirmed=True)
+    assert service.get_topic(topic_id)["artifacts"] == [saved, previous]
+    assert [artifact.id for artifact in service.vault.load_topics()[0][1]] == [
+        saved["id"], previous["id"],
+    ]
 
 
 def _analysis(title: str, statement: str, atom_id: str) -> dict:
@@ -140,14 +217,14 @@ def _start_topic_mutation_after_artifact_save(
 
     worker = threading.Thread(target=run_mutation)
 
-    def save_with_mutation(artifact):
+    def save_with_mutation(artifact, **kwargs):
         worker.start()
         assert started.wait(timeout=2)
         # The old implementation has no entry-operation fence here, so the
         # mutation completes before the stale topic snapshot is persisted.
         # The fixed implementation deliberately waits until finalization ends.
         finished.wait(timeout=2)
-        return original_save(artifact)
+        return original_save(artifact, **kwargs)
 
     service.database.save_topic_artifact = save_with_mutation
     return worker, finished, errors

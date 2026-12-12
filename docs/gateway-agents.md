@@ -155,7 +155,9 @@ OCR 投影只去除附近精确重复字幕，并合并 60 秒内重复画面文
 
 等 Agent 的有效阶段 `next_tool=get_analysis_context`；已入队或处理中为 `list_job_events`；
 完成后为 `null`，不要反复取完整材料。历史待确认任务的 `reason/duration_minutes`、授权 `auth_scope` 与
-错误说明保留。`favorites_context/creator_context/collection_context` 的父任务和 `batch_silent` 保留；静默子任务
+错误说明保留。等待授权时，`result.next_command` 提供本机登录命令，`result.retry_tool` 和
+`result.retry_arguments` 提供授权后的 MCP 调用。`favorites_context/creator_context/collection_context`
+的父任务和 `batch_silent` 保留；静默子任务
 照常完成校正分析，成功处理或投递后才确认事件，不因紧凑回执自动确认。
 
 紧凑协议减少应用往返正文，不保证固定计费 token 节省。实际用量取决于客户端如何保留历史和使用缓存；
@@ -210,7 +212,7 @@ Gateway 应先调用 `get_auth_status` 和 `get_job` 复核最新状态，不要
 
 **状态字段约定（程序判断用机读码）**：MCP/`get_job` 同时返回英文机读码 （`status` / 事件里的状态）和中文展示字段（`status_label`、`state_label`、`stage_label` 等）。Agent 轮询与分支判断必须用英文机读码（如 `awaiting_agent_analysis`、历史 `needs_review`）；面向用户回复时只用中文 label，不要用中文 label 做相等判断。若用户选择稍后处理、引导超时或本机弹框不可用，再按任务中的 `auth_scope` 提供手工登录步骤：
 优先在仓库外工作目录、沿用服务配置环境运行 `<PYTHON_EXECUTABLE> -B -m douyin_wiki auth douyin`，完成视频主路径、图文、博主、收藏和合集共用的专用浏览器授权。
-`<PYTHON_EXECUTABLE> -B -m douyin_wiki auth video` 只为 yt-dlp 最后回退准备系统浏览器 Cookie；确认对应路径授权成功后再调用 `retry_job`。
+`<PYTHON_EXECUTABLE> -B -m douyin_wiki auth video` 为 yt-dlp 回退路径准备系统浏览器 Cookie。授权成功且任务仍暂停时，用 `result.retry_arguments` 调用 `retry_job`。
 不得要求用户提供 Cookie；状态接口也不会返回 Cookie 值。
 
 旧版本留下的 `waiting_confirmation` 任务仍可调用 `approve_job` 恢复；已有授权覆盖继续处理时直接执行，不重复询问。
@@ -285,7 +287,7 @@ Web 左侧「工作 → 博主日报」显示订阅状态、下一次检查时�
 
 收藏通过 `scan_favorites` 开始清点，可传 `folder_ids`、`include_images`、`directory_only` 和原会话 `gateway_context`。用 `get_favorites_import` / `list_favorites_imports` 读取批次，`set_favorites_selection` 保存选择，`confirm_favorites_import` 按已有授权确认，`retry_favorites_import` 按状态重试。没有新建 Web 表单或额外扫描模式参数；Web 保留已有批次管理。收藏子任务的 `favorites_context.batch_silent=true` 只抑制逐条完成消息，校正和分析仍须完成。
 
-专题研究先用 `search_knowledge` / `get_entry` 读取资料，通过 `create_topic` / `set_topic_sources` 保存范围；专题内只用 `search_topic` / `get_topic` 的当前启用来源回答。没有证据时明确说明，不回退全库。用户要求保存或已有授权覆盖保存时，用 `save_topic_note(..., confirmed=true)` 逐字保存笔记。专题没有自动成果生成，Web 也不提供 AI 聊天。
+专题研究先用 `search_knowledge` / `get_entry` 读取资料，通过 `create_topic` / `set_topic_sources` 保存范围；专题内只用 `search_topic` / `get_topic` 的当前启用来源回答。没有证据时明确说明，不回退全库。用户要求保存或已有授权覆盖保存时，用 `save_topic_note(..., confirmed=true)` 逐字保存笔记。首次提交前生成一次 `request_id`，在回执丢失或其他需要重试的情况下复用该标识。专题没有自动成果生成，Web 也不提供 AI 聊天。
 
 共享适用于单条、博主、收藏与合集。有效选项通过 `CaptureOptions.processing_key()` 比较，目前仅 `retention` 影响共享；旧 `allow_long / approve_cloud_analysis` 继续接收但不影响执行。`result.shared_capture_job_id` 指向实际执行者，`result.shared_job_status` 是其状态。按执行任务 ID 读取和提交材料，同一执行者由已约定的 Agent 处理；等待者保留自身任务 ID、灵感与原会话通知，不能对等待记录重复分析。
 
@@ -435,6 +437,11 @@ capture 时保存实际可获得的 gateway/channel/conversation/message 路由�
 分析输入错误返回 `invalid_analysis`，`details.errors` 给出字段路径、原因及数量/长度限制；按提示修正后向同一待分析任务重新提交。已有引用、状态和材料版本错误保留原错误码。协议 1 保留历史要点规范化，超过 5 条时在回执中提示截断；协议 2 明确拒绝超过 5 条。
 
 在仓库外工作目录沿用实际 runtime 和 MCP 配置环境运行 `douyin-wiki doctor`、`auth status` 或 `web status`。单页兼容探测使用 `douyin-wiki gateway monitor-events`；完整事件扫描使用 MCP `list_job_events` 分页。
+
+核对安装版本时，读取 MCP `doctor` 的 `build.build_id`，与网页「系统设置」的网页、后台构建编号比较。
+旧连接可能仍在运行升级前的代码。重连后重新查询。作品页写入返回 `source_conflict` 时，
+保留手写内容，向用户说明 `details.source_path` 和 `details.pending_path` 两个相对知识库的路径，
+避免反复提交同一个冲突或直接替换原文件。
 
 任务状态用 `get_job(job_id, gateway_protocol=2)`，进入可处理阶段才用 `get_analysis_context` 读取材料；共享记录先检查执行任务 ID。业务 CLI 已停用，不以旧 CLI 提交命令诊断 Gateway。
 

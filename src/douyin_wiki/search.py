@@ -4,7 +4,8 @@ import json
 import re
 import uuid
 from collections import defaultdict
-from collections.abc import Collection, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
+from contextlib import AbstractContextManager
 from typing import Any
 
 from .adapters.embeddings import EmbeddingService, cosine_similarity
@@ -33,27 +34,37 @@ def _transcript_chunks(
 
 
 class KnowledgeIndexer:
-    def __init__(self, database: Database, embeddings: EmbeddingService) -> None:
+    def __init__(
+        self,
+        database: Database,
+        embeddings: EmbeddingService,
+        *,
+        entry_operations_locked: Callable[[], AbstractContextManager[bool]],
+    ) -> None:
         self.database = database
         self.embeddings = embeddings
+        self.entry_operations_locked = entry_operations_locked
 
     def ensure_embedding_compatibility(self) -> int:
         """Rebuild cached vectors if the effective local embedding model changed."""
         signature = self.embeddings.signature()
-        previous = self.database.get_index_metadata("embedding_signature")
-        if previous == signature:
+        if self.database.get_index_metadata("embedding_signature") == signature:
             return 0
-        entries = self.database.list_entries()
-        for entry in entries:
-            self.index_entry(entry, self.database.get_entry_data(entry.id))
-        final_signature = self.embeddings.signature()
-        if final_signature != signature:
-            # A model may fail midway and switch to the deterministic fallback.
-            # Rebuild the whole corpus once more so vector spaces never remain mixed.
+        with self.entry_operations_locked():
+            if self.database.get_index_metadata("embedding_signature") == signature:
+                return 0
+            entries = self.database.list_entries()
+            # Each entry commits separately. An interrupted rebuild must be retried by either model.
+            self.database.set_index_metadata("embedding_signature", "rebuilding")
             for entry in entries:
                 self.index_entry(entry, self.database.get_entry_data(entry.id))
-        self.database.set_index_metadata("embedding_signature", final_signature)
-        return len(entries)
+            final_signature = self.embeddings.signature()
+            if final_signature != signature:
+                # Rebuild the whole corpus if the model switched to the fallback midway.
+                for entry in entries:
+                    self.index_entry(entry, self.database.get_entry_data(entry.id))
+            self.database.set_index_metadata("embedding_signature", final_signature)
+            return len(entries)
 
     def record_embedding_signature(self) -> None:
         self.database.set_index_metadata("embedding_signature", self.embeddings.signature())

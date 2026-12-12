@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
+import pytest
+
 from douyin_wiki.models import JobStatus
 from douyin_wiki.webapp.app import WEB_VERSION, create_app
 from tests.support.web import _web_fixture, local_client
 from tests.test_web_operation import FakeAuthDownloader, FakeDouyinAuth
+
+pytestmark = pytest.mark.usefixtures("isolated_home")
 
 
 def test_job_detail_exposes_result_warnings_and_review_aligns(tmp_path) -> None:
@@ -177,6 +183,8 @@ def test_auth_and_app_scripts_clarify_channels_and_404(tmp_path) -> None:
 
 def test_doctor_points_web_users_to_auth_page(tmp_path) -> None:
     config, service = _web_fixture(tmp_path)
+    assert Path.home().is_relative_to(tmp_path)
+    assert config.browser_profile_dir.is_relative_to(tmp_path)
     config.browser_profile_dir.mkdir(parents=True, exist_ok=True)
     app = create_app(config, service=service, start_watcher=False)
     with local_client(app) as client:

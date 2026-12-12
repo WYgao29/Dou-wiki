@@ -1821,6 +1821,29 @@ async def test_temporary_shortlink_http_error_retries_same_window(daily, status)
     assert service.database.get_job(job.id).status == JobStatus.QUEUED
 
 
+async def test_daily_login_retry_reports_the_new_network_failure(daily):
+    service, feeds, now = daily
+    service.daily_reports.configure(
+        [ALICE], gateway_context=GatewayContext(gateway="g", conversation_id="r"),
+    )
+    feeds[ALICE] = BrowserAuthRequiredError("需要登录")
+    now[0] = CUTOFF
+    worker = Worker(service)
+    auth = await worker.run_once()
+    assert auth.status == JobStatus.NEEDS_AUTH and auth.result["auth_scope"] == "creator"
+    service.acknowledge_job_event(service.list_job_events()[-1].id)
+    queued = service.retry_job(auth.id)
+    feeds[ALICE] = TimeoutError("主页连接超时")
+    failed = await worker.run_once()
+    assert failed.id == auth.id and failed.error_code == "creator_scan_network"
+    assert failed.error_message == "主页连接超时"
+    event = next(event for event in service.list_job_events() if event.job_id == auth.id)
+    assert event.status == JobStatus.FAILED and event.result.get("reason") == "creator_scan_network"
+    for result in (queued.result, service.get_job(auth.id).result, event.result):
+        assert "auth_scope" not in result and "next_command" not in result
+    assert service.daily_reports.get()["sources"][0]["next_retry_at"]
+
+
 async def test_profile_api_login_error_pauses_for_auth_without_retry(daily):
     service, _, now = daily
     page = ReportProfilePage([(0, {"status_code": 2483, "status_msg": "请重新登录"})])

@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import timedelta
+from pathlib import Path
 from threading import Event, Thread
 
 import pytest
@@ -27,6 +28,19 @@ from tests.support.gateway import complete_gateway_job
 from tests.support.web import _web_fixture, local_client
 from tests.test_creator import DirectResolver
 from tests.test_image_note import make_service
+
+
+@pytest.fixture(autouse=True)
+def isolated_trash(tmp_path, monkeypatch):
+    trash = tmp_path / "trash"
+
+    def move(path):
+        source = Path(path)
+        assert source.resolve().is_relative_to(tmp_path.resolve())
+        trash.mkdir(exist_ok=True)
+        source.rename(trash / source.name)
+
+    monkeypatch.setattr("douyin_wiki.service_maintenance.send2trash", move)
 
 
 async def capture(service, work_id="7672717300746907078"):
@@ -140,7 +154,9 @@ async def test_image_reacquisition_preserves_concurrent_inspiration_and_favorite
     assert [item.text for item in current.inspirations] == ["图文下载期间的新灵感"]
 
 
-async def test_reacquisition_applies_latest_retention_to_media_cleanup(service, monkeypatch):
+async def test_reacquisition_applies_latest_retention_to_media_cleanup(
+    service, monkeypatch, tmp_path,
+):
     entry = await capture(service)
     service.database.mark_media_removed(entry.id)
     original = service.downloader.download
@@ -161,6 +177,7 @@ async def test_reacquisition_applies_latest_retention_to_media_cleanup(service, 
     assert current.retention == RetentionPolicy.DISCARD
     assert current.media_status == "removed"
     assert not (service.config.vault_path / "raw" / "assets" / entry.video_id).exists()
+    assert (tmp_path / "trash" / entry.video_id).is_dir()
 
 
 async def test_reacquisition_does_not_resurrect_concurrently_deleted_entry(service, monkeypatch):

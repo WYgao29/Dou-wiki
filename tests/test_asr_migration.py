@@ -5,6 +5,8 @@ import pytest
 from douyin_wiki.config import AppConfig, MediaSettings, load_config, render_default_config
 from douyin_wiki.setup import doctor
 
+pytestmark = pytest.mark.usefixtures("isolated_home")
+
 ASR = ("mlx-community/Qwen3-ASR-1.7B-bf16", "e1f6c266914abc5a46e8756e02580f834a6cf8a7")
 VAD = ("mlx-community/silero-vad", "7bc17f22d3c0451bd3a6cd71e759b009271ff49a")
 OLD_ASR = ("iic/SenseVoiceSmall", "70514a3da51f1160f51d18449dab6128bbd4928b")
@@ -104,6 +106,9 @@ def test_asr_config_migration_does_not_write_or_change_ocr(tmp_path: Path, caplo
 
 
 def test_doctor_never_probes_retired_asr_engines(tmp_path, monkeypatch):
+    assert Path.home().is_relative_to(tmp_path)
+    assert AppConfig().browser_profile_dir.is_relative_to(tmp_path)
+
     def find(name):
         assert name not in {"funasr", "mlx_whisper"}
         return object()

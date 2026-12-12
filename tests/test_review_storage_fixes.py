@@ -78,14 +78,14 @@ async def test_note_and_source_change_preserve_latest_topic_on_disk(service, mon
         action="test", log_summary="second source", commit_message="second source",
     )
     topic_id = service.create_topic("Sources", [first.id])["topic"]["id"]
-    saved, release, changing, changed = Event(), Event(), Event(), Event()
-    original = service.database.save_topic_artifact
+    publishing, release, changing, changed = Event(), Event(), Event(), Event()
+    write_topic = service.vault.write_topic
 
-    def pause_note(artifact):
-        result = original(artifact)
-        saved.set()
-        assert release.wait(5)
-        return result
+    def pause_note(topic, artifacts, entries, **kwargs):
+        if not publishing.is_set():
+            publishing.set()
+            assert release.wait(5)
+        return write_topic(topic, artifacts, entries, **kwargs)
 
     def change_sources():
         changing.set()
@@ -93,11 +93,11 @@ async def test_note_and_source_change_preserve_latest_topic_on_disk(service, mon
         changed.set()
         return result
 
-    monkeypatch.setattr(service.database, "save_topic_artifact", pause_note)
+    monkeypatch.setattr(service.vault, "write_topic", pause_note)
     with ThreadPoolExecutor(max_workers=2) as pool:
         note = pool.submit(service.save_topic_note, topic_id, "literal note", confirmed=True)
         try:
-            assert saved.wait(2)
+            assert publishing.wait(2)
             selection = pool.submit(change_sources)
             assert changing.wait(2)
             assert not changed.wait(0.2)

@@ -26,7 +26,7 @@ from ..config import (
     default_config_path,
     load_config,
 )
-from ..errors import DouyinWikiError, EntryNotFoundError, JobStateError
+from ..errors import DouyinWikiError, EntryNotFoundError, JobStateError, SourceConflictError
 from ..localization import add_display_labels, label_entry_status
 from ..models import (
     InspirationDraft,
@@ -63,6 +63,7 @@ class SaveTopicNoteRequest(BaseModel):
     content: str = Field(min_length=1, max_length=50_000)
     title: str = Field(default="专题笔记", min_length=1, max_length=200)
     confirmed: bool = False
+    request_id: str | None = Field(default=None, max_length=200)
 
 
 class ConfirmDestructiveActionRequest(BaseModel):
@@ -317,7 +318,7 @@ def create_app(
     else:
         core.database.initialize()
         core.recover_entry_trash_operations()
-    catalog = LibraryCatalog(cfg.vault_path, core.database)
+    catalog = LibraryCatalog(cfg.vault_path, core.database, tags=core.tags)
     catalog.refresh()
     notifier = ChangeNotifier(catalog.compute_fingerprint)
     operations = WebOperationService(core)
@@ -349,6 +350,10 @@ def create_app(
         openapi_url=None,
         lifespan=lifespan,
     )
+
+    @app.exception_handler(SourceConflictError)
+    async def handle_source_conflict(_: Request, exc: SourceConflictError) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": str(exc), **exc.details})
 
     @app.exception_handler(RequestValidationError)
     async def handle_request_validation_error(
@@ -833,6 +838,7 @@ def create_app(
                 payload.content,
                 title=payload.title,
                 confirmed=payload.confirmed,
+                request_id=payload.request_id,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc

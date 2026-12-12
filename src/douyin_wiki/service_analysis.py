@@ -228,17 +228,17 @@ class AnalysisMixin:
             "correction_producer": producer,
             "correction_model": model,
         }
-        updated = self.database.update_job(
+        return self.database.update_job(
             job_id,
+            status=JobStatus.AWAITING_AGENT_ANALYSIS,
             progress=0.68,
             artifacts=artifact_update,
             result={"phase": "analysis"},
             expected_updated_at=job.updated_at,
             expected_statuses={JobStatus.AWAITING_AGENT_ANALYSIS},
             unlock=True,
+            emit_event=True,
         )
-        self.database.emit_job_event(job_id, JobStatus.AWAITING_AGENT_ANALYSIS, updated.result)
-        return updated
 
     def submit_gateway_analysis(
         self,

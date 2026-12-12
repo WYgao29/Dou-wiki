@@ -132,6 +132,8 @@
     D.$("system-health").replaceChildren(
       row("后台处理程序", worker.running ? "运行中" : "未运行", worker.running ? "authorized" : "failed"),
       row("最后心跳", shortTime(worker.last_heartbeat_display)),
+      row("网页构建编号", health.web?.build?.build_id || "未记录"),
+      row("后台构建编号", worker.build?.build_id || "未记录"),
       row("队列", String(worker.queue_length ?? 0)),
       row("正在执行", worker.running_job_id ? "有任务" : "空闲"),
       row("分析方式", analysis.mode_label || "未设置"),

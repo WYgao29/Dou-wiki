@@ -8,6 +8,7 @@ import re
 import subprocess
 import tempfile
 import threading
+import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -21,6 +22,8 @@ import yaml
 
 from .collection_models import CollectionProfile, CollectionWork
 from .daily_report_file import DailyReportPublication
+from .errors import EntryNotFoundError, SourceConflictError
+from .file_publication import FilePublication, PublicationKind
 from .localization import (
     label_entry_status,
     label_media_status,
@@ -41,6 +44,7 @@ from .models import (
     SourceKind,
     TopicArtifact,
 )
+from .source_document import generated_body, merge_source, update_properties
 from .time_utils import (
     beijing_date,
     beijing_iso,
@@ -58,6 +62,7 @@ VAULT_AGENTS = """# 抖库维护规则
 - `raw/` 是不可变来源；日常维护不得覆盖或单独删除原始分享文本、ASR、校正版逐字稿和 OCR。
   只有用户在 Web 中明确确认删除整条资料时，才可将整组资料移入抖库废纸篓。
 - `wiki/sources/` 是每条作品的主资料页。
+- 作品页的手写批注放在属性区下方、自动生成区之前或之后。保留自动生成区的边界标记。
 - `creators/` 中每个博主拥有独立、自包含的资料目录。
 - `topics/` 保存用户选定来源的研究专题和逐字专题笔记，不自动生成成果。
 - `wiki/concepts/`、`wiki/entities/`、`wiki/syntheses/` 保存跨资料知识。
@@ -125,11 +130,22 @@ entry_operation_observer: ContextVar[Callable[[], Callable[[], None]] | None] = 
 _document_writes: ContextVar[dict[Path, bytes | None] | None] = ContextVar(
     "document_writes", default=None
 )
+_file_publication: ContextVar[FilePublication | None] = ContextVar(
+    "file_publication", default=None
+)
 
 
 class VaultWriter:
-    def __init__(self, vault_path: Path) -> None:
+    def __init__(
+        self,
+        vault_path: Path,
+        *,
+        publication_committed: Callable[[PublicationKind, str], bool] | None = None,
+        previous_source: Callable[[str], tuple[EntryRecord, dict[str, Any]]] | None = None,
+    ) -> None:
         self.vault_path = vault_path
+        self._publication_committed = publication_committed
+        self._previous_source = previous_source
         self.last_commit_status = "unchanged"
         self.last_commit_error: str | None = None
         self.last_entry_load_errors: list[dict[str, str]] = []
@@ -145,7 +161,7 @@ class VaultWriter:
     @contextmanager
     def reversible_writes(self) -> Iterator[None]:
         """Restore all documents if their SQLite transaction cannot be published."""
-        if _document_writes.get() is not None:
+        if _document_writes.get() is not None or _file_publication.get() is not None:
             yield
             return
         previous: dict[Path, bytes | None] = {}
@@ -163,14 +179,51 @@ class VaultWriter:
             _document_writes.reset(token)
 
     @staticmethod
-    def _remember_write(path: Path) -> None:
+    def _remember_write(path: Path) -> Path | None:
+        if publication := _file_publication.get():
+            return publication.remember(path)
         previous = _document_writes.get()
         if previous is not None and path not in previous:
             previous[path] = path.read_bytes() if path.exists() else None
+        return None
+
+    @contextmanager
+    def recoverable_writes(
+        self, kind: PublicationKind, record_id: str
+    ) -> Iterator[FilePublication]:
+        """Keep file backups until the corresponding SQLite write has committed."""
+        if self._publication_committed is None:
+            raise RuntimeError("文件恢复需要检查数据库提交状态")
+        publication = FilePublication(self)
+        publication.begin(kind, record_id)
+        token = _file_publication.set(publication)
+        try:
+            yield publication
+        finally:
+            _file_publication.reset(token)
+            publication.recover(self._publication_committed)
+
+    @contextmanager
+    def entry_publication(self) -> Iterator[str | None]:
+        """The entry lock serializes both the journal and its single SQLite receipt."""
+        if _file_publication.get() is not None:
+            # Media restore already owns the journal and commits the job with the entry.
+            yield None
+            return
+        receipt = uuid.uuid4().hex
+        with self.recoverable_writes("entry", receipt):
+            yield receipt
 
     def copy_file(self, source: Path, target: Path) -> None:
         """Copy a managed file atomically and include it in publication rollback."""
         self._atomic_write_bytes(target, source.read_bytes())
+
+    @staticmethod
+    def retire_media(path: Path, trash: Callable[[str], None]) -> None:
+        if publication := _file_publication.get():
+            publication.retire_media(path, trash)
+        else:
+            trash(str(path))
 
     @contextmanager
     def locked(self, *, blocking: bool = True) -> Iterator[bool]:
@@ -218,6 +271,11 @@ class VaultWriter:
                 observer = entry_operation_observer.get()
                 if observer is not None:
                     finished = observer()
+                if self._publication_committed is not None:
+                    publication = FilePublication(self)
+                    if publication.pending():
+                        with self.locked():
+                            publication.recover(self._publication_committed)
                 yield True
             finally:
                 try:
@@ -384,10 +442,11 @@ class VaultWriter:
         for path in candidates:
             if not path.is_file():
                 continue
-            content = path.read_text(encoding="utf-8")
-            if not content.startswith("---\n"):
+            content = path.read_bytes().decode()
+            newline = "\r\n" if content.startswith("---\r\n") else "\n"
+            if not content.startswith("---" + newline):
                 continue
-            boundary = content.find("\n---\n", 4)
+            boundary = content.find(newline + "---" + newline, 4)
             if boundary < 0:
                 continue
             header, body = content[:boundary], content[boundary:]
@@ -395,7 +454,8 @@ class VaultWriter:
             for field, values in replacements.items():
                 for code, label in values.items():
                     updated = re.sub(
-                        rf"(?m)^({re.escape(field)}:\s*)['\"]?{re.escape(code)}['\"]?\s*$",
+                        rf"(?m)^({re.escape(field)}:[ \t]*)['\"]?{re.escape(code)}['\"]?"
+                        rf"(?=[ \t]*\r?$)",
                         rf"\g<1>{label}",
                         updated,
                     )
@@ -431,6 +491,28 @@ class VaultWriter:
         changed: list[Path] = []
         for path in dict.fromkeys(candidates):
             if not path.is_file():
+                continue
+            if path.parent.name == "sources":
+                # Source bodies may contain user-authored examples of any of the
+                # timestamp patterns below. Only convert known system properties.
+                original = path.read_bytes().decode()
+                header, boundary, _ = original.replace("\r\n", "\n").partition("\n---\n")
+                if not boundary or not header.startswith("---\n"):
+                    continue
+                try:
+                    fields = yaml.safe_load(header)
+                except yaml.YAMLError:
+                    continue
+                if isinstance(fields, dict):
+                    keys = {
+                        "created", "updated", "published", "published_at",
+                        "captured_at", "media_expires_at",
+                    }
+                    owned = {key: value for key, value in fields.items() if key in keys}
+                    localized = user_times_to_beijing(owned)
+                    if _date_values(owned) != localized:
+                        self._atomic_write(path, update_properties(original, localized))
+                        changed.append(path)
                 continue
             original = path.read_text(encoding="utf-8")
             match = re.match(
@@ -472,43 +554,107 @@ class VaultWriter:
         frontmatter, _ = self._parse_document(index)
         return frontmatter.get("creator_view_version") != 2
 
+    def _machine_path(self, entry: EntryRecord, data: dict[str, Any]) -> Path:
+        creator_folder = str(data.get("creator", {}).get("folder_path") or "")
+        root = self.vault_path / (creator_folder or "wiki")
+        return root / ".data/sources" / f"{entry.video_id}.md"
+
+    def _source_conflict(self, path: Path, proposed: str, reason: str) -> SourceConflictError:
+        relative = path.relative_to(self.vault_path)
+        pending = (
+            Path(".douyin-wiki/file-publication-conflicts") / uuid.uuid4().hex
+            / "pending" / relative
+        )
+        output = self.vault_path / pending
+        self._reject_vault_symlinks(output, field="pending_source")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        # The proposal must survive the rollback of the rejected publication.
+        with output.open("xb") as handle:
+            handle.write(proposed.encode())
+            handle.flush()
+            os.fsync(handle.fileno())
+        return SourceConflictError(
+            f"{reason}。原文件保留在 {relative}，待更新版本在 {pending}。请核对后重试。",
+            details={"source_path": str(relative), "pending_path": str(pending)},
+        )
+
+    def _save_source(
+        self, entry: EntryRecord, data: dict[str, Any], *, favorite_only: bool = False
+    ) -> bool:
+        path = self.vault_path / entry.source_path
+        self._reject_vault_symlinks(path, field="source_path")
+        original = path.read_bytes() if path.exists() else None
+
+        def previous() -> str:
+            if self._previous_source:
+                try:
+                    return self._render_source(*self._previous_source(entry.id))
+                except EntryNotFoundError:
+                    pass
+            return self._render_source(entry, data)
+
+        try:
+            current = original.decode() if original is not None else None
+            if favorite_only and current:
+                proposed = update_properties(current, {
+                    "favorite": entry.favorite,
+                    "media_retention": label_retention(entry.retention),
+                    "media_expires_at": beijing_iso(entry.media_expires_at),
+                    "media_status": label_media_status(entry.media_status),
+                    "updated": beijing_date(entry.updated_at),
+                }, video_id=entry.video_id)
+            else:
+                proposed = merge_source(current, self._render_source(entry, data), previous)
+        except (ValueError, yaml.YAMLError) as exc:
+            pending = merge_source(None, self._render_source(entry, data), previous)
+            reason = str(exc) if type(exc) is ValueError else "无法读取作品页"
+            raise self._source_conflict(path, pending, reason) from exc
+        if proposed == current:
+            return False
+        if publication := _file_publication.get():
+            publication.expect_source(path, original)
+        try:
+            self._atomic_write(path, proposed)
+        except FileExistsError as exc:
+            raise self._source_conflict(path, proposed, "保存时作品页又被编辑") from exc
+        return True
+
+    def write_favorite(self, entry: EntryRecord, data: dict[str, Any]) -> list[Path]:
+        """Do not regenerate a reader's Markdown or backlinks for a favorite toggle."""
+        source = self.vault_path / entry.source_path
+        machine = self._machine_path(entry, data)
+        self._reject_vault_symlinks(machine, field="machine_path")
+        if not source.is_file():
+            return self.write_entry(entry, data).changed_paths
+        changed = [source] if self._save_source(entry, data, favorite_only=True) else []
+        if not machine.is_file():
+            self._atomic_write(machine, self._render_machine(entry, data))
+            return [*changed, machine]
+        original = machine.read_bytes().decode()
+        if original.startswith("---"):
+            updated = update_properties(original, {"updated": beijing_iso(entry.updated_at)})
+            if updated != original:
+                self._atomic_write(machine, updated)
+                changed.append(machine)
+        return changed
+
     def write_entry(self, entry: EntryRecord, data: dict[str, Any]) -> WrittenEntry:
         raw_path = self.vault_path / entry.raw_path
         source_path = self.vault_path / entry.source_path
-        creator_folder = str(data.get("creator", {}).get("folder_path") or "")
-        machine_relative = (
-            Path(creator_folder) / ".data" / "sources" / f"{entry.video_id}.md"
-            if creator_folder
-            else Path("wiki") / ".data" / "sources" / f"{entry.video_id}.md"
-        )
-        machine_path = self.vault_path / machine_relative
+        machine_path = self._machine_path(entry, data)
+        self._reject_vault_symlinks(machine_path, field="machine_path")
         changed: list[Path] = []
-        # Render every document before replacing any path. Keep the previous bytes
-        # so a later filesystem failure can restore the complete visible pair.
         raw_content = None if raw_path.exists() else self._render_raw(entry, data)
-        source_content = self._render_source(entry, data)
         machine_content = self._render_machine(entry, data)
-        previous = {
-            path: path.read_text(encoding="utf-8") if path.exists() else None
-            for path in (raw_path, source_path, machine_path)
-        }
-        try:
+        with self.reversible_writes():
             if raw_content is not None:
                 self._atomic_write(raw_path, raw_content)
                 changed.append(raw_path)
-            if previous[source_path] != source_content:
-                self._atomic_write(source_path, source_content)
+            if self._save_source(entry, data):
                 changed.append(source_path)
-            if previous[machine_path] != machine_content:
+            if not machine_path.exists() or machine_path.read_bytes() != machine_content.encode():
                 self._atomic_write(machine_path, machine_content)
                 changed.append(machine_path)
-        except Exception:
-            for path, content in previous.items():
-                if content is None:
-                    path.unlink(missing_ok=True)
-                else:
-                    self._atomic_write(path, content)
-            raise
 
         changed.extend(self.restore_entry_links(entry, data))
         # Re-capturing the same work makes an earlier permanent-deletion proof
@@ -518,7 +664,10 @@ class VaultWriter:
         self._reject_vault_symlinks(receipt, field="deleted_entry_receipt")
         if receipt.exists():
             self._remember_write(receipt)
-            receipt.unlink()
+            if publication := _file_publication.get():
+                publication.replace(receipt, None)
+            else:
+                receipt.unlink()
             changed.append(receipt)
         return WrittenEntry(
             raw_path=raw_path,
@@ -575,7 +724,9 @@ class VaultWriter:
         for path in candidates:
             if not path.exists():
                 continue
-            original = path.read_text(encoding="utf-8")
+            original = path.read_bytes().decode()
+            if path.parent.name == "sources" and "douyin-wiki:generated:" in original:
+                continue
             updated = original
             for old, new in replacements:
                 updated = updated.replace(old, new)
@@ -724,6 +875,7 @@ class VaultWriter:
             self._atomic_write(log_path, "---\ntype: creator-log\n---\n\n# 操作日志\n")
             changed.append(log_path)
         if append_log:
+            self._remember_write(log_path)
             with log_path.open("a", encoding="utf-8") as handle:
                 handle.write(
                     f"\n## {format_beijing(utc_now())} · {action}\n\n"
@@ -752,7 +904,7 @@ class VaultWriter:
 
     def refresh_source(self, entry: EntryRecord, data: dict[str, Any]) -> Path:
         path = self.vault_path / entry.source_path
-        self._atomic_write(path, self._render_source(entry, data))
+        self._save_source(entry, data)
         return path
 
     def remove_entry_links(self, entry: EntryRecord, data: dict[str, Any]) -> list[Path]:
@@ -811,7 +963,6 @@ class VaultWriter:
 
     def append_log(self, action: str, title: str, summary: str, paths: list[Path]) -> Path:
         path = self.vault_path / "log.md"
-        self._remember_write(path)
         relative_paths = [str(item.relative_to(self.vault_path)) for item in paths]
         block = (
             f"\n## [{beijing_date()}] {action} | {title}\n\n"
@@ -819,8 +970,13 @@ class VaultWriter:
             f"- 修改文件：{', '.join(relative_paths)}\n"
             "- 开放问题：无\n"
         )
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(block)
+        if _file_publication.get() is not None:
+            previous = path.read_bytes() if path.exists() else b""
+            self._atomic_write_bytes(path, previous + block.encode("utf-8"))
+        else:
+            self._remember_write(path)
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(block)
         return path
 
     @staticmethod
@@ -860,11 +1016,34 @@ class VaultWriter:
         self._atomic_write(path, "\n".join(content).rstrip() + "\n")
         return path
 
+    @staticmethod
+    def _topic_note_body(frontmatter: dict[str, Any], body: str) -> str:
+        if frontmatter.get("content_format") == "literal":
+            heading = f"# {frontmatter['title']}\n\n"
+            if body.startswith(heading):
+                return body[len(heading):]
+            return re.sub(r"^#[ \t]+[^\r\n]*\r?\n\r?\n", "", body, count=1)
+        # Older note files added a trailing newline to the body.
+        body = body.replace("\r\n", "\n").replace("\r", "\n")
+        return re.sub(r"^\s*#\s+.*?\n+", "", body, count=1).rstrip()
+
+    def read_topic_note(self, note: TopicArtifact) -> tuple[str, str | None]:
+        path = self.vault_path / "topics" / note.topic_id / "artifacts" / f"{note.id}.md"
+        self._reject_vault_symlinks(path, field="topic_note")
+        if not path.exists():
+            return note.content_markdown, None
+        metadata, body = self._parse_document_strict(path, preserve_newlines=True)
+        if metadata.get("artifact_id") != note.id or metadata.get("topic_id") != note.topic_id:
+            raise ValueError(f"笔记文件与专题记录不一致：{path.name}")
+        return self._topic_note_body(metadata, body), metadata.get("request_content_sha256")
+
     def write_topic(
         self,
         topic: ResearchTopic,
         artifacts: list[TopicArtifact],
         entries: dict[str, EntryRecord],
+        *,
+        request_hashes: dict[str, str] | None = None,
     ) -> list[Path]:
         topic_dir = self.vault_path / "topics" / topic.id
         index_path = topic_dir / "index.md"
@@ -929,6 +1108,9 @@ class VaultWriter:
                     "artifact_id": artifact.id,
                     "artifact_kind": artifact.kind,
                     "title": artifact.title,
+                    "content_format": "literal",
+                    **({"request_content_sha256": request_hashes[artifact.id]}
+                       if request_hashes and artifact.id in request_hashes else {}),
                     "status": ("需要更新" if artifact.status == "needs_update" else "当前版本"),
                     "source_revision": artifact.source_revision,
                     "source_revisions": [
@@ -946,7 +1128,7 @@ class VaultWriter:
                     "updated_at": artifact.updated_at,
                 }
             )
-            artifact_document += f"\n# {artifact.title}\n\n{artifact.content_markdown.rstrip()}\n"
+            artifact_document += f"\n# {artifact.title}\n\n{artifact.content_markdown}"
             self._atomic_write(artifact_path, artifact_document)
             changed.append(artifact_path)
         return changed
@@ -1198,7 +1380,7 @@ class VaultWriter:
         if not isinstance(analysis_payload, dict):
             raise ValueError("机器侧车缺少 analysis 模型")
         analysis = AnalysisResult.model_validate(analysis_payload)
-        title_match = re.search(r"^#\s+(.+)$", source_body, re.M)
+        title_match = re.search(r"^#\s+(.+)$", generated_body(source_body), re.M)
         title = title_match.group(1).strip() if title_match else analysis.title
         captured_at = parse_datetime(source_frontmatter.get("captured_at")) or utc_now()
         updated_at = parse_datetime(machine_frontmatter.get("updated")) or captured_at
@@ -1531,7 +1713,9 @@ class VaultWriter:
                     referenced_artifact_paths.add(artifact_path)
                     if not artifact_path.is_file():
                         raise FileNotFoundError(f"专题成果文件不存在：{artifact_path.name}")
-                    artifact_frontmatter, body = self._parse_document_strict(artifact_path)
+                    artifact_frontmatter, body = self._parse_document_strict(
+                        artifact_path, preserve_newlines=True,
+                    )
                     for field in (
                         "type",
                         "topic_id",
@@ -1567,7 +1751,7 @@ class VaultWriter:
                         metadata.get("status"),
                     }:
                         raise ValueError("artifact.status 与元数据不一致")
-                    content = re.sub(r"^\s*#\s+.*?\n+", "", body, count=1).rstrip()
+                    content = self._topic_note_body(artifact_frontmatter, body)
                     artifact = TopicArtifact.model_validate(
                         {**metadata, "content_markdown": content}
                     )
@@ -2203,8 +2387,11 @@ class VaultWriter:
         return value
 
     @staticmethod
-    def _parse_document_strict(path: Path) -> tuple[dict[str, Any], str]:
-        content = path.read_text(encoding="utf-8")
+    def _parse_document_strict(
+        path: Path, *, preserve_newlines: bool = False
+    ) -> tuple[dict[str, Any], str]:
+        with path.open("r", encoding="utf-8", newline="" if preserve_newlines else None) as handle:
+            content = handle.read()
         match = re.match(r"^---\s*\n(?P<frontmatter>.*?)\n---\s*\n(?P<body>.*)$", content, re.S)
         if not match:
             raise ValueError("文档缺少 YAML frontmatter")
@@ -2218,16 +2405,21 @@ class VaultWriter:
 
     def _atomic_write_bytes(self, path: Path, content: bytes) -> None:
         self._reject_vault_symlinks(path, field="write_path")
-        self._remember_write(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+        temporary = self._remember_write(path)
+        if temporary is None:
+            descriptor, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+            temporary = Path(name)
+        else:
+            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
             with os.fdopen(descriptor, "wb") as handle:
                 handle.write(content)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(temporary_name, path)
+            if publication := _file_publication.get():
+                publication.replace(path, temporary)
+            else:
+                temporary.replace(path)
         finally:
-            temporary = Path(temporary_name)
-            if temporary.exists():
-                temporary.unlink()
+            temporary.unlink(missing_ok=True)

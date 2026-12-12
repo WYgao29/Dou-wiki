@@ -25,6 +25,7 @@ from .config import (
     render_default_config,
 )
 from .errors import ExternalToolError
+from .runtime import LOADED_BUILD
 
 
 def qwen3_health(settings) -> dict[str, Any]:
@@ -417,7 +418,7 @@ def _toml_inline_comment(line: str) -> str:
 
 
 def doctor(config: AppConfig) -> dict[str, Any]:
-    checks: dict[str, Any] = {}
+    checks: dict[str, Any] = {"build": dict(LOADED_BUILD)}
     checks["analysis_mode"] = {
         "ok": True,
         "mode": config.analysis_mode.value,
@@ -576,6 +577,24 @@ def doctor(config: AppConfig) -> dict[str, Any]:
     return checks
 
 
+def _load_launch_agent(path: Path) -> None:
+    try:
+        subprocess.run(["launchctl", "unload", str(path)], capture_output=True, check=False)
+        target = f"gui/{os.getuid()}/{path.stem}"
+        for action, argument in (("load", str(path)), ("print", target)):
+            result = subprocess.run(
+                ["launchctl", action, argument], capture_output=True, text=True, check=False,
+            )
+            detail = (result.stderr or "").strip() or (result.stdout or "").strip()
+            # Legacy load can report a failure while returning zero.
+            load_error = action == "load" and re.search(r"\b(failed|error)\b", detail, re.I)
+            if result.returncode or load_error:
+                detail = detail or f"退出状态 {result.returncode}"
+                raise ExternalToolError(f"launchctl 未能加载 {path.stem}。{detail}")
+    except OSError as exc:
+        raise ExternalToolError(f"无法为 {path.stem} 运行 launchctl。{exc}") from exc
+
+
 class LaunchAgentInstaller:
     WORKER_LABEL = "com.local.douyin-wiki.worker"
     MAINTENANCE_LABEL = "com.local.douyin-wiki.maintenance"
@@ -641,8 +660,7 @@ class LaunchAgentInstaller:
         for path, payload in ((worker_path, worker), (maintenance_path, maintenance)):
             with path.open("wb") as handle:
                 plistlib.dump(payload, handle)
-            subprocess.run(["launchctl", "unload", str(path)], capture_output=True, check=False)
-            subprocess.run(["launchctl", "load", str(path)], capture_output=True, check=False)
+            _load_launch_agent(path)
         return [worker_path, maintenance_path]
 
     def uninstall(self) -> list[Path]:
@@ -706,8 +724,7 @@ class WebLaunchAgentInstaller:
         }
         with self.path.open("wb") as handle:
             plistlib.dump(payload, handle)
-        subprocess.run(["launchctl", "unload", str(self.path)], capture_output=True, check=False)
-        subprocess.run(["launchctl", "load", str(self.path)], capture_output=True, check=False)
+        _load_launch_agent(self.path)
         return self.path
 
     def uninstall(self) -> Path | None:

@@ -5,11 +5,13 @@ import copy
 import json
 import shutil
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
+from douyin_wiki import mcp_server
 from douyin_wiki.adapters.embeddings import EmbeddingService
 from douyin_wiki.adapters.share import ResolvedShare
 from douyin_wiki.config import EmbeddingSettings
@@ -879,20 +881,50 @@ async def test_selected_long_video_continues_without_confirmation(service, durat
 
 
 @pytest.mark.asyncio
-async def test_video_cookie_failure_enters_needs_auth_and_can_retry(service) -> None:
+@pytest.mark.parametrize("legacy_result", [False, True])
+async def test_video_cookie_failure_enters_needs_auth_and_can_retry(
+    service, monkeypatch, legacy_result,
+) -> None:
     launcher = InspectingAuthGuidanceLauncher(service.database)
     service.auth_guidance_launcher = launcher
     service.downloader = CookieExpiredDownloader()
-    job = service.capture_douyin("https://v.douyin.com/uvHsRpXIn8s/")
+    job = service.capture_douyin(
+        "https://v.douyin.com/uvHsRpXIn8s/",
+        gateway_context=GatewayContext(gateway="test-agent", conversation_id="thread-1"),
+    )
     paused = await Worker(service).run_once()
     assert paused.status == JobStatus.NEEDS_AUTH
     assert paused.error_code == "cookie_required"
     assert paused.result["auth_scope"] == "video"
     assert paused.result["next_command"] == "douyin-wiki auth video"
-    assert paused.result["retry_command"].endswith(job.id)
+    assert paused.result["retry_tool"] == "retry_job"
+    assert paused.result["retry_arguments"] == {"job_id": job.id}
     assert launcher.calls == [("video", job.id, JobStatus.NEEDS_AUTH, paused.result)]
+    if legacy_result:
+        legacy = {**paused.result, "retry_command": f"douyin-wiki jobs retry {job.id}"}
+        del legacy["retry_arguments"], legacy["retry_tool"]
+        service.database.update_job(
+            job.id, status=JobStatus.NEEDS_AUTH, result=legacy, emit_event=True,
+        )
+
+    monkeypatch.setattr(mcp_server, "_SERVICE", service)
+    for protocol in (1, 2):
+        response = await mcp_server.mcp.call_tool(
+            "get_job", {"job_id": job.id, "gateway_protocol": protocol},
+        )
+        result = response.structured_content["result"]
+        assert result["next_command"] == "douyin-wiki auth video"
+        assert result["retry_tool"] == "retry_job"
+        assert result["retry_arguments"] == {"job_id": job.id}
+        assert "retry_command" not in result
+    assert service.list_jobs(JobStatus.NEEDS_AUTH)[0].result == paused.result
+    event, = service.list_job_events()
+    assert event.result == paused.result
+    assert service.acknowledge_job_event(event.id).result == event.result
     service.downloader = FakeDownloader()
-    assert service.retry_job(job.id).status == JobStatus.QUEUED
+    retried = await mcp_server.mcp.call_tool(result["retry_tool"], result["retry_arguments"])
+    assert retried.structured_content["status"] == JobStatus.QUEUED
+    assert "retry_tool" not in retried.structured_content["result"]
 
 
 @pytest.mark.asyncio
@@ -1198,6 +1230,80 @@ async def test_embedding_signature_change_rebuilds_all_cached_vectors(service) -
     assert rows
     assert {len(json.loads(row["embedding_json"])) for row in rows} == {32}
     assert service.database.get_index_metadata("embedding_signature").endswith("dim=32")
+
+
+@pytest.mark.parametrize("legacy_marker", [False, True], ids=["current", "pre-upgrade"])
+def test_interrupted_index_rebuild_cannot_mix_models_on_the_next_search(
+    service, monkeypatch, legacy_marker,
+):
+    from tests.test_topics import _add_entry
+
+    for n in (1, 2):
+        _add_entry(service, f"dy-{n}", f"证据{n}", "搜索证据")
+    service.indexer.record_embedding_signature()
+    previous = service.embeddings
+    replacement = EmbeddingService(EmbeddingSettings(provider="hash", fallback_dimensions=256))
+    other = DouyinWikiService(service.config, embeddings=replacement)
+    read = other.database.get_entry_data
+    processed = []
+
+    def interrupt(entry_id):
+        if processed:
+            raise RuntimeError("第二篇开始前中断")
+        processed.append(entry_id)
+        return read(entry_id)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(other.database, "get_entry_data", interrupt)
+        with pytest.raises(RuntimeError, match="第二篇开始前中断"):
+            other.search_knowledge("搜索证据")
+
+    if legacy_marker:
+        service.database.set_index_metadata("embedding_signature", "v1:char-ngram-fallback:dim=128")
+    for instance, model in ((service, previous), (other, replacement)):
+        assert instance.search_knowledge("搜索证据")
+        rows = instance.database.fetch_chunks(include_stale=True)
+        assert {row["entry_id"] for row in rows} == {"dy-1", "dy-2"}
+        assert {len(json.loads(row["embedding_json"])) for row in rows} == {
+            model.settings.fallback_dimensions
+        }
+        assert instance.database.get_index_metadata("embedding_signature") == model.signature()
+
+
+async def test_search_rebuild_serializes_with_inspiration_update(service, monkeypatch) -> None:
+    job = service.capture_douyin("https://www.douyin.com/video/7672717300746907078")
+    await Worker(service).run_once()
+    complete = await complete_gateway_job(service, job.id)
+    entry_id = complete.result["entry_id"]
+    service.database.set_index_metadata("embedding_signature", "previous-model")
+    inspiration = InspirationInput(text="重建期间保存的灵感")
+    paused, release = threading.Event(), threading.Event()
+    index_entry = service.indexer.index_entry
+
+    def pause_rebuild(entry, data, *, persist=True):
+        if persist and not paused.is_set():
+            paused.set()
+            assert release.wait(5)
+        return index_entry(entry, data, persist=persist)
+
+    monkeypatch.setattr(service.indexer, "index_entry", pause_rebuild)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        search = pool.submit(service.search_knowledge, inspiration.text)
+        try:
+            assert paused.wait(5)
+            with service.vault.entry_operations_locked(blocking=False) as acquired:
+                assert not acquired
+            edit = pool.submit(service.add_inspiration, entry_id, inspiration)
+        finally:
+            release.set()
+        search.result(timeout=5)
+        edit.result(timeout=5)
+
+    assert service.database.get_entry(entry_id).inspirations == [inspiration]
+    assert any(
+        chunk["kind"] == "inspiration" and chunk["text"] == inspiration.text
+        for chunk in service.database.fetch_chunks(entry_ids=[entry_id])
+    )
 
 
 @pytest.mark.asyncio

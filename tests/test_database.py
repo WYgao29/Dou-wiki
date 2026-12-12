@@ -409,6 +409,65 @@ def test_recovery_requeues_job_after_mid_stage_crash(tmp_path: Path) -> None:
     assert recovered and recovered.id == job.id
 
 
+@pytest.mark.parametrize("legacy_dispatch", [False, True])
+def test_recovery_publishes_cancel_event_after_worker_exits(tmp_path, legacy_dispatch):
+    database = Database(tmp_path / "state.sqlite3")
+    database.initialize()
+    gateway = GatewayContext(gateway="test", conversation_id="recovered-cancellation")
+    batch = {"parent_job_id": "parent", "batch_silent": True}
+    job = database.create_job(
+        CaptureRequest(share_text="https://www.douyin.com/video/123", gateway_context=gateway),
+        kind="creator_import" if legacy_dispatch else "capture",
+        artifacts={"creator_context": batch},
+    )
+    result = {"work_id": "123"}
+    database.update_job(job.id, status=JobStatus.NEEDS_AUTH, result=result)
+    [previous] = database.list_job_events()
+    database.requeue_job(job.id)
+    if legacy_dispatch:
+        database.update_job(
+            job.id, status=JobStatus.DISPATCHING, artifacts={"cancel_requested": True}
+        )
+    else:
+        assert database.claim_next_job(worker_id="worker-a", lease_seconds=60)
+        database.update_job(job.id, status=JobStatus.DOWNLOADING)
+        assert database.request_cancel(job.id).status == JobStatus.DOWNLOADING
+        assert database.recover_expired_jobs() == 0
+
+    expired = datetime.now(UTC) + timedelta(minutes=2)
+    assert database.recover_expired_jobs(expired) == 1
+    assert database.get_job(job.id).status == JobStatus.CANCELLED
+    [event] = database.list_job_events()
+    assert event.status == JobStatus.CANCELLED and event.gateway_context == gateway
+    assert event.result == {**result, "creator_context": batch}
+    assert database.get_job_event(previous.id).superseded_at
+    assert database.recover_expired_jobs(expired) == 0
+    assert database.list_job_events() == [event]
+
+
+def test_recovered_creator_selection_notifies_the_original_conversation_once(tmp_path):
+    database = Database(tmp_path / "state.sqlite3")
+    database.initialize()
+    gateway = GatewayContext(gateway="test", conversation_id="original")
+    job = database.create_job(
+        CaptureRequest(share_text="https://www.douyin.com/user/test", gateway_context=gateway),
+        kind="creator_import",
+    )
+    selection = {"selection": {"pending": 1}}
+    database.update_job(job.id, status=JobStatus.NEEDS_SELECTION, result=selection)
+    [previous] = database.list_job_events()
+    database.acknowledge_job_event(previous.id)
+    database.update_job(job.id, status=JobStatus.DISPATCHING, unlock=True)
+    assert database.recover_expired_jobs() == 1
+    assert database.get_job(job.id).status == JobStatus.NEEDS_SELECTION
+    [event] = database.list_job_events()
+    assert event.id > previous.id and event.job_id == job.id
+    assert event.status == JobStatus.NEEDS_SELECTION and event.gateway_context == gateway
+    assert event.result == selection
+    database.acknowledge_job_event(event.id)
+    assert database.recover_expired_jobs() == 0 and not database.list_job_events()
+
+
 def test_live_worker_lease_is_not_stolen(tmp_path: Path) -> None:
     database = Database(tmp_path / "state.sqlite3")
     database.initialize()

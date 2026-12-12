@@ -25,6 +25,8 @@ from douyin_wiki.setup import (
 )
 from douyin_wiki.vault import VaultWriter
 
+pytestmark = pytest.mark.usefixtures("isolated_home")
+
 runner = CliRunner()
 
 
@@ -363,6 +365,8 @@ def test_configure_model_does_not_expose_api_key_option() -> None:
 
 
 def test_first_init_guides_new_vault_and_is_idempotent(tmp_path: Path) -> None:
+    assert Path.home().is_relative_to(tmp_path)
+    assert AppConfig().browser_profile_dir.is_relative_to(tmp_path)
     parent = tmp_path / "Obsidian"
     config_path = tmp_path / "config.toml"
     result = runner.invoke(
