@@ -1672,3 +1672,71 @@ async def test_creator_report_web_entry_shows_subscription_and_historical_report
     await page.get_by_role("link", name=f"下一期 {second}").click()
     await expect(page.get_by_role("heading", name=second)).to_be_visible()
     assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+
+@pytest.mark.parametrize("width", [960, 1440])
+async def test_daily_report_select_and_follow_topic_quote_to_original(ui, width):
+    page, service, _client, calls = ui
+    entry = service.database.get_entry("dy-123")
+    data = service.database.get_entry_data(entry.id)
+    quote = "在时间线直接编辑。"
+    data["transcript_corrected"] = [{
+        "id": 0, "text": quote + "需要人工预览。", "start_ms": 30000, "end_ms": 60000,
+        "timestamp_precision": "window",
+    }]
+    data["analysis"]["knowledge_atoms"] = [{
+        "id": "editing", "statement": "可直接编辑", "provenance": "audio",
+        "timestamp_ms": 30000, "quote": quote,
+    }, {
+        "id": "preview", "statement": "要检查预览", "provenance": "audio",
+        "timestamp_ms": 30000, "quote": "需要人工预览。",
+    }]
+    service.database.upsert_entry(entry, data)
+    with service.database.connect() as conn:
+        conn.execute("""INSERT INTO creator_daily_reports(day,window_start,window_end,timezone)
+            VALUES ('2026-11-25','2026-11-24T01:00:00Z','2026-11-25T01:00:00Z','Asia/Shanghai')""")
+        conn.execute("""INSERT INTO creator_daily_history
+            (job_id,day,position,source,status,result_json,nickname)
+            VALUES ('daily','2026-11-25',0,'creator','completed','{}','博主')""")
+        conn.executemany("""INSERT INTO creator_daily_history_works
+            (job_id,work_id,title,published_at) VALUES ('daily',?,'标题','2026-11-24T12:00:00Z')""",
+            [("123",), ("1000",), ("1001",)])
+    await page.set_viewport_size({"width": width, "height": 800})
+    picker = page.locator(".report-topic-picker")
+    await page.goto("http://testserver/reports/creators")
+    await picker.locator("summary").click()
+    await expect(picker.locator("input:checked")).to_have_count(0)
+    await expect(picker.get_by_role("button")).to_be_disabled()
+    await picker.locator('input[value="dy-1000"]').check()
+    await picker.get_by_label("专题名称").fill("剪辑变化")
+    await picker.get_by_role("button").click()
+    await expect(page.locator("#topic-content")).to_contain_text("保存第一篇专题笔记")
+    topic, = service.database.list_topics()
+    assert [s.entry_id for s in topic.sources] == ["dy-1000"]
+    service.save_topic_note(topic.id, "先记下来", confirmed=True)
+    await page.goto("http://testserver/reports/creators")
+    await picker.locator("summary").click()
+    await picker.get_by_role("combobox", name="目标专题").click()
+    await page.get_by_role("option", name="剪辑变化").click()
+    await expect(picker.locator('input[value="dy-1000"]')).to_be_disabled()
+    await picker.locator('input[value="dy-123"]').check()
+    await picker.get_by_role("button").click()
+    await expect(page.locator(".topic-changes blockquote:visible")).to_have_text(quote)
+    await expect(page.get_by_text("其余新增引句 · 1")).to_be_visible()
+    await expect(page.locator(".topic-changes blockquote")).to_have_count(2)
+    assert ("PUT", f"/api/topics/{topic.id}/sources") in calls
+    assert [s.entry_id for s in service.database.get_topic(topic.id).sources] == [
+        "dy-1000", "dy-123",
+    ]
+    await page.evaluate("""Object.defineProperty(navigator, 'clipboard', {configurable:true,
+        value:{writeText:async value => {window.copiedComparison=value}}})""")
+    await page.get_by_role("button", name="复制变化追踪指令").click()
+    prompt = await page.evaluate("window.copiedComparison")
+    assert topic.id in prompt and "search_topic" in prompt and "当前启用来源" in prompt
+    assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    button = page.locator(".topic-evidence button:visible")
+    await expect(button).to_contain_text("约 00:30–01:00")
+    await button.click()
+    await expect(page).to_have_url("http://testserver/articles/dy-123")
+    await expect(page.locator(".transcript-segment.is-search-evidence")).to_contain_text(quote)
+    await expect(page.locator(".article-transcript .transcript-text")).to_be_visible()

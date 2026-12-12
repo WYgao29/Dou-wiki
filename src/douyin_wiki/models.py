@@ -773,6 +773,9 @@ class SourceRevision(BaseModel):
     entry_id: str
     updated_at: datetime
     enabled: bool = True
+    material_hash: str | None = None
+    analysis_hash: str | None = None
+    quote_hashes: list[str] | None = None
 
 
 class TopicSource(BaseModel):

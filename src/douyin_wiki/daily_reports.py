@@ -576,6 +576,31 @@ class CreatorDailyReports:
         if result.get("event_type") == "creator_daily_report_ready" and result.get("report_date"):
             result["path"] = self.current_path(result["report_date"])
 
+    @staticmethod
+    def _topic_candidates(conn, day: str) -> list[dict]:
+        rows = conn.execute(
+            """SELECT e.id AS entry_id, e.title, e.original_url, w.published_at,
+                      coalesce(s.nickname, json_extract(e.data_json,'$.metadata.author')) AS author
+               FROM creator_daily_work_refs w
+               JOIN creator_daily_scans s ON s.job_id=w.job_id AND s.day=w.day
+               JOIN entries e ON e.video_id=w.work_id AND e.status='active'
+               WHERE w.day=?
+               ORDER BY s.position, julianday(w.published_at) DESC, w.work_id DESC""",
+            (day,),
+        )
+        candidates = {}
+        for row in rows:
+            candidates.setdefault(row["entry_id"], dict(row))
+        return list(candidates.values())
+
+    def validate_topic_selection(self, report_date: date, entry_ids: list[str]) -> None:
+        with self.db.connect() as conn:
+            available = {
+                row["entry_id"] for row in self._topic_candidates(conn, report_date.isoformat())
+            }
+        if not entry_ids or not available.issuperset(entry_ids):
+            raise ValueError("请选择这期日报中已入库的作品，刷新日报后重试")
+
     def _report_payload(self, conn, report) -> dict:
         day = report["day"]
         sources = conn.execute(
@@ -603,6 +628,7 @@ class CreatorDailyReports:
             "window_start": report["window_start"], "window_end": report["window_end"],
             "path": path,
             "sources": jobs, "awaiting_analysis_job_ids": awaiting_analysis,
+            "topic_candidates": self._topic_candidates(conn, day),
             "markdown": report["markdown"],
         }
         if path is None and report["markdown"]:

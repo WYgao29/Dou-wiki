@@ -6,6 +6,7 @@ from collections import deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
+from datetime import date
 from importlib.resources import files
 from pathlib import Path
 from typing import Any, Literal
@@ -48,6 +49,7 @@ class CreateTopicRequest(BaseModel):
     entry_ids: list[str] = Field(min_length=1, max_length=500)
     goal: str = Field(default="", max_length=4000)
     instructions: str = Field(default="", max_length=8000)
+    report_date: date | None = None
 
 
 class TopicSourceRequest(BaseModel):
@@ -57,6 +59,7 @@ class TopicSourceRequest(BaseModel):
 
 class SetTopicSourcesRequest(BaseModel):
     sources: list[TopicSourceRequest] = Field(min_length=1, max_length=500)
+    report_date: date | None = None
 
 
 class SaveTopicNoteRequest(BaseModel):
@@ -64,6 +67,7 @@ class SaveTopicNoteRequest(BaseModel):
     title: str = Field(default="专题笔记", min_length=1, max_length=200)
     confirmed: bool = False
     request_id: str | None = Field(default=None, max_length=200)
+    expected_revision: str | None = None
 
 
 class ConfirmDestructiveActionRequest(BaseModel):
@@ -217,7 +221,7 @@ def _topic_payload(value: dict[str, Any]) -> dict[str, Any]:
         artifact["created_display"] = format_beijing(artifact.get("created_at"))
         artifact["html"] = render_topic_note(artifact["content_markdown"])
         artifacts.append(artifact)
-    return {"topic": topic, "artifacts": artifacts}
+    return {**value, "topic": topic, "artifacts": artifacts}
 
 
 async def _watch_catalog(
@@ -783,6 +787,7 @@ def create_app(
                 payload.entry_ids,
                 goal=payload.goal,
                 instructions=payload.instructions,
+                report_date=payload.report_date,
             )
         except (ValueError, EntryNotFoundError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -816,6 +821,7 @@ def create_app(
                 core.set_topic_sources,
                 topic_id,
                 [item.model_dump() for item in payload.sources],
+                report_date=payload.report_date,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -839,6 +845,7 @@ def create_app(
                 title=payload.title,
                 confirmed=payload.confirmed,
                 request_id=payload.request_id,
+                expected_revision=payload.expected_revision,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc

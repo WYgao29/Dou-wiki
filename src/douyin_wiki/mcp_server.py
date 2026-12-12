@@ -92,10 +92,13 @@ Worker 定时清点，get_creator_daily_report 读取合并日报及 awaiting_an
 收藏由 scan_favorites 创建，get_favorites_import / list_favorites_imports 读取，
 set_favorites_selection 保存选择，confirm_favorites_import 按已有授权确认；没有 Web 新建入口。
 专题研究使用 search_knowledge / get_entry 找资料、create_topic / set_topic_sources 保存范围；
+从日报加入专题时只提交用户选定的 topic_candidates，并带 report_date 追加，禁止默认全选。
+追踪变化先读 get_topic.changes，以最近一次保存笔记为起点。区分新增原文、分析调整和待核实内容，
+折叠重复观点。分歧须附双方原话和时间范围或图号，证据不足就说明。旧笔记不能替代当前启用来源。
 get_topic 读取专题与笔记，search_topic 只检索当前启用来源。专题没有相关证据时
 明确回复“当前专题没有相关证据”，不得调用 search_knowledge 回退到全库。用户要求保存或已有授权
 覆盖保存专题笔记时调用 save_topic_note，不重复确认。为每次保存生成一个 request_id，
-同一次保存重试时复用该标识。
+同一次保存重试时复用该标识。保存比较结果时用 expected_revision 传入核对过的 topic.source_revision。
 持续执行到完成（含提示）、失败、取消或确实需要用户补充信息。
 completed、completed_with_warnings、failed、cancelled 都是终态；回复对应结果并按事件确认规则处理后，
 停止该任务的轮询和自动接续，保留其他任务与共用调度；取消后不自动 retry_job。
@@ -325,7 +328,7 @@ def get_creator_daily_report_schedule() -> dict[str, Any]:
 
 @mcp.tool()
 def get_creator_daily_report(report_date: date | None = None) -> dict[str, Any]:
-    """按 YYYY-MM-DD 读取日报正文、Vault 路径及博主任务；省略日期读取最近一期。"""
+    """按 YYYY-MM-DD 读取日报和可选入专题的已入库作品 topic_candidates，省略日期读取最近一期。"""
     return _payload(_service().daily_reports.get(report_date))
 
 
@@ -525,14 +528,17 @@ def create_topic(
     entry_ids: list[str],
     goal: str = "",
     instructions: str = "",
+    report_date: date | None = None,
 ) -> dict[str, Any]:
-    """从明确选定的文章创建研究专题；标题、目标与指令均逐字保存。"""
-    return _payload(_service().create_topic(title, entry_ids, goal=goal, instructions=instructions))
+    """从明确选定的文章创建专题。从日报选取时传 report_date 校验所属日期。"""
+    return _payload(_service().create_topic(
+        title, entry_ids, goal=goal, instructions=instructions, report_date=report_date,
+    ))
 
 
 @mcp.tool()
 def get_topic(topic_id: str) -> dict[str, Any]:
-    """读取专题、来源启用状态、历史成果和版本状态。"""
+    """读取专题、笔记和 changes。按最近一次保存笔记比较当前启用来源，分歧仅为待核实线索。"""
     return _payload(_service().get_topic(topic_id))
 
 
@@ -543,9 +549,11 @@ def list_topics() -> list[dict[str, Any]]:
 
 
 @mcp.tool()
-def set_topic_sources(topic_id: str, sources: list[dict[str, Any]]) -> dict[str, Any]:
-    """按传入顺序设置专题来源及 enabled 启用状态；停用后立即退出问答范围。"""
-    return _payload(_service().set_topic_sources(topic_id, sources))
+def set_topic_sources(
+    topic_id: str, sources: list[dict[str, Any]], report_date: date | None = None,
+) -> dict[str, Any]:
+    """默认按顺序替换来源及 enabled 状态。传 report_date 时只追加用户选定的当期 entry_id。"""
+    return _payload(_service().set_topic_sources(topic_id, sources, report_date=report_date))
 
 
 @mcp.tool()
@@ -568,10 +576,12 @@ def save_topic_note(
     title: str = "专题笔记",
     confirmed: bool = False,
     request_id: str | None = None,
+    expected_revision: str | None = None,
 ) -> dict[str, Any]:
-    """传 confirmed=true 逐字保存。为每次保存生成 request_id，重试时复用它。"""
+    """传 confirmed=true 逐字保存，重试复用 request_id。比较后传 expected_revision 校验来源。"""
     return _payload(_service().save_topic_note(
         topic_id, content, title=title, confirmed=confirmed, request_id=request_id,
+        expected_revision=expected_revision,
     ))
 
 

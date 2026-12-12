@@ -49,6 +49,85 @@
     return link;
   }
 
+  function topicPicker(report) {
+    const picker = D.node("details", null, "report-topic-picker");
+    const form = D.node("form");
+    const choices = D.node("select");
+    choices.setAttribute("aria-label", "目标专题");
+    const topics = report.topic_options || [];
+    if (topics.length) choices.add(new Option("选择专题", ""));
+    for (const topic of topics) choices.add(new Option(topic.title, topic.id));
+    choices.add(new Option("新建专题", "new"));
+    const name = D.node("input");
+    name.placeholder = "专题名称";
+    name.setAttribute("aria-label", "专题名称");
+    name.maxLength = 200;
+    const actions = D.node("div", null, "topic-guide-actions");
+    actions.append(choices, name);
+    const message = D.node("p", "", "hint-copy");
+    message.setAttribute("role", "status");
+    const submit = D.node("button", "加入专题", "primary-button");
+    submit.type = "submit";
+    const list = D.node("div");
+    const items = report.topic_candidates.map(item => {
+      const label = D.node("label");
+      const check = D.node("input");
+      check.type = "checkbox";
+      check.value = item.entry_id;
+      const status = D.node("small", "", "hint-copy");
+      label.append(check, D.node("span", [item.author, item.title].filter(Boolean).join(" · ")), status);
+      list.append(label);
+      return {check, status};
+    });
+    const selected = () => items.filter(({check}) => check.checked).map(({check}) => check.value);
+    let busy = false;
+    function update() {
+      const existing = topics.find(topic => topic.id === choices.value)?.existing || {};
+      const create = choices.value === "new";
+      name.hidden = !create;
+      choices.disabled = name.disabled = busy;
+      for (const {check, status} of items) {
+        const included = Object.hasOwn(existing, check.value);
+        if (included) check.checked = false;
+        check.disabled = busy || included;
+        status.textContent = included ? (existing[check.value] ? "已加入" : "已停用") : "";
+      }
+      const count = selected().length;
+      submit.disabled = busy || !count || !choices.value || (create && !name.value.trim());
+      submit.textContent = busy ? "正在加入…" : (create ? "新建并加入" : "加入专题") + (count ? ` · ${count} 篇` : "");
+    }
+    form.addEventListener("input", update);
+    form.addEventListener("submit", async event => {
+      event.preventDefault();
+      if (submit.disabled) return;
+      const id = choices.value;
+      const create = id === "new";
+      const ids = selected();
+      const payload = create ? {title: name.value.trim(), entry_ids: ids}
+        : {sources: ids.map(entry_id => ({entry_id}))};
+      const current = request;
+      busy = true;
+      update();
+      message.textContent = "";
+      try {
+        const url = create ? "/api/topics" : `/api/topics/${encodeURIComponent(id)}/sources`;
+        const result = await D.api(url, {
+          method: create ? "POST" : "PUT",
+          body: JSON.stringify({...payload, report_date: report.report_date}),
+        });
+        if (current === request && picker.isConnected) D.navigate("/topics/" + encodeURIComponent(result.topic.id));
+      } catch (error) {
+        busy = false;
+        update();
+        message.textContent = error.message;
+      }
+    });
+    form.append(actions, list, submit, message);
+    picker.append(D.node("summary", `选入专题 · ${items.length} 篇已入库`), form);
+    update();
+    return picker;
+  }
+
   function period(report, dates) {
     const section = D.node("section", null, "operation-section");
     const header = D.node("header");
@@ -77,6 +156,7 @@
     body.innerHTML = report.html;
     section.append(body);
     if (report.message) section.append(D.node("p", report.message, "hint-copy"));
+    if (report.topic_candidates?.length) section.append(topicPicker(report));
     if (report.path) {
       const copy = D.node("button", "复制日报路径", "secondary-button");
       copy.type = "button";

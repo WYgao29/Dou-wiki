@@ -1659,6 +1659,82 @@ function deleteTopic(topic) {
   });
 }
 
+function makeTopicChanges({topic, artifacts, changes}) {
+  const {node, copyText} = window.Douku;
+  const section = node("section", null, "topic-section topic-changes");
+  section.append(node("h2", "专题变化"));
+  const note = artifacts.find(item => item.id === changes.baseline_id);
+  if (changes.status !== "compared" || !note) {
+    const hint = note ? "这篇旧笔记没有保存当时的来源内容记录，无法可靠比较。下次保存笔记后即可追踪变化。"
+      : "保存第一篇专题笔记后，可以对照当时启用的来源查看变化。";
+    section.append(node("p", hint, "topic-guide-copy"));
+    return section;
+  }
+  section.append(node("p", `与《${note.title}》保存时比较 · ${note.created_display}`, "topic-guide-copy"));
+  const copy = node("button", "复制变化追踪指令", "secondary-button");
+  copy.type = "button";
+  copy.disabled = !topic.sources.some(item => item.enabled);
+  copy.addEventListener("click", () => copyText([
+    `请用 get_topic 读取专题「${topic.title}」（${topic.id}），根据 changes 比较最近一篇笔记保存以来的变化。`,
+    `研究目标：${topic.goal || "哪些新证据会改变之前的判断？"}`,
+    ...(topic.instructions ? [topic.instructions] : []),
+    "只用当前启用来源，按需用 search_topic 核对。先列新增证据和待核实的分歧，附双方原话、作品链接和时间范围或图号。证据不足就说明，不推测分歧。",
+    "合并重复观点，区分原文与 AI 概括，单列过时内容、分析调整和值得继续研究的问题。保留原笔记，等我要求后再另存，保存时用 expected_revision 校验来源。",
+  ].join("\n"), "变化追踪指令已复制，请发到 Agent 对话中"));
+  function evidence(item) {
+    const row = node("div", null, "topic-evidence");
+    const citation = {...item, snippet: item.quote};
+    if (item.match_kind === "transcript") {
+      citation.transcript_range_ms = [item.timestamp_start_ms, item.timestamp_end_ms];
+    }
+    const location = item.match_kind === "post_text" ? "图文正文" : searchEvidenceLocation(citation);
+    const link = node("button", item.title + (item.quote ? " · " + location : ""));
+    link.type = "button";
+    link.addEventListener("click", () => openArticle(item.entry_id, true, null, item.quote ? citation : null));
+    if (item.question || item.reason) row.append(node("p", item.question || item.reason));
+    if (item.quote) row.append(node("blockquote", item.quote));
+    if (item.statement) row.append(node("p", "AI 概括 · " + item.statement, "topic-guide-copy"));
+    row.append(link);
+    return row;
+  }
+  function group(label, rows, render, open = false) {
+    if (!rows.length) return;
+    const details = node("details");
+    details.open = open;
+    details.append(node("summary", `${label} · ${rows.length}`));
+    for (const item of rows) details.append(render(item));
+    section.append(details);
+  }
+  function pair(label, left, right) {
+    const row = node("div", null, "topic-evidence-pair");
+    row.append(node("p", label), evidence(left), evidence(right));
+    return row;
+  }
+  const counts = [`新增 ${changes.added.length} 篇`, `原文更新 ${changes.modified.length} 篇`];
+  if (changes.excluded_count) counts.push(`已排除 ${changes.excluded_count} 篇`);
+  section.append(node("p", counts.join(" · ")));
+  if (!changes.new_evidence.length) section.append(node("p", "没有可核对的新增引句。", "topic-guide-copy"));
+  const firstBySource = new Map();
+  const more = [];
+  for (const item of changes.new_evidence) {
+    if (firstBySource.has(item.entry_id)) more.push(item);
+    else firstBySource.set(item.entry_id, item);
+  }
+  group("新增引句", [...firstBySource.values()], evidence, true);
+  if (changes.new_evidence.length && !changes.conflicts.length) {
+    section.append(node("p", "未找到双方原话都能核对的分歧。", "topic-guide-copy"));
+  }
+  group("待核实的分歧", changes.conflicts, item => pair("AI 提示 · " + item.reason, item.left, item.right), true);
+  group("其余新增引句", more, evidence);
+  group("重复线索", changes.repeated, item => pair(item.basis === "quote"
+    ? "引句相同" : "AI 概括相同，需核对语境", item.evidence, item.matches));
+  group("仅分析调整", changes.reanalyzed, evidence);
+  group("需要复核", changes.needs_review, evidence);
+  group("可继续研究的问题", changes.questions, evidence);
+  section.append(copy);
+  return section;
+}
+
 function renderTopicData(value) {
   const topic = value.topic;
   $("#topic-header-title").textContent = topic.title;
@@ -1775,7 +1851,9 @@ function renderTopicData(value) {
     artifactList.append(empty);
   }
   artifactSection.append(artifactList);
-  root.replaceChildren(header, makeTopicGuide(value), artifactSection);
+  root.replaceChildren(header, makeTopicGuide(value));
+  if (value.changes) root.append(makeTopicChanges(value));
+  root.append(artifactSection);
 }
 
 async function openTopic(topicId, push = true, {sourceFocus = ""} = {}) {

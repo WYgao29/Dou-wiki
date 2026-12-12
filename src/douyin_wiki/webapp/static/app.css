@@ -1710,6 +1710,20 @@ font-size: var(--fs-13); line-height: 20px;
 .creator-report-body { margin-inline: 0; padding-bottom: var(--space-4); }
 .creator-report-body p { color: var(--text); font-size: inherit; margin: 0 0 var(--space-3); }
 .creator-report-body h2 { margin: var(--space-6) 0 var(--space-2); }
+.report-topic-picker { margin-bottom: var(--space-4); border-block: 1px solid var(--border); }
+.report-topic-picker summary, .topic-changes summary {
+  cursor: pointer; padding-block: var(--space-2); font-weight: var(--fw-medium);
+}
+.report-topic-picker form { display: grid; justify-items: start; gap: var(--space-3); padding-block: var(--space-2); }
+.report-topic-picker form > div { width: 100%; min-width: 0; }
+.report-topic-picker :is(select, input:not([type])) { min-width: 0; max-width: 100%; padding-inline: var(--space-2); }
+.report-topic-picker label {
+  display: flex; gap: var(--space-2); align-items: center; padding-block: var(--space-2);
+  overflow-wrap: anywhere; cursor: pointer;
+}
+.report-topic-picker small { flex-shrink: 0; }
+.report-topic-picker input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent); }
+.report-topic-picker form p:empty { display: none; }
 .destination-list { margin-top: var(--space-8); }
 .destination-list > h2, .recent-imports h2 {
   font-size: var(--fs-12); color: var(--text-3); font-weight: var(--fw-medium);
@@ -2003,6 +2017,21 @@ display: grid; gap: var(--space-3); margin-inline: 0;
 .topic-guide-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
 .topic-guide-actions .text-button { min-height: 32px; padding: 0; font-size: var(--fs-13); }
 .topic-source-list { border: 0; border-radius: 0; }
+.topic-changes { margin-block: var(--space-8); overflow-wrap: anywhere; }
+.topic-changes p { margin: var(--space-1) 0; }
+.topic-changes details { border-bottom: 1px solid var(--border); }
+.topic-changes .secondary-button { margin-top: var(--space-4); }
+.topic-evidence { padding-bottom: var(--space-3); }
+.topic-evidence blockquote {
+  margin: var(--space-2) 0; padding-left: var(--space-3); border-left: 2px solid var(--border-strong);
+  white-space: pre-wrap;
+}
+.topic-evidence button {
+  background: none; border: 0; padding: 0; color: var(--accent-text); font-size: var(--fs-13);
+  text-align: start; white-space: normal; overflow-wrap: anywhere;
+}
+.topic-evidence button:hover { text-decoration: underline; }
+.topic-evidence-pair + .topic-evidence-pair { border-top: 1px solid var(--border); }
 .topic-source-row, .trash-item, .command-search {
   gap: var(--space-3); align-items: center; border-bottom: 1px solid var(--border);
 }

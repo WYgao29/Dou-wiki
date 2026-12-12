@@ -35,6 +35,7 @@
 | 🔗 | **从分享文案采集** | 从整段抖音分享文案中提取短链，自动识别视频或图文作品。 |
 | 👤 | **博主、合集、收藏** | 清点博主全部公开作品、完整分页合集或你的收藏；选择后导入；任务持久、可恢复。 |
 | 🗞️ | **博主日报** | 指定多个博主主页和每天的检查时间，在 Obsidian 阅读一篇合并日报。每条新视频附原作链接、转写摘录或已完成的分析要点。 |
+| 📚 | **专题变化** | 从日报勾选已入库的作品加入专题。对照最近一次保存笔记时的来源，查看新增引句、重复线索和需要复核的分歧。 |
 | 🎙️ | **本地转录与 OCR** | 在 Apple Silicon（MLX）上运行 Qwen3-ASR + Silero VAD + Qwen3 ForcedAligner；OCR 使用 RapidOCR 或 macOS Vision。固定模型版本，只加载 safetensors，不执行远端代码。 |
 | 🧠 | **Gateway 分析，无需 API 密钥** | Worker 转录后暂停，由 Agent 自己的模型校正逐字稿并提交结构化分析。原视频不上传给模型。 |
 | 📝 | **Obsidian 输出** | 不可变 `raw/` 记录、一屏 `wiki/sources/` 精华页、概念 / 实体 wikilink、按内容类型选择的知识卡片，以及带封面的视频章节“时间轴图解”。 |
@@ -173,6 +174,8 @@ Playwright 浏览器单独执行 `python -m playwright install chromium` 安装�
 博主、合集和收藏分别使用 `capture_douyin_creator`、`capture_douyin_collection` 和收藏相关工具。完整协议：[Gateway 指南](docs/gateway-agents.md) · [接入契约](docs/agents/integration-contract.md)。
 
 开通日报时，把主页链接和时间一起发给 Agent，例如「每天早上 8:30 检查这两位博主的新视频，给我做一份日报」，再附上两个主页链接。后台 Worker 到点检查，首期覆盖从前一天同一时刻起发布的视频。主页只返回部分作品时，后台会自动补抓。打开 Vault 的 `wiki/syntheses/博主日报/` 阅读，或告诉 Agent「给我看最新一期博主日报」。可以在正文前后写批注，也可以更换名单、调整时间或停用订阅。[博主日报使用说明](docs/gateway-agents.md#博主日报)
+
+在网页的「博主日报」里展开「选入专题」，勾选已入库的作品，选择已有专题或填写新专题名称。第一次保存专题笔记后，可以问 Agent「和上次相比，有什么变化？请附双方原话，重复观点只讲一次」。打开专题也能从引句跳回资料。比较只用当前启用来源，阅读和复制指令不会改动笔记。[追踪专题变化](docs/gateway-agents.md#追踪专题变化)
 
 ## 截图
 

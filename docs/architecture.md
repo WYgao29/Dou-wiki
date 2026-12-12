@@ -56,6 +56,7 @@ flowchart TD
 | `collections.py`、`collection_models.py`、`collection_store.py` | 合集清点、逐条选择、原子确认、批次状态和持久合集关系 |
 | `batch_capture.py` | 收藏、博主和合集共用的作品身份及活动任务查重 |
 | `daily_reports.py`、`daily_report_store.py`、`daily_report_render.py`、`daily_report_file.py` | 管理博主日报的订阅、补抓、内容汇总和会话通知，保存与恢复 Vault 中的日报 |
+| `topic_changes.py` | 为启用来源分别计算原文与分析的内容摘要，核对引文位置并对照最近一次保存的专题笔记 |
 | `capture_sharing.py` | 短链解析后的活动采集复用、持久等待者、批次关联重指及结果同步 |
 | `tags.py` | 标签、别名与资料关联；沿用数据库事务和解析约定 |
 | `analysis_rules.py` | Gateway 校正 / 分析的提示版本、内容标签规则和数量上限 |
@@ -78,6 +79,10 @@ flowchart TD
 用户 Vault 与源码仓库分离。Vault 保存不可变原始记录、可更新资料页、机器侧车和媒体；`.douyin-wiki/state.sqlite3` 保存任务、事件、授权会话及检索投影，没有聊天表。重建知识索引不等于恢复全部操作历史。
 
 专题笔记的历史来源和资料关系可以引用已合法删除的资料。重建根据已完成的废纸篓日志识别这些引用；彻底删除前将精简身份凭据保存到 `wiki/.data/deleted-entries/<entry_id>.json`，不保留正文或媒体。历史关系留在侧车，目标不存在时不写入 SQL 关系表；当前专题来源仍须存在，未有合法删除证据的缺失或损坏资料仍拒绝重建。重新采集同一资料时移除旧的永久删除凭据。该可选目录兼容现有 Vault，无 schema 变更。
+
+专题版本按启用条目的 ID 排序，分别计算转写（优先校正稿）、OCR 与图文正文、定位信息和结构化分析的 SHA-256 校验值。收藏、标签、个人灵感、更新时间和来源顺序不参与比较。新笔记将 `material_hash`、`analysis_hash` 和可核对引句的 `quote_hashes` 保存到已有 `source_revisions`，随笔记与侧车一起重建。旧笔记缺少记录时返回 `legacy`，不从当前资料反推过去的内容。
+
+`get_topic` 在条目操作锁内读取同一批启用来源和最近的笔记。比较时只核对能在当前材料里定位的引句，分析变化、过期、无法核实和重复线索各自列出。分歧需要已有待核实记录，且两方都能按资料和观点 ID 找到未过期的原话。这里只给出待查线索，语义上的判断由 Agent 结合研究问题完成。[专题变化的返回字段](gateway-agents.md#追踪专题变化)
 
 0.2.0 仅创建原生 schema 16 新库，旧版状态库明确拒绝，不自动迁移旧业务数据。新 schema 使用 `collections/collection_works` 保存知识关系，`collection_runs/collection_run_items` 保存批次世代、选择及子任务关联；博主运行项补充 `child_job_id`。`Database.capture_parent_ids()` 与 `batch_child_ids()` 查询真实关联，复用 capture 保留原 Gateway 上下文。确认先用 `CaptureOptions.processing_key()` 检查所有候选的有效处理选项，再在一个写事务中发布子任务；短链后来解析出的重复请求保留 ID 和 Gateway，进入持久等待状态，批次关联指向执行任务。取消保护依据其他活动父任务及独立等待者，完成刷新覆盖全部相关入口。
 

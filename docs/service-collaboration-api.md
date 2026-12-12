@@ -78,6 +78,8 @@ Gateway 协议1和2的任务查询均保留结果中的 `shared_capture_job_id` 
 
 `generate_topic_artifact(topic_id, kind, *, provider=None)` 的异步 Service 签名保留，但在读专题或调用模型之前抛 `FeatureDisabledError`。专题笔记通过 `save_topic_note` 逐字保存，查询返回 `topic / artifacts` 字段仍保留，笔记 `kind="note"`。聊天执行器、数据库表和模型连接已删除。
 
+`create_topic`、`set_topic_sources` 的可选 `report_date` 在条目操作锁内核对当期已入库作品。指定日期后，后者读取最新专题，只追加未加入的选项，保留原有顺序和启用状态。省略日期保持完整替换。`get_topic` 在原字段之外返回 [`changes`](gateway-agents.md#追踪专题变化)。`save_topic_note` 可传 `expected_revision`，先核对 `request_id` 是否已保存，再校验当前启用来源版本，避免把旧草稿标记成基于新资料的笔记。
+
 ## 专题废纸篓
 
 `TopicTrashMixin` 通过 `trash_topic` 保存专题、来源选择及笔记快照，将专题目录移入 `.douyin-wiki/trash/topics/<trash_id>/`，再删除数据库中的专题投影；来源文章及其媒体不参与删除。`restore_trashed_entry`、`permanently_delete_trashed_entry` 和原有批量方法按废纸篓编号兼容分派专题操作；混合恢复先恢复文章，再恢复专题，保留来源关联。原文章废纸篓目录及格式不变，不增加数据库 schema 或 MCP 工具。

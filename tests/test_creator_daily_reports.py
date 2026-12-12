@@ -113,6 +113,7 @@ async def test_scheduled_report_from_mcp_to_obsidian_and_gateway_analysis(daily)
     report = service.daily_reports.get()
     assert report["status"] == "completed"
     assert set(report["awaiting_analysis_job_ids"]) == {child.id for child in children}
+    assert report["topic_candidates"] == []
     path = service.config.vault_path / report["path"]
     raw = path.read_text()
     assert raw == report["markdown"]
@@ -130,6 +131,9 @@ async def test_scheduled_report_from_mcp_to_obsidian_and_gateway_analysis(daily)
     })
     assert result.structured_content["path"] == report["path"]
     assert result.structured_content["awaiting_analysis_job_ids"] == []
+    assert [row["entry_id"] for row in result.structured_content["topic_candidates"]] == [
+        f"dy-{new.work_id}", f"dy-{second.work_id}",
+    ]
     enriched = path.read_text()
     assert enriched == result.structured_content["markdown"]
     assert "信息源质量比数量重要" in enriched and "自动转写摘录" not in enriched
@@ -855,9 +859,13 @@ async def test_trashed_reused_entry_finishes_with_a_warning_and_restores(daily):
     assert missing["status"] == "completed_with_warnings"
     assert "资料笔记已不可用" in missing["markdown"] and "正在采集" not in missing["markdown"]
     assert not missing["awaiting_analysis_job_ids"]
+    assert [row["entry_id"] for row in missing["topic_candidates"]] == [f"dy-{fresh.work_id}"]
+    with pytest.raises(ValueError, match="这期日报"):
+        service.create_topic("误选", [published.result["entry_id"]], report_date=CUTOFF.date())
     service.restore_trashed_entry(trash["trash_id"], confirmed=True)
     restored = service.daily_reports.get()
     assert restored["status"] == "completed" and restored["markdown"].count("[资料笔记]") == 2
+    assert len(restored["topic_candidates"]) == 2
 
 
 async def test_delete_daily_import_history_preserves_source_while_other_creator_updates(daily):
@@ -887,6 +895,7 @@ async def test_delete_daily_import_history_preserves_source_while_other_creator_
     await complete_gateway_job(service, child.id)
     final = service.daily_reports.get()
     assert final["sources"][0] == {"source": ALICE, "job_id": None, "archived_job_id": done.id}
+    assert [row["author"] for row in final["topic_candidates"]] == ["甲", "乙"]
     assert final["markdown"].count("[资料笔记]") == 2 and final["status"] == "completed"
     assert all(w.canonical_url in final["markdown"] for w in (saved, fresh))
     with service.database.connect() as conn:
@@ -2482,3 +2491,50 @@ async def test_daily_rescan_generic_failure_keeps_dispatched_children(daily) -> 
     refreshed = service.database.get_job(parent.id)
     assert refreshed.result["child_job_ids"] == [child.id]
     assert sum(refreshed.result["child_status_counts"].values()) == 1
+
+
+async def test_daily_topic_selection_appends_only_chosen_entries_and_preserves_disabled(daily):
+    service, feeds, now = daily
+    service.daily_reports.configure([ALICE])
+    feeds[ALICE] = feed(ALICE, "甲", [
+        work(i, CUTOFF - timedelta(hours=i)) for i in (1, 2, 3)
+    ])
+    now[0] = CUTOFF
+    worker = Worker(service)
+    await worker.run_once()
+    for _ in range(3):
+        child = await worker.run_once()
+        await complete_gateway_job(service, child.id)
+    report = mcp_server.get_creator_daily_report()
+    first, second, third = [row["entry_id"] for row in report["topic_candidates"]]
+    day = report["report_date"]
+    assert not service.database.list_topics()
+    value = await mcp_server.mcp.call_tool("create_topic", {
+        "title": "从日报选择", "entry_ids": [first], "report_date": day,
+    })
+    tid = value.structured_content["topic"]["id"]
+    assert [s.entry_id for s in service.database.get_topic(tid).sources] == [first]
+    service.set_topic_sources(tid, [{"entry_id": first, "enabled": False}])
+    request = {"topic_id": tid, "sources": [{"entry_id": second}], "report_date": day}
+    result = await mcp_server.mcp.call_tool("set_topic_sources", request)
+    retried = await mcp_server.mcp.call_tool("set_topic_sources", request)
+    assert result.structured_content == retried.structured_content
+    assert [(s.entry_id, s.enabled) for s in service.database.get_topic(tid).sources] == [
+        (first, False), (second, True),
+    ]
+    app = create_app(service.config, service=service, start_watcher=False)
+    with local_client(app) as client:
+        url = f"/api/topics/{tid}/sources"
+        for bad in ([first, third], [third, "not-a-candidate"]):
+            assert client.put(url, json={
+                "report_date": day, "sources": [{"entry_id": i} for i in bad],
+            }).status_code == 400
+        assert client.post("/api/topics", json={
+            "title": "不同日期", "report_date": "2026-11-24", "entry_ids": [third],
+        }).status_code == 400
+        assert len(service.database.list_topics()) == 1
+        assert len(service.database.get_topic(tid).sources) == 2
+        response = client.put(url, json={"report_date": day, "sources": [{"entry_id": third}]})
+        assert response.status_code == 200
+        assert len(response.json()["topic"]["sources"]) == 3
+    assert service.daily_reports.get()["markdown"] == report["markdown"]

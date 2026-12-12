@@ -195,6 +195,14 @@ def register_operation_routes(
             report["status_label"] = (
                 "正在生成" if report["status"] == "monitoring" else label_status(report["status"])
             )
+            candidates = {item["entry_id"] for item in report.get("topic_candidates", [])}
+            if candidates:
+                report["topic_options"] = [
+                    {"id": topic.id, "title": topic.title,
+                     "existing": {s.entry_id: s.enabled for s in topic.sources
+                                  if s.entry_id in candidates}}
+                    for topic in core.database.list_topics()
+                ]
         return {
             "schedule": schedule, "report": report,
             "dates": reports.neighboring_dates(report["report_date"]),

@@ -1044,6 +1044,7 @@ class VaultWriter:
         entries: dict[str, EntryRecord],
         *,
         request_hashes: dict[str, str] | None = None,
+        preserve_note_ids: set[str] | None = None,
     ) -> list[Path]:
         topic_dir = self.vault_path / "topics" / topic.id
         index_path = topic_dir / "index.md"
@@ -1101,6 +1102,14 @@ class VaultWriter:
 
         for artifact in artifacts:
             artifact_path = topic_dir / "artifacts" / f"{artifact.id}.md"
+            if preserve_note_ids and artifact.id in preserve_note_ids and artifact_path.is_file():
+                # Keep the user's original frontmatter and body. A new note's recovery
+                # transaction also protects edits to earlier notes during publication.
+                if _file_publication.get():
+                    self._reject_vault_symlinks(artifact_path, field="topic_note")
+                    self._atomic_write_bytes(artifact_path, artifact_path.read_bytes())
+                    changed.append(artifact_path)
+                continue
             artifact_document = self._frontmatter(
                 {
                     "type": "topic_note",
@@ -1114,7 +1123,8 @@ class VaultWriter:
                     "status": ("需要更新" if artifact.status == "needs_update" else "当前版本"),
                     "source_revision": artifact.source_revision,
                     "source_revisions": [
-                        item.model_dump(mode="json") for item in artifact.source_revisions
+                        item.model_dump(mode="json", exclude_none=True)
+                        for item in artifact.source_revisions
                     ],
                     "model": artifact.model,
                     "prompt_version": artifact.prompt_version,

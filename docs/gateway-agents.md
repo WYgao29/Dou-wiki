@@ -263,6 +263,12 @@ Worker 按视频在抖音的发布时间筛选。每期从上一期截止时刻�
 
 Web 左侧「工作 → 博主日报」显示订阅状态、下一次检查时间和各期正文。任务详情中的「查看本期日报」会打开对应日期。
 
+日报返回的 `topic_candidates` 列出当期已入库的作品，包含 `entry_id`、标题、作者、发布时间和原作链接。待分析作品入库后才可选择。告诉用户有哪些候选，按用户选定的作品操作，不默认把整期加入专题。网页下方的「选入专题」可以完成相同操作。
+
+- 新建时使用 `create_topic(title, entry_ids, report_date="YYYY-MM-DD")`。
+- 加入已有专题时使用 `set_topic_sources(topic_id, sources=[{"entry_id": "dy-…"}], report_date="YYYY-MM-DD")`。只传所选作品，日期取自该期回执。重复提交同一作品只保留一份，已停用的来源需要在专题内单独启用。日期或作品不匹配时整批拒绝，重新读取日报后核对。
+- 省略 `report_date` 时，`set_topic_sources` 继续按完整清单替换来源。不要用省略日期的调用追加日报作品。
+
 返回值还包括各博主任务和 `awaiting_analysis_job_ids`。转写期间即使已有画面文字，日报仍显示处理中。提交转写校正、完成分析或重新分析资料后，日报会更新。在 Web 删除导入展示历史后，该博主的内容仍可阅读，来源记录的 `job_id` 为空，`archived_job_id` 保留原编号。
 
 订阅带有 `gateway_context` 时，每期日报首次可读且完成清点或结束补抓后，原订阅会话会收到一次 `result.event_type=creator_daily_report_ready` 事件，包括所有视频都复用了其他会话任务的情况。客户端用事件中的 `report_date` 调用 `get_creator_daily_report`，取得当前路径和正文，交付整篇日报后确认事件。`creator_daily_scan_status` 事件用于跟进单个主页的清点、授权与补抓。后续转写校正和重新分析会更新同一篇日报。
@@ -303,6 +309,23 @@ Web 左侧「工作 → 博主日报」显示订阅状态、下一次检查时�
 收藏通过 `scan_favorites` 开始清点，可传 `folder_ids`、`include_images`、`directory_only` 和原会话 `gateway_context`。用 `get_favorites_import` / `list_favorites_imports` 读取批次，`set_favorites_selection` 保存选择，`confirm_favorites_import` 按已有授权确认，`retry_favorites_import` 按状态重试。没有新建 Web 表单或额外扫描模式参数；Web 保留已有批次管理。收藏子任务的 `favorites_context.batch_silent=true` 只抑制逐条完成消息，校正和分析仍须完成。
 
 专题研究先用 `search_knowledge` / `get_entry` 读取资料，通过 `create_topic` / `set_topic_sources` 保存范围；专题内只用 `search_topic` / `get_topic` 的当前启用来源回答。没有证据时明确说明，不回退全库。用户要求保存或已有授权覆盖保存时，用 `save_topic_note(..., confirmed=true)` 逐字保存笔记。首次提交前生成一次 `request_id`，在回执丢失或其他需要重试的情况下复用该标识。专题没有自动成果生成，Web 也不提供 AI 聊天。
+
+### 追踪专题变化
+
+用户问「和上次相比有什么变化」时，先读 `get_topic(topic_id)`。上次指最近一次保存专题笔记的时刻。查看详情、搜索和复制指令都不会移动比较起点。旧笔记仅供了解之前的判断，其中的引述必须在当前启用来源里重新核对。
+
+| 返回字段 | 使用方法 |
+| --- | --- |
+| `changes.status`、`baseline_id` | `compared` 表示有可比较的笔记。`no_baseline` 表示尚未保存过，`legacy` 表示旧笔记缺少内容记录。后两种情况说明原因，只整理当前证据。 |
+| `added`、`modified`、`reanalyzed`、`excluded_count` | 分别是新进入范围的资料、原文或定位变化、仅分析变化和已退出范围的数量。刚加入专题的作品可能早已发布。 |
+| `new_evidence`、`repeated` | 先挑能改变判断的引句，再按问题合并相似观点。相同引句只核对一次。相同 AI 概括对应不同原话时，展开检查条件和例外。 |
+| `conflicts`、`needs_review`、`questions` | 这些是当前仍待核实的分歧、过时或缺乏可定位引句的资料，以及来源分析中留下的问题。它们可以早于本次比较。 |
+
+只用 `search_topic` 补查当前启用来源。区分 `quote` 原话和 `statement` 概括，引用作品链接、转写时间范围或图片序号。标为 `window` 的时间只给近似范围。分歧先核实是否同一对象、条件和时期，列出两边的原话。单方缺失或比较条件不同时说明证据不足。没有相关证据时直接说明，不用全库补齐。
+
+把比较草稿先交给用户。用户要求保存或已有授权时，另存一篇笔记，传 `expected_revision=topic.source_revision` 和本次 `request_id`。来源版本已变化时重新读取、核对并更新草稿。同一次保存回执丢失时复用原请求。原笔记保留，新笔记成为下次比较起点。
+
+### 共享采集任务
 
 共享适用于单条、博主、收藏与合集。有效选项通过 `CaptureOptions.processing_key()` 比较，目前仅 `retention` 影响共享；旧 `allow_long / approve_cloud_analysis` 继续接收但不影响执行。`result.shared_capture_job_id` 指向实际执行者，`result.shared_job_status` 是其状态。按执行任务 ID 读取和提交材料，同一执行者由已约定的 Agent 处理；等待者保留自身任务 ID、灵感与原会话通知，不能对等待记录重复分析。
 

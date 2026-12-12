@@ -11,7 +11,7 @@ from threading import Event
 
 import pytest
 
-from douyin_wiki.models import InspirationInput, JobStatus
+from douyin_wiki.models import JobStatus
 from douyin_wiki.vault import VaultWriter
 from douyin_wiki.worker import Worker
 from tests.support.gateway import complete_gateway_job
@@ -130,15 +130,17 @@ async def test_persisting_stale_topic_uses_current_source_selection(service):
 async def test_topic_refresh_keeps_revision_from_concurrent_source_change(service, monkeypatch):
     entry = await _capture(service)
     topic_id = service.create_topic("Sources", [entry.id])["topic"]["id"]
-    service.add_inspiration(entry.id, InspirationInput(text="updated after topic creation"))
+    data = service.database.get_entry_data(entry.id)
+    data["analysis"]["one_liner"] = "实际分析内容已修改"
+    service.database.upsert_entry(entry, data)
     captured, release, changing, changed = Event(), Event(), Event(), Event()
-    original_revision = service.topic_revision
+    read_material = service._topic_material
 
-    def pause_revision(entries):
-        if entries[0][1]:
+    def pause_read(ids):
+        if entry.id in ids:
             captured.set()
             assert release.wait(5)
-        return original_revision(entries)
+        return read_material(ids)
 
     def change_sources():
         changing.set()
@@ -146,7 +148,7 @@ async def test_topic_refresh_keeps_revision_from_concurrent_source_change(servic
         changed.set()
         return result
 
-    monkeypatch.setattr(service, "topic_revision", pause_revision)
+    monkeypatch.setattr(service, "_topic_material", pause_read)
     with ThreadPoolExecutor(max_workers=2) as pool:
         refresh = pool.submit(service.refresh_topic, topic_id)
         try:

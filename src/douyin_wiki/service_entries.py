@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 import uuid
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +27,14 @@ from .models import (
     TopicArtifactKind,
 )
 from .time_utils import utc_now
+from .topic_changes import SourceRows, compare_sources, fingerprint, quote_hashes, revision_id
+
+
+def _note_payload(note: TopicArtifact) -> dict[str, Any]:
+    # The comparison fingerprints belong to storage, not every Agent and list response.
+    return note.model_dump(mode="json", exclude={
+        "source_revisions": {"__all__": {"material_hash", "analysis_hash", "quote_hashes"}},
+    })
 
 
 class EntriesMixin:
@@ -140,42 +148,40 @@ class EntriesMixin:
             scope_cosine_floor=scope_cosine_floor,
         )
 
-    @staticmethod
     def topic_revision(
-        entries: list[tuple[EntryRecord, bool]],
+        self, entries: list[tuple[EntryRecord, bool]],
     ) -> tuple[str, list[SourceRevision]]:
-        revisions = [
-            SourceRevision(
-                entry_id=entry.id,
-                updated_at=entry.updated_at,
-                enabled=enabled,
+        rows, revisions = self._topic_material([e.id for e, enabled in entries if enabled])
+        by_id = {r.entry_id: r for r in revisions}
+        return revision_id(revisions, rows), [
+            by_id[e.id] if enabled else SourceRevision(
+                entry_id=e.id, updated_at=e.updated_at, enabled=False,
             )
-            for entry, enabled in entries
+            for e, enabled in entries
         ]
-        payload = [item.model_dump(mode="json") for item in revisions]
-        digest = hashlib.sha256(
-            json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str).encode()
-        ).hexdigest()
-        return digest, revisions
+
+    def _topic_material(self, ids: list[str]) -> tuple[SourceRows, list[SourceRevision]]:
+        with self.database.connect() as conn:
+            rows = self.database.search_entries(conn, ids)
+        return rows, [fingerprint(*rows[entry_id]) for entry_id in ids]
 
     def refresh_topic(self, topic_id: str) -> ResearchTopic:
         with self.vault.entry_operations_locked():
-            topic = self.database.get_topic(topic_id)
-            entries = [
-                (self.database.get_entry(source.entry_id), source.enabled)
-                for source in topic.sources
-            ]
-            revision, _ = self.topic_revision(entries)
-            if revision != topic.source_revision:
-                topic = self.database.update_topic_revision(
-                    topic_id,
-                    source_revision=revision,
-                    source_versions={
-                        entry.id: entry.updated_at.isoformat() for entry, _ in entries
-                    },
-                )
-                self.persist_topic(topic)
-            return topic
+            return self._topic_snapshot_locked(topic_id)[0]
+
+    def _topic_snapshot_locked(
+        self, topic_id: str,
+    ) -> tuple[ResearchTopic, SourceRows, list[SourceRevision]]:
+        topic = self.database.get_topic(topic_id)
+        rows, revisions = self._topic_material([s.entry_id for s in topic.sources if s.enabled])
+        revision = revision_id(revisions, rows)
+        if revision != topic.source_revision:
+            topic = self.database.update_topic_revision(
+                topic_id, source_revision=revision,
+                source_versions={r.entry_id: r.updated_at.isoformat() for r in revisions},
+            )
+            self.persist_topic(topic)
+        return topic, rows, revisions
 
     def persist_topic(
         self, topic: ResearchTopic, *, artifact: TopicArtifact | None = None
@@ -208,6 +214,10 @@ class EntriesMixin:
                         edits.append(note)
                 changed.extend(self.vault.write_topic(
                     topic, artifacts, entries, request_hashes=request_hashes,
+                    preserve_note_ids={
+                        note.id for note in artifacts
+                        if note.user_authored and (artifact is None or note.id != artifact.id)
+                    },
                 ))
                 changed.append(self.vault.write_topics_index(topics))
                 return edits
@@ -228,8 +238,11 @@ class EntriesMixin:
         *,
         goal: str = "",
         instructions: str = "",
+        report_date: date | None = None,
     ) -> dict[str, Any]:
         with self.vault.entry_operations_locked():
+            if report_date is not None:
+                self.daily_reports.validate_topic_selection(report_date, entry_ids)
             return self._create_topic_locked(title, entry_ids, goal=goal, instructions=instructions)
 
     def _create_topic_locked(
@@ -264,22 +277,48 @@ class EntriesMixin:
         return self.get_topic(topic.id)
 
     def get_topic(self, topic_id: str) -> dict[str, Any]:
-        topic = self.refresh_topic(topic_id)
-        artifacts = self.database.list_topic_artifacts(topic_id)
-        return {
+        return self._topic_payload(topic_id, include_changes=True)
+
+    def _topic_payload(self, topic_id: str, *, include_changes: bool) -> dict[str, Any]:
+        with self.vault.entry_operations_locked():
+            topic, rows, revisions = self._topic_snapshot_locked(topic_id)
+            artifacts = self.database.list_topic_artifacts(topic_id)
+        result = {
             "topic": topic.model_dump(mode="json"),
-            "artifacts": [artifact.model_dump(mode="json") for artifact in artifacts],
+            "artifacts": [_note_payload(artifact) for artifact in artifacts],
         }
+        if include_changes:
+            note = next((n for n in artifacts if n.user_authored), None)
+            result["changes"] = compare_sources(rows, revisions, note)
+        return result
 
     def list_topics(self) -> list[dict[str, Any]]:
-        return [self.get_topic(topic.id) for topic in self.database.list_topics()]
+        return [
+            self._topic_payload(topic.id, include_changes=False)
+            for topic in self.database.list_topics()
+        ]
 
     def set_topic_sources(
         self,
         topic_id: str,
         sources: list[dict[str, Any]],
+        *,
+        report_date: date | None = None,
     ) -> dict[str, Any]:
         with self.vault.entry_operations_locked():
+            if report_date is not None:
+                ids = list(dict.fromkeys(str(s.get("entry_id") or "") for s in sources))
+                self.daily_reports.validate_topic_selection(report_date, ids)
+                current = self.database.get_topic(topic_id).sources
+                known = {s.entry_id: s.enabled for s in current}
+                if any(not s.get("enabled", True) for s in sources) or any(
+                    not known.get(entry_id, True) for entry_id in ids
+                ):
+                    raise ValueError("日报只能追加来源。请在专题中手动启用已停用的作品")
+                additions = [{"entry_id": i} for i in ids if i not in known]
+                if not additions:
+                    return self.get_topic(topic_id)
+                sources = [s.model_dump() for s in current] + additions
             return self._set_topic_sources_locked(topic_id, sources)
 
     def _set_topic_sources_locked(
@@ -335,6 +374,7 @@ class EntriesMixin:
         title: str = "专题笔记",
         confirmed: bool = False,
         request_id: str | None = None,
+        expected_revision: str | None = None,
     ) -> dict[str, Any]:
         if not confirmed:
             raise ValueError("保存专题笔记前需要用户明确确认")
@@ -360,19 +400,21 @@ class EntriesMixin:
                                if digest else saved.content_markdown == content)
                     if saved.title != title or not matches:
                         raise ValueError("此 request_id 已用于不同的专题笔记")
-                    return saved.model_dump(mode="json")
-            return self._save_topic_note_locked(topic_id, content, title, note_id)
+                    return _note_payload(saved)
+            return self._save_topic_note_locked(
+                topic_id, content, title, note_id, expected_revision,
+            )
 
     def _save_topic_note_locked(
-        self, topic_id: str, literal: str, title: str, note_id: str
+        self, topic_id: str, literal: str, title: str, note_id: str, expected_revision: str | None
     ) -> dict[str, Any]:
-        topic = self.refresh_topic(topic_id)
-        sources = [source for source in topic.sources if source.enabled]
-        if not sources:
+        topic, rows, revisions = self._topic_snapshot_locked(topic_id)
+        if expected_revision is not None and topic.source_revision != expected_revision:
+            raise ValueError("专题来源已变化，请重新核对后再保存")
+        if not revisions:
             raise ValueError("当前专题没有启用的来源")
-        _, revisions = self.topic_revision(
-            [(self.database.get_entry(source.entry_id), True) for source in sources]
-        )
+        for item in revisions:
+            item.quote_hashes = quote_hashes(rows[item.entry_id][1])
         now = utc_now()
         artifact = TopicArtifact(
             id=note_id,
@@ -388,7 +430,7 @@ class EntriesMixin:
             updated_at=now,
         )
         self.persist_topic(topic, artifact=artifact)
-        return artifact.model_dump(mode="json")
+        return _note_payload(artifact)
 
     def get_entry(self, entry_id: str, *, include_documents: bool = False) -> dict[str, Any]:
         if include_documents:
