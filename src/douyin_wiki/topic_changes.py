@@ -128,6 +128,7 @@ def compare_sources(
 ) -> dict:
     result = {
         "baseline_id": note.id if note else None,
+        "review_questions": note.open_questions if note else [],
         "status": "no_baseline", "added": [], "modified": [], "reanalyzed": [],
         "excluded_count": 0, "new_evidence": [], "repeated": [], "conflicts": [],
         "needs_review": [], "questions": [],

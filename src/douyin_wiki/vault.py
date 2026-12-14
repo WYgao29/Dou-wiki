@@ -70,6 +70,7 @@ VAULT_AGENTS = """# 抖库维护规则
 - `job_id` 是中间回执，Agent 持续完成当前任务；Web 管理已有任务，不能唤醒已结束的对话。
 - 专题内问答使用当前启用来源；没有证据时明确说明，不回退全库。
   用户要求保存或已有授权覆盖保存时调用 `save_topic_note`，不重复确认。
+  普通备忘传 `note_type="memo"`。只有正式复盘传 `note_type="review"`，更新下次比较起点。
 - 用户填写的“灵感”必须逐字保留，AI 不得代写或改写。
 - 知识页区分作品原话、作品正文、OCR、AI 推断和用户灵感。
 - 回答问题时返回原作品链接；视频引用提供时间戳，图文引用提供图片编号。
@@ -1090,6 +1091,7 @@ class VaultWriter:
             source_lines.append(f"{source.position}. [[{target}|{entry.title}]] · {state}")
         artifact_lines = [
             f"- [[topics/{topic.id}/artifacts/{artifact.id}|{artifact.title}]]"
+            f" · {'正式复盘' if artifact.note_type == 'review' else '普通备忘'}"
             f" · {'需要更新' if artifact.status == 'needs_update' else '当前版本'}"
             for artifact in artifacts
         ]
@@ -1146,6 +1148,8 @@ class VaultWriter:
                     "topic_id": topic.id,
                     "artifact_id": artifact.id,
                     "artifact_kind": artifact.kind,
+                    "note_type": artifact.note_type,
+                    "open_questions": artifact.open_questions,
                     "title": artifact.title,
                     "content_format": "literal",
                     **({"request_content_sha256": request_hashes[artifact.id]}
@@ -1809,6 +1813,8 @@ class VaultWriter:
                             "id": artifact_frontmatter.get("artifact_id"),
                             "topic_id": artifact_frontmatter.get("topic_id"),
                             "kind": artifact_frontmatter.get("artifact_kind"),
+                            "note_type": artifact_frontmatter.get("note_type", "review"),
+                            "open_questions": artifact_frontmatter.get("open_questions", []),
                             "title": artifact_frontmatter.get("title"),
                             "content_markdown": content,
                             "source_revision": artifact_frontmatter.get("source_revision"),
@@ -1828,6 +1834,8 @@ class VaultWriter:
                         "id",
                         "topic_id",
                         "kind",
+                        "note_type",
+                        "open_questions",
                         "title",
                         "source_revision",
                         "source_revisions",

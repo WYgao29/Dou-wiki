@@ -61,6 +61,8 @@ const state = {
   currentTopic: document.body.dataset.topicId || "",
   topics: [],
   topicPrompts: new Map(),
+  topicNoteSequence: 0,
+  topicNoteRetries: new Map(),
   trashItems: [],
   selectedTrashIds: new Set(),
   topicSelectionMode: false,
@@ -1613,7 +1615,7 @@ function topicResearchPrompt(topic) {
     `研究问题：${topic.goal || "请在这里写明你想解决的问题。"}`,
     ...(topic.instructions ? [`补充要求：${topic.instructions}`] : []),
     "请整理核心方法、适用场景和注意事项，结论附来源及可用的时间位置。没有相关证据时明确说明。",
-    "先在对话中给我草稿，等我要求保存时再写入专题笔记。",
+    "先在对话中给我草稿，等我要求保存再写入。普通备忘用 note_type=memo，只有正式复盘才用 note_type=review。",
   ].join("\n");
 }
 
@@ -1633,7 +1635,7 @@ function makeTopicGuide(value) {
   [
     "核对来源：打开右侧来源面板，勾选本次研究要使用的资料。",
     "开始研究：修改下面的研究问题，复制指令，发到已连接 Dou-wiki 的 Agent 对话。",
-    "保存笔记：草稿满意后，在同一对话要求保存，再回到这里查看。",
+    "在对话中要求保存，或在本页写备忘、写复盘。只有正式复盘会更新比较起点。",
   ].forEach(text => steps.append(window.Douku.node("li", text)));
   const label = window.Douku.node("label", "研究指令（可修改）", "topic-prompt-label");
   label.htmlFor = "topic-research-prompt";
@@ -1671,6 +1673,8 @@ function deleteTopic(topic) {
     successMessage: "专题已移入废纸篓",
     onSuccess: async () => {
       state.topicPrompts.delete(topic.id);
+      state.topicNoteRetries.delete(`${topic.id}:review`);
+      state.topicNoteRetries.delete(`${topic.id}:memo`);
       if (navigationId === state.navigationRequestId && state.currentTopic === topic.id) {
         await showTopics(); $("#main-content").focus({preventScroll: true});
       } else await loadTopics();
@@ -1678,27 +1682,163 @@ function deleteTopic(topic) {
   });
 }
 
-function makeTopicChanges({topic, artifacts, changes}) {
+function openTopicNote({topic, artifacts}, noteType) {
+  const review = noteType === "review";
+  const dialog = $("#topic-note-dialog");
+  const form = $("#topic-note-form");
+  const error = $("#topic-note-error");
+  const title = $("#topic-note-title");
+  const content = $("#topic-note-content");
+  const questions = $("#topic-note-questions");
+  const key = `${topic.id}:${noteType}`;
+  const retry = state.topicNoteRetries.get(key);
+  const latest = artifacts.find(item => item.note_type === "review");
+  const kind = review ? "正式复盘" : "普通备忘";
+  form.reset();
+  error.classList.add("hidden");
+  $("#topic-note-heading").textContent = kind;
+  $("#topic-note-help").textContent = review
+    ? "保存后，将以当前启用的来源作为下次比较的起点。历史复盘仍可查看。"
+    : "记录想法或阅读顺序，不会改变复盘起点和待查问题。";
+  $("#topic-note-questions-help").textContent = latest?.open_questions.length
+    ? "已带入最近一次复盘的待查问题。每行一个，删去已解决的问题。"
+    : "每行写一个问题，下次复盘时可以继续核对。";
+  title.placeholder = kind;
+  $("#topic-note-pending").classList.toggle("hidden", !review);
+  questions.value = review ? (latest?.open_questions || []).join("\n") : "";
+  if (retry) {
+    title.value = retry.title;
+    content.value = retry.content;
+    questions.value = retry.questions;
+    state.topicNoteRetries.delete(key);
+  }
+  $("#save-topic-note").textContent = review ? "保存本次复盘" : "保存普通备忘";
+  for (const button of form.querySelectorAll('button[type="button"]')) {
+    button.onclick = () => dialog.close();
+  }
+  let busy = false;
+  let previousBody = retry?.body, requestId = retry?.requestId;
+  let failed = false;
+  dialog.onclose = () => {
+    // A failed save may require leaving the dialog to check the current sources.
+    // Keep the draft in this page only, including edits made after the error.
+    if (failed) state.topicNoteRetries.set(key, {
+      title: title.value, content: content.value, questions: questions.value,
+      body: previousBody, requestId,
+    });
+  };
+  dialog.oncancel = event => { if (busy) event.preventDefault(); };
+  form.onsubmit = async event => {
+    event.preventDefault();
+    if (busy) return;
+    const payload = {
+      note_type: noteType, title: title.value.trim() || kind,
+      content: content.value, confirmed: true,
+    };
+    if (review) {
+      payload.open_questions = questions.value.split("\n").map(line => line.trim()).filter(Boolean);
+    }
+    // A lost reply must not create a duplicate. Editing the draft starts a new request.
+    const body = JSON.stringify(payload);
+    if (body !== previousBody) {
+      requestId = `${window.Douku.clientId}-${++state.topicNoteSequence}`;
+      previousBody = body;
+    }
+    if (review) payload.expected_revision = topic.source_revision;
+    busy = true;
+    error.classList.add("hidden");
+    for (const field of form.elements) field.disabled = true;
+    try {
+      await api(`/api/topics/${encodeURIComponent(topic.id)}/notes`, {
+        method: "POST", body: JSON.stringify({...payload, request_id: requestId}),
+      });
+      failed = false;
+      dialog.close();
+      if (state.currentTopic === topic.id) {
+        await openTopic(topic.id, false, review ? {baselineId: ""} : {});
+        toast(review ? "复盘已保存，比较起点已更新" : "备忘已保存");
+      }
+    } catch (failure) {
+      failed = true;
+      error.textContent = failure.message;
+      error.classList.remove("hidden");
+      if (review && failure.status === 400 && state.currentTopic === topic.id) {
+        error.textContent += "。关闭后可在本页重新打开复盘草稿。";
+        openTopic(topic.id, false);
+      }
+    } finally {
+      busy = false;
+      for (const field of form.elements) field.disabled = false;
+    }
+  };
+  dialog.showModal();
+  content.focus();
+}
+
+function makeTopicChanges(value, baselineId) {
+  const {topic, artifacts, changes} = value;
   const {node, copyText} = window.Douku;
   const section = node("section", null, "topic-section topic-changes");
-  section.append(node("h2", "专题变化"));
-  const note = artifacts.find(item => item.id === changes.baseline_id);
+  const heading = node("header", null, "topic-comparison-heading");
+  const memo = node("button", "写备忘", "text-button");
+  const review = node("button", "写复盘", "secondary-button is-sm");
+  memo.type = review.type = "button";
+  memo.onclick = () => openTopicNote(value, "memo");
+  review.onclick = () => openTopicNote(value, "review");
+  review.disabled = !topic.sources.some(item => item.enabled);
+  if (review.disabled) review.title = "请先启用至少一篇来源";
+  heading.append(node("h2", "专题变化"), memo, review);
+  section.append(heading);
+  const reviews = artifacts.filter(item => item.note_type === "review");
+  const note = reviews.find(item => item.id === changes.baseline_id);
+  if (reviews.length > 1 || baselineId) {
+    const picker = node("div", null, "topic-comparison-picker");
+    const label = node("label", "比较起点");
+    const select = node("select");
+    label.htmlFor = select.id = "topic-baseline";
+    select.setAttribute("aria-label", "比较起点");
+    select.add(new Option("最近一次复盘", ""));
+    for (const item of reviews) {
+      if (item === reviews[0] && item.id !== baselineId) continue;
+      select.add(new Option(`${item.title} · ${item.created_display}`, item.id));
+    }
+    select.value = baselineId;
+    select.onchange = () => {
+      const next = select.value;
+      select.value = baselineId;
+      openTopic(topic.id, false, {baselineId: next});
+    };
+    picker.append(label, select);
+    section.append(picker);
+  }
   if (changes.status !== "compared" || !note) {
-    const hint = note ? "这篇旧笔记没有保存当时的来源内容记录，无法可靠比较。下次保存笔记后即可追踪变化。"
-      : "保存第一篇专题笔记后，可以对照当时启用的来源查看变化。";
+    let hint = "保存第一篇专题笔记时选择正式复盘，即可追踪来源变化。普通备忘不会改变比较起点。";
+    if (artifacts.length) hint = "目前只有普通备忘。保存正式复盘后，就能追踪之后的来源变化。";
+    if (note) hint = "这篇旧笔记缺少当时的来源记录，无法可靠比较。请另选复盘，或保存本次复盘。";
     section.append(node("p", hint, "topic-guide-copy"));
     return section;
   }
-  section.append(node("p", `与《${note.title}》保存时比较 · ${note.created_display}`, "topic-guide-copy"));
+  const caption = baselineId && note !== reviews[0]
+    ? `正在回看历史复盘，默认起点仍为《${reviews[0].title}》。`
+    : `与《${note.title}》保存时比较 · ${note.created_display}`;
+  section.append(node("p", caption, "topic-guide-copy"));
+  if (changes.review_questions?.length) {
+    const pending = node("div", null, "topic-review-questions");
+    const questions = node("ul");
+    for (const question of changes.review_questions) questions.append(node("li", question));
+    pending.append(node("h3", "这次复盘留下的待查问题"), questions);
+    section.append(pending);
+  }
   const copy = node("button", "复制变化追踪指令", "secondary-button");
   copy.type = "button";
   copy.disabled = !topic.sources.some(item => item.enabled);
   copy.addEventListener("click", () => copyText([
-    `请用 get_topic 读取专题「${topic.title}」（${topic.id}），根据 changes 比较最近一篇笔记保存以来的变化。`,
+    `请用 get_topic 读取专题「${topic.title}」（${topic.id}），传 baseline_id="${note.id}"，比较《${note.title}》保存以来的变化。`,
+    "逐项核对 changes.review_questions 中的待查问题，列出能回答它们的新增引句，缺少依据的问题继续保留。",
     `研究目标：${topic.goal || "哪些新证据会改变之前的判断？"}`,
     ...(topic.instructions ? [topic.instructions] : []),
     "只用当前启用来源，按需用 search_topic 核对。先列新增证据和待核实的分歧，附双方原话、作品链接和时间范围或图号。证据不足就说明，不推测分歧。",
-    "合并重复观点，区分原文与 AI 概括，单列过时内容、分析调整和值得继续研究的问题。保留原笔记，等我要求后再另存，保存时用 expected_revision 校验来源。",
+    "合并重复观点，区分原文与 AI 概括，单列过时内容和分析调整。等我要求后再保存。备忘用 note_type=memo，正式复盘用 note_type=review，传 expected_revision 校验来源，用 open_questions 保留待查问题。",
   ].join("\n"), "变化追踪指令已复制，请发到 Agent 对话中"));
   function evidence(item) {
     const row = node("div", null, "topic-evidence");
@@ -1759,7 +1899,7 @@ function makeTopicChanges({topic, artifacts, changes}) {
   return section;
 }
 
-function renderTopicData(value) {
+function renderTopicData(value, baselineId) {
   const topic = value.topic;
   $("#topic-header-title").textContent = topic.title;
   $("#topic-delete").classList.toggle("hidden", !value.artifacts.length);
@@ -1851,7 +1991,8 @@ function renderTopicData(value) {
     status.textContent = artifact.status === "needs_update" ? "需要更新" : "";
     if (artifact.status === "needs_update") status.prepend(svgIcon("rotate-ccw"));
     const meta = document.createElement("small");
-    meta.textContent = `${artifact.created_display}${artifact.model ? ` · ${artifact.model}` : ""}`;
+    const kind = artifact.note_type === "memo" ? "普通备忘" : "正式复盘";
+    meta.textContent = [artifact.title !== kind && kind, artifact.created_display, artifact.model].filter(Boolean).join(" · ");
     heading.append(h3, status, meta);
     const body = document.createElement("div");
     body.className = "article-body";
@@ -1871,41 +2012,50 @@ function renderTopicData(value) {
   });
   if (!value.artifacts.length) {
     const empty = document.createElement("p");
-    empty.textContent = "还没有专题笔记。把上面的研究指令发到 Agent 对话，研究完成后要求保存，即可在这里查看。";
+    empty.textContent = "这里会保留每次复盘和普通备忘。";
     artifactList.append(empty);
   }
   artifactSection.append(artifactList);
   root.replaceChildren(header, makeTopicGuide(value));
-  if (value.changes) root.append(makeTopicChanges(value));
+  if (value.changes) root.append(makeTopicChanges(value, baselineId));
   root.append(artifactSection);
 }
 
-async function openTopic(topicId, push = true, {sourceFocus = ""} = {}) {
+async function openTopic(topicId, push = true, {sourceFocus = "", baselineId} = {}) {
   if (push) rememberLibraryScroll();
   const navigationId = beginNavigation();
   const preserve = !push && state.currentTopic === topicId;
   const savedScroll = preserve ? $("#main-content").scrollTop : 0;
   const focusedSource = sourceFocus || document.activeElement?.dataset.entryId;
+  const path = `/topics/${encodeURIComponent(topicId)}`;
+  const selected = baselineId ?? (push ? "" : new URLSearchParams(location.search).get("baseline_id") || "");
+  const query = selected ? `?baseline_id=${encodeURIComponent(selected)}` : "";
   try {
-    const value = await api(`/api/topics/${encodeURIComponent(topicId)}`);
+    const value = await api(`/api${path}${query}`);
     if (navigationId !== state.navigationRequestId) return;
     state.currentEntry = "";
     state.currentTopic = topicId;
-    renderTopicData(value);
+    renderTopicData(value, selected);
     hideLegacyViews();
     $("#topic-view").classList.remove("hidden");
     window.Douku?.setPage("topic");
     $$(".nav-item[data-section]").forEach((node) => node.classList.remove("active"));
     $("#topics-nav").classList.add("active");
     $("#trash-nav").classList.remove("active");
-    if (push) history.pushState({topicId}, "", `/topics/${encodeURIComponent(topicId)}`);
+    if (push) history.pushState({topicId}, "", path + query);
+    else if (baselineId !== undefined) history.replaceState(history.state, "", path + query);
     document.title = `${value.topic.title} · Dou-wiki`;
     await loadTopics();
     if (navigationId !== state.navigationRequestId) return;
     $(".library-main").scrollTo({top: savedScroll, behavior: "instant"});
+    if (baselineId !== undefined) $(".topic-comparison-picker [role=combobox]")?.focus({preventScroll: true});
     if (preserve && focusedSource) $$("#topic-sources-pane input").find((input) => input.dataset.entryId === focusedSource)?.focus({preventScroll: true});
   } catch (error) {
     if (navigationId !== state.navigationRequestId) return;
+    if (error.status === 400 && selected) {
+      toast("所选复盘不可用，已切换到最近一次复盘");
+      return openTopic(topicId, false, {baselineId: ""});
+    }
     if (error.status === 404) window.Douku.showMissing();
     else toast(error.message);
   }

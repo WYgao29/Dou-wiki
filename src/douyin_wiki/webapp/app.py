@@ -32,6 +32,7 @@ from ..localization import add_display_labels, label_entry_status
 from ..models import (
     InspirationDraft,
     InspirationInput,
+    TopicNoteType,
 )
 from ..operation import analysis_presentation
 from ..service import DouyinWikiService
@@ -68,6 +69,8 @@ class SaveTopicNoteRequest(BaseModel):
     confirmed: bool = False
     request_id: str | None = Field(default=None, max_length=200)
     expected_revision: str | None = None
+    note_type: TopicNoteType = "review"
+    open_questions: list[str] | None = None
 
 
 class ConfirmDestructiveActionRequest(BaseModel):
@@ -796,11 +799,15 @@ def create_app(
         return _topic_payload(value)
 
     @app.get("/api/topics/{topic_id}")
-    async def get_topic(topic_id: str):
+    async def get_topic(topic_id: str, baseline_id: str | None = None):
         try:
-            return _topic_payload(await asyncio.to_thread(core.get_topic, topic_id))
+            return _topic_payload(
+                await asyncio.to_thread(core.get_topic, topic_id, baseline_id=baseline_id)
+            )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.delete("/api/topics/{topic_id}")
     async def trash_topic(topic_id: str, payload: ConfirmDestructiveActionRequest):
@@ -846,6 +853,8 @@ def create_app(
                 confirmed=payload.confirmed,
                 request_id=payload.request_id,
                 expected_revision=payload.expected_revision,
+                note_type=payload.note_type,
+                open_questions=payload.open_questions,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc

@@ -1790,3 +1790,101 @@ async def test_topic_keeps_cut_condition_and_jump_separate(ui):
     await expect(evidence.locator("blockquote")).to_have_text(quote)
     await expect(evidence).to_contain_text("需结合上下文核对")
     await expect(evidence.get_by_role("button")).to_contain_text("00:30–01:00")
+
+
+@pytest.mark.parametrize("width", [960, 1440])
+async def test_topic_review_picker_and_memo_save(ui, width):
+    page, service, _, _ = ui
+    await page.set_viewport_size({"width": width, "height": 850})
+    tid = service.create_topic("阅读研究", ["dy-123"])["topic"]["id"]
+    first = service.save_topic_note(
+        tid, "最初判断", confirmed=True, title="起初的复盘", note_type="review",
+        open_questions=["是否有直接证据？"],
+    )
+    service.set_topic_sources(tid, [{"entry_id": "dy-123"}, {"entry_id": "dy-1000"}])
+    url = f"http://testserver/topics/{tid}"
+    await page.goto(url)
+    changes = page.locator(".topic-changes")
+    await expect(changes).to_contain_text("新增 1 篇")
+    await expect(changes).to_contain_text("是否有直接证据？")
+    dialog = page.locator("#topic-note-dialog")
+    await page.get_by_role("button", name="写备忘").click()
+    await expect(dialog.locator("#topic-note-questions")).to_be_hidden()
+    await dialog.get_by_label("正文").fill("先读第二篇。")
+    await dialog.get_by_role("button", name="保存普通备忘").click()
+    await expect(page.locator(".topic-artifacts")).to_contain_text("先读第二篇。")
+    await expect(changes).to_contain_text("新增 1 篇")
+    await page.get_by_role("button", name="写复盘").click()
+    await dialog.get_by_label("标题").fill("第二次复盘")
+    await dialog.get_by_label("正文").fill("已经核对。")
+    await expect(dialog.get_by_label("待查问题")).to_have_value("是否有直接证据？")
+    await dialog.get_by_label("待查问题").fill("下次还需查什么？")
+    await dialog.get_by_role("button", name="保存本次复盘").click()
+    await expect(changes).to_contain_text("新增 0 篇")
+    await expect(changes).to_contain_text("下次还需查什么？")
+    picker = page.get_by_role("combobox", name="比较起点")
+    await picker.click()
+    await expect(page.get_by_role("option", name=re.compile("普通备忘"))).to_have_count(0)
+    await page.get_by_role("option", name=re.compile("起初的复盘")).click()
+    await expect(page).to_have_url(url + "?baseline_id=" + first["id"])
+    await page.reload()
+    await expect(changes).to_contain_text("新增 1 篇")
+    await expect(changes).to_contain_text("是否有直接证据？")
+    await page.evaluate("""Object.defineProperty(navigator, 'clipboard', {configurable:true,
+        value:{writeText:async value => {window.comparison=value}}})""")
+    await page.get_by_role("button", name="复制变化追踪指令").click()
+    assert first["id"] in await page.evaluate("window.comparison")
+    assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    assert service.get_topic(tid)["changes"]["added"] == []
+    await picker.click()
+    await page.get_by_role("option", name="最近一次复盘").click()
+    await expect(page).to_have_url(url)
+    await expect(changes).to_contain_text("新增 0 篇")
+
+
+async def test_topic_note_retries_lost_response_without_duplicate(ui):
+    page, service, client, _ = ui
+    tid = service.create_topic("保存重试", ["dy-123"])["topic"]["id"]
+    await page.goto(f"http://testserver/topics/{tid}")
+    path = f"/api/topics/{tid}/notes"
+
+    async def lose_first_response(route):
+        result = await asyncio.to_thread(client.post, path, json=route.request.post_data_json)
+        assert result.status_code == 201
+        await route.fulfill(status=503, json={"detail": "回执丢失"})
+
+    await page.route("**" + path, lose_first_response, times=1)
+    await page.get_by_role("button", name="写备忘").click()
+    await page.locator("#topic-note-content").fill("临时记录")
+    save = page.get_by_role("button", name="保存普通备忘")
+    await save.click()
+    await expect(page.locator("#topic-note-error")).to_have_text("回执丢失")
+    await save.click()
+    await expect(page.locator(".topic-artifact-card")).to_have_count(1)
+    assert service.get_topic(tid)["changes"]["status"] == "no_baseline"
+
+
+async def test_topic_review_rechecks_changed_sources_without_losing_the_draft(ui):
+    page, service, _, _ = ui
+    tid = service.create_topic("来源变化", ["dy-123"])["topic"]["id"]
+    await page.goto(f"http://testserver/topics/{tid}")
+    await page.get_by_role("button", name="写复盘").click()
+    dialog = page.locator("#topic-note-dialog")
+    await dialog.get_by_label("标题").fill("第一次核对")
+    await dialog.get_by_label("正文").fill("对照原文。")
+    await dialog.get_by_label("待查问题").fill("还缺什么？")
+    service.set_topic_sources(tid, [{"entry_id": "dy-123"}, {"entry_id": "dy-1000"}])
+    await dialog.get_by_role("button", name="保存本次复盘").click()
+    await expect(dialog.get_by_role("alert")).to_contain_text("来源已变化")
+    assert service.get_topic(tid)["artifacts"] == []
+    await page.keyboard.press("Escape")
+    await expect(page.locator(".topic-guide-sources")).to_contain_text("2 / 2")
+    await page.get_by_role("button", name="写复盘").click()
+    await expect(dialog.get_by_label("标题")).to_have_value("第一次核对")
+    await expect(dialog.get_by_label("正文")).to_have_value("对照原文。")
+    await expect(dialog.get_by_label("待查问题")).to_have_value("还缺什么？")
+    await dialog.get_by_label("正文").fill("核对了两篇原文。")
+    await dialog.get_by_role("button", name="保存本次复盘").click()
+    await expect(page.locator(".topic-artifacts")).to_contain_text("核对了两篇原文。")
+    [review] = service.get_topic(tid)["artifacts"]
+    assert len(review["source_revisions"]) == 2

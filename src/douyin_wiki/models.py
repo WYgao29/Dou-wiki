@@ -789,12 +789,16 @@ class TopicSource(BaseModel):
 
 
 TopicArtifactKind = Literal["note"]
+TopicNoteType = Literal["review", "memo"]
 
 
 class TopicArtifact(BaseModel):
     id: str
     topic_id: str
     kind: TopicArtifactKind
+    # Notes saved before the distinction already served as comparison points.
+    note_type: TopicNoteType = "review"
+    open_questions: list[str] = Field(default_factory=list)
     title: str
     content_markdown: str
     source_revision: str

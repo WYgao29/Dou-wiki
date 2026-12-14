@@ -138,6 +138,8 @@ CREATE TABLE IF NOT EXISTS topic_artifacts (
     id TEXT PRIMARY KEY,
     topic_id TEXT NOT NULL REFERENCES research_topics(id) ON DELETE CASCADE,
     kind TEXT NOT NULL CHECK(kind='note'),
+    note_type TEXT NOT NULL DEFAULT 'review' CHECK(note_type IN ('review','memo')),
+    open_questions_json TEXT NOT NULL DEFAULT '[]',
     title TEXT NOT NULL,
     content_markdown TEXT NOT NULL,
     source_revision TEXT NOT NULL,
@@ -420,6 +422,19 @@ class Database:
                         statement = ""
                 if statement.strip():
                     raise JobStateError("状态库建表语句不完整")
+            note_columns = {
+                row["name"] for row in conn.execute("PRAGMA table_info(topic_artifacts)")
+            }
+            if "note_type" not in note_columns:
+                conn.execute(
+                    "ALTER TABLE topic_artifacts ADD COLUMN note_type TEXT NOT NULL "
+                    "DEFAULT 'review' CHECK(note_type IN ('review','memo'))"
+                )
+            if "open_questions_json" not in note_columns:
+                conn.execute(
+                    "ALTER TABLE topic_artifacts ADD COLUMN open_questions_json TEXT "
+                    "NOT NULL DEFAULT '[]'"
+                )
             daily_columns = {
                 row["name"] for row in conn.execute("PRAGMA table_info(creator_daily_reports)")
             }
@@ -3954,10 +3969,11 @@ class Database:
             """INSERT INTO topic_artifacts
                (id, topic_id, kind, title, content_markdown, source_revision,
                 source_revisions_json, status, prompt_version, user_authored,
-                created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                created_at, updated_at, note_type, open_questions_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(id) DO UPDATE SET
                 title=excluded.title, content_markdown=excluded.content_markdown,
+                note_type=excluded.note_type, open_questions_json=excluded.open_questions_json,
                 source_revision=excluded.source_revision,
                 source_revisions_json=excluded.source_revisions_json,
                 status=excluded.status, prompt_version=excluded.prompt_version,
@@ -3969,6 +3985,7 @@ class Database:
                            ensure_ascii=False, default=str),
                 artifact.status, artifact.prompt_version, int(artifact.user_authored),
                 artifact.created_at.isoformat(), artifact.updated_at.isoformat(),
+                artifact.note_type, json.dumps(artifact.open_questions, ensure_ascii=False),
             ),
         )
 
@@ -4047,12 +4064,13 @@ class Database:
     def _list_topic_artifacts_conn(
         self, conn: sqlite3.Connection, topic_id: str
     ) -> list[TopicArtifact]:
-        rows = conn.execute(
-            """SELECT * FROM topic_artifacts WHERE topic_id=?
-               ORDER BY created_at DESC""",
-            (topic_id,),
-        ).fetchall()
-        return [self._topic_artifact_from_row(row) for row in rows]
+        rows = conn.execute("SELECT * FROM topic_artifacts WHERE topic_id=?", (topic_id,))
+        # Vault rebuilds restore Beijing timestamps, whereas new notes use UTC.
+        # Compare instants (including microseconds), not the ISO text.
+        return sorted(
+            (self._topic_artifact_from_row(row) for row in rows),
+            key=lambda note: note.created_at, reverse=True,
+        )
 
 
     def entries_with_expired_media(self, now: datetime | None = None) -> list[EntryRecord]:
@@ -4282,6 +4300,8 @@ class Database:
             id=row["id"],
             topic_id=row["topic_id"],
             kind=row["kind"],
+            note_type=row["note_type"],
+            open_questions=json.loads(row["open_questions_json"]),
             title=row["title"],
             content_markdown=row["content_markdown"],
             source_revision=row["source_revision"],

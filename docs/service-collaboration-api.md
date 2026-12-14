@@ -41,7 +41,7 @@ Web 返回 409，`source_path` 和 `pending_path` 均相对 Vault。待更新稿
 是否已提交。回滚发现文件在发布后又被修改时，将修改后的版本保存在
 `.douyin-wiki/file-publication-conflicts/`，随后恢复原文件。
 
-MCP 和 Web 保存笔记都接受可选的 `request_id`。同一专题用相同标识和内容重试时返回原笔记，
+MCP 和 Web 保存笔记都接受可选的 `request_id`。同一专题用相同标识、标题、正文、笔记类型和待查问题重试时返回原笔记，
 该标识对应的笔记 ID 会一起保存在知识库文件中，重建后也可继续重试。
 保存新笔记时，程序只读取已存在的手写笔记，将读到的修改同步到数据库。
 这些已有文件不参与替换或回滚，编辑器在保存期间写入的内容会保留在原处。
@@ -86,6 +86,10 @@ Gateway 协议1和2的任务查询均保留结果中的 `shared_capture_job_id` 
 所有作品校正、分析与重新分析由 Gateway 完成。`get_analysis_context` 和提交方法保留原公开参数、协议 1 / 2、阶段和材料版本校验；Worker 继续等待提交并在租约内发布。`CaptureOptions.processing_key()` 比较 `retention`，并在临时媒体长期保留关键帧时增加该标记；`keep / discard` 下帧标记不改变行为，旧授权字段仍序列化但不影响共享，不改变整个模型的相等语义。新建请求由 `resolve_capture_options()` 解析可选的 `keep_keyframes` 并保存配置快照，批次子任务继承已保存的选项，不能在处理时用当前配置重新解释。
 
 `generate_topic_artifact(topic_id, kind, *, provider=None)` 的异步 Service 签名保留，但在读专题或调用模型之前抛 `FeatureDisabledError`。专题笔记通过 `save_topic_note` 逐字保存，查询返回 `topic / artifacts` 字段仍保留，笔记 `kind="note"`。聊天执行器、数据库表和模型连接已删除。
+
+`save_topic_note` 与 `POST /api/topics/{topic_id}/notes` 接受 `note_type` 和 `open_questions`。普通备忘传 `memo`，不推进比较起点。正式复盘传 `review`，需要至少一篇启用来源，省略问题列表时沿用最近一次复盘的待查问题，传 `[]` 清空。未传类型的旧调用沿用原有的正式复盘行为。新调用应明确传入类型。
+
+`get_topic(topic_id, baseline_id=...)` 与 `GET /api/topics/{topic_id}?baseline_id=...` 只在当前专题的正式复盘中选择。省略时按保存时间选择最近一次。指定备忘、其他专题的笔记或不存在的编号时，Service 抛出 `ValueError`，Web 返回 400。选择只影响本次读取，不会写入专题版本。保存备忘或复盘都不改变 `topic.source_revision`。
 
 `create_topic`、`set_topic_sources` 的可选 `report_date` 在条目操作锁内核对当期已入库作品。指定日期后，后者读取最新专题，只追加未加入的选项，保留原有顺序和启用状态。省略日期保持完整替换。`get_topic` 在原字段之外返回 [`changes`](gateway-agents.md#追踪专题变化)。`save_topic_note` 可传 `expected_revision`，先核对 `request_id` 是否已保存，再校验当前启用来源版本，避免把旧草稿标记成基于新资料的笔记。
 

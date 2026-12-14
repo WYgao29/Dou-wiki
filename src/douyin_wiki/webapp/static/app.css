@@ -2018,9 +2018,20 @@ display: grid; gap: var(--space-3); margin-inline: 0;
 .topic-guide-actions .text-button { min-height: 32px; padding: 0; font-size: var(--fs-13); }
 .topic-source-list { border: 0; border-radius: 0; }
 .topic-changes { margin-block: var(--space-8); overflow-wrap: anywhere; }
+.topic-comparison-heading, .topic-comparison-picker {
+  display: flex; align-items: center; gap: var(--space-3); margin-bottom: var(--space-3);
+}
+.topic-comparison-heading h2 {
+  margin: 0 auto 0 0; font: var(--fw-semibold) var(--fs-20)/28px var(--font-heading);
+}
+.topic-comparison-picker label { flex: none; font-size: var(--fs-13); color: var(--text-2); }
+.topic-comparison-picker :is(select, .select-widget) { min-width: 0; max-width: 100%; }
+.topic-review-questions { margin-block: var(--space-4); font-size: var(--fs-14); }
+.topic-review-questions h3 { margin: 0; font: var(--fw-semibold) var(--fs-14)/1.5 var(--font-ui); }
+.topic-review-questions ul { margin: var(--space-1) 0; padding-left: var(--space-6); }
 .topic-changes p { margin: var(--space-1) 0; }
 .topic-changes details { border-bottom: 1px solid var(--border); }
-.topic-changes .secondary-button { margin-top: var(--space-4); }
+.topic-changes > .secondary-button { margin-top: var(--space-4); }
 .topic-evidence { padding-bottom: var(--space-3); }
 .topic-evidence blockquote {
   margin: var(--space-2) 0; padding-left: var(--space-3); border-left: 2px solid var(--border-strong);

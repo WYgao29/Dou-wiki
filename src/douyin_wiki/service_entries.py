@@ -28,6 +28,7 @@ from .models import (
     SourceRevision,
     TopicArtifact,
     TopicArtifactKind,
+    TopicNoteType,
 )
 from .time_utils import utc_now
 from .topic_changes import SourceRows, compare_sources, fingerprint, quote_hashes, revision_id
@@ -40,6 +41,19 @@ def _note_payload(note: TopicArtifact) -> dict[str, Any]:
             "__all__": {"material_hash", "analysis_hash", "actions_hash", "quote_hashes"},
         },
     })
+
+
+def _select_review(
+    notes: list[TopicArtifact], baseline_id: str | None = None,
+) -> TopicArtifact | None:
+    """Select only from this topic's newest-first history. Never persist the selection."""
+    for note in notes:
+        if (note.user_authored and note.note_type == "review"
+                and (baseline_id is None or note.id == baseline_id)):
+            return note
+    if baseline_id is not None:
+        raise ValueError("请选择当前专题中的正式复盘")
+    return None
 
 
 class EntriesMixin:
@@ -304,10 +318,12 @@ class EntriesMixin:
             )
         return self.get_topic(topic_id)
 
-    def get_topic(self, topic_id: str) -> dict[str, Any]:
-        return self._topic_payload(topic_id, include_changes=True)
+    def get_topic(self, topic_id: str, *, baseline_id: str | None = None) -> dict[str, Any]:
+        return self._topic_payload(topic_id, include_changes=True, baseline_id=baseline_id)
 
-    def _topic_payload(self, topic_id: str, *, include_changes: bool) -> dict[str, Any]:
+    def _topic_payload(
+        self, topic_id: str, *, include_changes: bool, baseline_id: str | None = None,
+    ) -> dict[str, Any]:
         with self.vault.entry_operations_locked():
             topic, rows, revisions = self._topic_snapshot_locked(topic_id)
             artifacts = self.database.list_topic_artifacts(topic_id)
@@ -316,7 +332,7 @@ class EntriesMixin:
             "artifacts": [_note_payload(artifact) for artifact in artifacts],
         }
         if include_changes:
-            note = next((n for n in artifacts if n.user_authored), None)
+            note = _select_review(artifacts, baseline_id)
             result["changes"] = compare_sources(rows, revisions, note)
         return result
 
@@ -409,11 +425,23 @@ class EntriesMixin:
         confirmed: bool = False,
         request_id: str | None = None,
         expected_revision: str | None = None,
+        note_type: TopicNoteType = "review",
+        open_questions: list[str] | None = None,
     ) -> dict[str, Any]:
         if not confirmed:
             raise ValueError("保存专题笔记前需要用户明确确认")
         if not content.strip():
             raise ValueError("专题笔记不能为空")
+        if note_type not in ("review", "memo"):
+            raise ValueError("专题笔记类型须为 review 或 memo")
+        if open_questions is not None:
+            if note_type != "review":
+                raise ValueError("只有正式复盘可以更新待查问题")
+            if not isinstance(open_questions, list) or not all(
+                isinstance(question, str) and question.strip() for question in open_questions
+            ):
+                raise ValueError("待查问题须为非空文字列表，传空列表可清空")
+            open_questions = [question.strip() for question in open_questions]
         title = title.strip()[:200] or "专题笔记"
         if request_id is not None:
             if not request_id.strip() or len(request_id) > 200:
@@ -432,28 +460,37 @@ class EntriesMixin:
                     _, digest = self.vault.read_topic_note(saved)
                     matches = (hashlib.sha256(content.encode()).hexdigest() == digest
                                if digest else saved.content_markdown == content)
-                    if saved.title != title or not matches:
+                    if (saved.title != title or not matches or saved.note_type != note_type
+                            or (open_questions is not None
+                                and saved.open_questions != open_questions)):
                         raise ValueError("此 request_id 已用于不同的专题笔记")
                     return _note_payload(saved)
             return self._save_topic_note_locked(
-                topic_id, content, title, note_id, expected_revision,
+                topic_id, content, title, note_id, expected_revision, note_type, open_questions,
             )
 
     def _save_topic_note_locked(
-        self, topic_id: str, literal: str, title: str, note_id: str, expected_revision: str | None
+        self, topic_id: str, literal: str, title: str, note_id: str, expected_revision: str | None,
+        note_type: TopicNoteType, open_questions: list[str] | None,
     ) -> dict[str, Any]:
         topic, rows, revisions = self._topic_snapshot_locked(topic_id)
         if expected_revision is not None and topic.source_revision != expected_revision:
             raise ValueError("专题来源已变化，请重新核对后再保存")
-        if not revisions:
-            raise ValueError("当前专题没有启用的来源")
-        for item in revisions:
-            item.quote_hashes = quote_hashes(rows[item.entry_id][1])
+        if note_type == "review":
+            if not revisions:
+                raise ValueError("当前专题没有启用的来源")
+            if open_questions is None:
+                previous = _select_review(self.database.list_topic_artifacts(topic_id))
+                open_questions = previous.open_questions if previous else []
+            for item in revisions:
+                item.quote_hashes = quote_hashes(rows[item.entry_id][1])
         now = utc_now()
         artifact = TopicArtifact(
             id=note_id,
             topic_id=topic_id,
             kind="note",
+            note_type=note_type,
+            open_questions=open_questions or [],
             title=title,
             content_markdown=literal,
             source_revision=topic.source_revision,
