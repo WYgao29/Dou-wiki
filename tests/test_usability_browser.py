@@ -1762,3 +1762,31 @@ async def test_topic_same_ai_summary_does_not_hide_new_warranty_period(ui):
     quote = page.locator(".topic-changes blockquote:visible")
     await expect(quote).to_have_text("保修期延长到3年。")
     await expect(page.locator(".topic-changes")).not_to_contain_text("没有可核对的新增引句")
+
+
+async def test_topic_keeps_cut_condition_and_jump_separate(ui):
+    page, service, _, _ = ui
+    entry = service.database.get_entry("dy-1001")
+    data = service.database.get_entry_data(entry.id)
+    quote = "检查数据，系统才容易漏检。"
+    data["transcript_corrected"] = [
+        {"id": 0, "start_ms": 0, "end_ms": 30000, "text": "上个问题。没有明确提醒它",
+         "timestamp_precision": "window"},
+        {"id": 1, "start_ms": 30000, "end_ms": 60000, "text": quote},
+    ]
+    data["analysis"]["knowledge_atoms"] = [{
+        "id": "evaluation", "statement": "检查导致漏检", "provenance": "audio",
+        "quote": quote, "timestamp_ms": 30000,
+    }]
+    service.database.upsert_entry(entry, data)
+    tid = service.create_topic("核查数据", ["dy-1000"])["topic"]["id"]
+    service.save_topic_note(tid, "旧结论", confirmed=True)
+    service.set_topic_sources(tid, [{"entry_id": "dy-1000"}, {"entry_id": entry.id}])
+    await page.goto(f"http://testserver/topics/{tid}")
+    evidence = page.locator(".topic-evidence:visible").filter(has_text=quote)
+    await expect(evidence.locator(".quote-context")).to_have_text(
+        "前文 · 约 00:00–00:30 没有明确提醒它"
+    )
+    await expect(evidence.locator("blockquote")).to_have_text(quote)
+    await expect(evidence).to_contain_text("需结合上下文核对")
+    await expect(evidence.get_by_role("button")).to_contain_text("00:30–01:00")

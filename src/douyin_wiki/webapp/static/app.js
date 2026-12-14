@@ -830,12 +830,31 @@ function searchEvidence(item) {
   )) || item.search_evidence?.find(Boolean);
 }
 
+function appendQuoteContext(row, context, before) {
+  const part = before ? context?.before : context?.after;
+  if (!part?.text) return;
+  const time = (ms) => formatLocation({timestamp_ms: ms});
+  const range = (part.timestamp_precision === "window" ? "约 " : "")
+    + time(part.start_ms) + "–" + time(part.end_ms);
+  const text = part.truncated ? (before ? "…" + part.text : part.text + "…") : part.text;
+  const label = before ? "前文" : "后文";
+  row.append(window.Douku.node("span", `${label} · ${range}  ${text}`, "quote-context"));
+}
+
 function makeSearchEvidence(item) {
   const keyword = makeKeywordMatch(item);
   if (keyword) return keyword;
   const evidence = searchEvidence(item);
   if (!evidence) return null;
   const location = searchEvidenceLocation(evidence);
+  if (evidence.source_context && evidence.source_quote && evidence.match_method !== "semantic_weak") {
+    const row = window.Douku.node("p", null, "search-evidence has-context");
+    appendQuoteContext(row, evidence.source_context, true);
+    const label = evidence.source_type === "analysis" ? "AI 归纳所引原文" : "原文";
+    row.append(window.Douku.node("span", `${label} · ${location}  ${evidence.source_quote}`));
+    appendQuoteContext(row, evidence.source_context, false);
+    return row;
+  }
   const prefix = `${location}\n`;
   const snippet = evidence.snippet.startsWith(prefix) ? evidence.snippet.slice(prefix.length) : evidence.snippet;
   const label = evidence.source_type === "analysis" ? "AI 归纳 · " : "";
@@ -1692,8 +1711,13 @@ function makeTopicChanges({topic, artifacts, changes}) {
     link.type = "button";
     link.addEventListener("click", () => openArticle(item.entry_id, true, null, item.quote ? citation : null));
     if (item.question || item.reason) row.append(node("p", item.question || item.reason));
+    appendQuoteContext(row, item.source_context, true);
     if (item.quote) row.append(node("blockquote", item.quote));
-    if (item.statement) row.append(node("p", "AI 概括 · " + item.statement, "topic-guide-copy"));
+    appendQuoteContext(row, item.source_context, false);
+    if (item.statement) {
+      const label = item.source_context ? "AI 概括（需结合上下文核对）" : "AI 概括";
+      row.append(node("p", label + " · " + item.statement, "topic-guide-copy"));
+    }
     row.append(link);
     return row;
   }

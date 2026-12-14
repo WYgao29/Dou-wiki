@@ -314,6 +314,7 @@ def test_semantic_search_reports_the_page_cap_without_a_score_floor(tmp_path, mo
                     Evidence(
                         entry_id=entry_id,
                         snippet="低分证据仍应出现。",
+                        match_method="semantic_weak",
                         timestamp_ms=1200,
                         original_url="https://www.douyin.com/video/123",
                         status="active",
@@ -333,12 +334,14 @@ def test_semantic_search_reports_the_page_cap_without_a_score_floor(tmp_path, mo
         assert capped["total"] == len(seen["ids"]) > 2
         assert seen["limit"] == 6
         assert len(capped["items"]) == 2
+        assert "仅列出相近内容" in capped["notice"]
         assert "显示前 2 条" in capped["notice"]
         assert all(item["search_evidence"][0]["score"] == 0.01 for item in capped["items"])
         mode["saturated"] = True
         saturated = client.get("/api/library/search", params={"q": "采光", "limit": 2}).json()
     assert saturated["truncated"] is True
     assert saturated["total"] == 2
+    assert "仅列出相近内容" in saturated["notice"]
     assert len(saturated["items"]) == 2
     assert "显示前 2 条" in saturated["notice"]
     assert {item["entry_id"] for item in saturated["items"]} == {"dy-1001", "dy-1002"}

@@ -81,6 +81,8 @@ ANALYSIS_RULES = [
     "编号只在当前 job_id/context_revision 内有效；提交必须携带当前版本。",
     "推断使用 atom_type=inference 与 provenance=ai_inference，不使用来源编号。"
     "来源可定位不代表支持该论断，必须根据原材料判断。",
+    "引句从半句开始或结束时，连读相邻转写。否定、条件、范围或例外跨段时，"
+    "应完整引用相关句子，核对概括与原意一致。",
     "content_card.kind 必须与 content_type 相同；提醒时间不明确时标记需澄清。",
 ]
 

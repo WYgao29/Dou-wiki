@@ -1,6 +1,6 @@
 """Server-owned precision annotations for audio evidence."""
 
-from .evidence import transcript_matches
+from .evidence import transcript_match_rank, transcript_matches
 from .models import TimestampQuality
 
 
@@ -16,11 +16,22 @@ def audio_timing(transcript, timestamp_ms, quote=None) -> dict:
     selected = []
     if quote:
         texts = [row.get("text", "") for row in rows]
+        best = None
         for first, last, _ in transcript_matches(texts, quote):
-            if timestamp_ms is None or (
-                rows[first]["start_ms"] - 1000 <= timestamp_ms <= rows[last]["end_ms"] + 1000
-            ):
-                selected.extend(rows[first : last + 1])
+            if timestamp_ms is not None:
+                if not (
+                    rows[first]["start_ms"] - 1000 <= timestamp_ms <= rows[last]["end_ms"] + 1000
+                ):
+                    continue
+                # Do not merge two different occurrences into one coarse
+                # window just because both fall within the timing tolerance.
+                rank = transcript_match_rank(rows[first], timestamp_ms)
+                if best is not None and rank > best:
+                    continue
+                if best is None or rank < best:
+                    best = rank
+                    selected.clear()
+            selected.extend(rows[first : last + 1])
     if not selected and timestamp_ms is not None:
         selected = [row for row in rows if row["start_ms"] <= timestamp_ms <= row["end_ms"]]
     coarse = [row for row in selected if row.get("timestamp_precision") == "window"]

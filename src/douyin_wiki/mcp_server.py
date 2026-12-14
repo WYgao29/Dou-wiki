@@ -71,7 +71,9 @@ douyin-wiki auth video 或 douyin-wiki auth douyin。
 查询时优先调用 search_knowledge，并保留 original_url，以及视频 timestamp_ms 或图文 image_index。
 search_knowledge 和 search_topic 均按 source_type 区分来源。original 是可回查的作品材料，
 analysis 是 AI 归纳，inspiration 是用户灵感，metadata 是作品信息。引用前核对 source_quote、
-source_locator 和时间精度。仅命中灵感、标签或标题时，只能说明找到了相关资料，不能当作作品原话。
+source_locator 和时间精度。有 source_context 时连读前后文，保留否定、条件和各段时间，
+按原文核实 AI 概括。零散匹配不足以回答问题时明确说明证据不足。
+仅命中灵感、标签或标题时，只能说明找到了相关资料，不能当作作品原话。
 分数仅供排序，inspirations 列表提供整篇资料的背景，不表示命中。
 创建提醒按用户任务和已有授权执行，时间完整后传 confirmed=true，不重复询问已授权操作。
 博主批量采集调用 capture_douyin_creator。任务显示为“待选择作品”后，调用

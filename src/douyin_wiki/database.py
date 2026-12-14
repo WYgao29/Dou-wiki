@@ -3703,9 +3703,13 @@ class Database:
                     return
                 column = "tags" if tags else "text"
                 restrict = "AND c.kind='summary'" if tags else ""
+                # Only partial matches need passage text before ranking.
+                projection = fields
+                if conn is not None and match_kind == "fts_relaxed":
+                    projection = "c.id, c.text"
                 try:
                     matched = reader.execute(
-                        f"""SELECT {fields}, bm25(chunks_fts, 0, 0, 1.0, 1.6, 0.8) AS rank
+                        f"""SELECT {projection}, bm25(chunks_fts, 0, 0, 1.0, 1.6, 0.8) AS rank
                             FROM chunks_fts JOIN chunks c ON c.id=chunks_fts.chunk_id
                             WHERE chunks_fts MATCH ? {filter_clause} {restrict}
                             ORDER BY rank LIMIT ?""",

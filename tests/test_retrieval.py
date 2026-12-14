@@ -63,6 +63,100 @@ def test_fixed_retrieval_questions(tmp_path):
     assert evaluate(service) == []
 
 
+def test_relaxed_search_rejects_incidental_pairs_in_library_and_topic(service):
+    text = "这是软件的成本。初始化设置。调整学习顺序。转账支付手续费。"
+    entry, data = _video(service, "noise", text)
+    service.indexer.index_entry(entry, data)
+    topic = service.create_topic("核对", [entry.id])["topic"]["id"]
+    for case in QUESTIONS:
+        if case.group == "无答案":
+            assert not service.search_knowledge(case.query), case.query
+            assert not service.search_topic(topic, case.query), case.query
+    assert service.search_knowledge("手续费")[0].entry_id == entry.id
+
+
+def test_generic_suffix_or_question_opener_cannot_answer_a_different_question(service):
+    text = "如何准备咖啡，牛奶的成分是什么？支付手续费怎么算？"
+    entry, data = _video(service, "glue", text)
+    service.indexer.index_entry(entry, data)
+    for query in (
+        "土星环 成分", "土星环的成分是什么", "土星环是什么成分", "请问如何清洁滤网",
+        "高铁退票 手续费", "高铁 退票 手续费", "高铁退票手续费怎么算",
+    ):
+        assert not service.search_knowledge(query), query
+    assert service.search_knowledge("牛奶的成分")[0].entry_id == entry.id
+    assert service.search_knowledge("手续费怎么算")[0].entry_id == entry.id
+
+
+def test_semantic_ocr_noise_stays_browsable_but_cannot_answer_by_itself(service, monkeypatch):
+    entry, _ = _video(service, "screen", "画面演示")
+    service.embeddings.provider_name = "sentence-transformers:BAAI/bge-small-zh-v1.5"
+    monkeypatch.setattr(service.embeddings, "embed", lambda texts: [[1.0, 0.0]])
+    service.database.replace_chunks(entry.id, [
+        {"kind": "ocr", "text": "支付手续费", "embedding": [0.57, 0.82]},
+    ])
+    service.indexer.record_embedding_signature()
+    query = "高铁退票手续费是多少"
+    assert service.search_knowledge(query) == []
+    [weak] = service.search_knowledge(query, entry_ids=[entry.id], scope_cosine_floor=False)
+    assert weak.match_method == "semantic_weak"
+    [literal] = service.search_knowledge("手续费")
+    assert literal.match_method == "fts_strict"
+    service.database.replace_chunks(entry.id, [
+        {"kind": "ocr", "text": "火车票退订扣费标准", "embedding": [0.84, 0.54]},
+    ])
+    [paraphrase] = service.search_knowledge(query)
+    assert paraphrase.match_method == "semantic"
+
+
+def test_short_general_term_does_not_fill_search_window(service):
+    entry, data = _video(service, "reference", "建设知识库前先核对脏数据。")
+    service.indexer.index_entry(entry, data)
+    noise, data = _video(service, "irrelevant", "今天看 AI 工具。")
+    data["ocr"] = [{"text": f"AI 工具 {i}", "timestamp_ms": i * 1000} for i in range(65)]
+    service.database.upsert_entry(noise, data)
+    service.indexer.index_entry(noise, data)
+    tid = service.create_topic("查证", [entry.id, noise.id])["topic"]["id"]
+    for query in ("知识库怎么避免脏数据", "AI 知识库怎么避免脏数据",
+                  "AI 知识库怎么返回原文出处", "AI 数据质量检查 知识库"):
+        assert service.search_knowledge(query, limit=1)[0].entry_id == entry.id
+        assert service.search_topic(tid, query, limit=1)[0].entry_id == entry.id
+    assert not service.search_knowledge("AI 海水淡化设备报价")
+    assert service.search_knowledge("AI")[0].entry_id == noise.id
+
+
+async def test_cut_sentence_keeps_quote_and_separate_context_across_readers(
+    service, monkeypatch,
+):
+    monkeypatch.setattr(mcp_server, "_SERVICE", service)
+    first, _ = _video(service, "first", "旧资料。")
+    tid = service.create_topic("查证", [first.id])["topic"]["id"]
+    service.save_topic_note(tid, "旧判断", confirmed=True)
+    quote = "检查数据，就可能漏掉错误。"
+    entry, data = _video(service, "check", quote)
+    data["transcript_corrected"].insert(0, {
+        "id": 2, "start_ms": 0, "end_ms": 5000, "timestamp_precision": "window",
+        "text": "演示结束。没有提醒它先",
+    })
+    data["analysis"]["knowledge_atoms"][0]["statement"] = "检查导致漏检"
+    service.database.upsert_entry(entry, data)
+    service.indexer.index_entry(entry, data)
+    service.set_topic_sources(tid, [{"entry_id": first.id}, {"entry_id": entry.id}])
+    [point] = service.get_topic(tid)["changes"]["new_evidence"]
+    assert point["quote"] == quote and point["timestamp_start_ms"] == 5000
+    assert point["source_context"]["before"] == {
+        "text": "没有提醒它先", "start_ms": 0, "end_ms": 5000, "timestamp_precision": "window",
+    }
+    for name, args in (("search_knowledge", {}), ("search_topic", {"topic_id": tid})):
+        result = await mcp_server.mcp.call_tool(name, {"query": "检查数据", **args})
+        hits = [h for h in result.structured_content["result"] if h["source_quote"] == quote]
+        assert {h["source_type"] for h in hits} == {"analysis", "original"}
+        for h in hits:
+            assert h["source_context"] == point["source_context"]
+            assert (h["timestamp_start_ms"], h["timestamp_end_ms"]) == (5000, 15000)
+            assert "没有提醒它先" in h["snippet"]
+
+
 async def test_inspiration_updates_only_its_own_vectors_and_mcp_cites_original(
     service,
     monkeypatch,

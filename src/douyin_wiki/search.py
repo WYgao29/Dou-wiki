@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import unicodedata
 import uuid
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator
@@ -361,6 +362,7 @@ class KnowledgeIndexer:
                 ),
                 {},
             )
+            location = _claim_location(entry_data, claim)
             results.append(
                 {
                     "entry_id": entry.id,
@@ -369,18 +371,18 @@ class KnowledgeIndexer:
                     "original_url": entry.original_url,
                     "claim_id": claim.get("id"),
                     "claim_text": claim.get("statement") or claim.get("text") or row["text"],
-                    "source_quote": _verified_quote(entry_data, claim),
+                    "source_quote": location.get("quote"),
+                    "source_context": location.get("source_context"),
                     "similarity": round(score, 4),
                 }
             )
         return results
 
 
-def _verified_quote(data: dict[str, Any], claim: dict[str, Any]) -> str | None:
+def _claim_location(data: dict[str, Any], claim: dict[str, Any]) -> dict[str, Any]:
     if "source_quote" in claim and "quote" not in claim:
         claim = {"quote": claim["source_quote"], "timestamp_ms": claim.get("start_ms")}
-    location = locate_quote(data, claim)
-    return location["quote"] if location else None
+    return locate_quote(data, claim) or {}
 
 
 def _atom(entry_id: str, chunk_id: str, analysis: dict[str, Any]) -> dict[str, Any]:
@@ -423,6 +425,7 @@ def _evidence(
     transcript = saved.get("transcript_corrected") or saved.get("transcript_raw", [])
     quote = text if category == "original" else None
     locator = None
+    context = None
     transcript_range = None
     if kind == "transcript":
         transcript_range = next(
@@ -454,6 +457,9 @@ def _evidence(
             locator = {"field": field, "start_ms": start, "end_ms": end}
             if len(exact) == 1:
                 locator["segment_id"] = exact[0]["id"]
+            location = locate_quote(saved, {"quote": quote, "timestamp_ms": start})
+            if location:
+                context = location.get("source_context")
     elif kind in {"ocr", "image_ocr"}:
         locator = next(
             (
@@ -474,9 +480,13 @@ def _evidence(
             locator = {"field": field, "id": atom["id"]}
             # Old index rows may include an unverified model quote. Construct
             # the snippet from the analysis and a fresh excerpt of the material.
-            quote = _verified_quote(saved, atom)
+            location = _claim_location(saved, atom)
+            quote = location.get("quote")
+            context = location.get("source_context")
+            if location.get("match_kind") == "transcript":
+                transcript_range = (location["timestamp_start_ms"], location["timestamp_end_ms"])
             text = "\n".join(filter(None, (atom.get("context"), atom.get("statement"))))
-            if quote:
+            if quote and not context:
                 text += "\n原文：" + quote
     elif kind == "summary":
         content_type = str(saved.get("analysis", {}).get("content_type", ""))
@@ -490,6 +500,16 @@ def _evidence(
             category, field, reason = "metadata", "analysis.content_type", "作品类型与问题匹配"
             text = content_type
 
+    if context:
+        lines = []
+        if before := context.get("before"):
+            lines.append("前文 · " + ("…" if before.get("truncated") else "") + before["text"])
+        lines.append("原文：" + quote)
+        if after := context.get("after"):
+            lines.append("后文 · " + after["text"] + ("…" if after.get("truncated") else ""))
+        if category == "analysis":
+            lines.append("AI 归纳（需结合上下文核对） · " + text)
+        text = "\n".join(lines)
     timing = audio_timing(
         transcript if provenance in {"audio", "audio+ocr"} else [], timestamp, quote
     )
@@ -515,6 +535,7 @@ def _evidence(
         provenance=provenance,
         source_quote=quote,
         source_locator=locator,
+        source_context=context,
     )
 
 
@@ -561,8 +582,11 @@ class KnowledgeSearch:
                 allowed_ids = tuple(k for k in enabled if allowed_ids is None or k in allowed_ids)
                 if not allowed_ids:
                     return []
-            fts_query = _fts_query(cleaned)
-            relaxed = _fts_query(cleaned, relaxed=True)
+            phrases = tuple(_phrases(cleaned))
+            fts_query = _fts_query(lexical_tokens(cleaned))
+            relaxed = _fts_query(dict.fromkeys(
+                part[i:i + 2] for part in phrases for i in range(len(part) - 1)
+            ), relaxed=True)
             lexical_rows = self.database.fts_search(
                 fts_query,
                 relaxed_query=relaxed if relaxed != fts_query else None,
@@ -572,7 +596,14 @@ class KnowledgeSearch:
                 entry_ids=allowed_ids,
                 conn=conn,
             )
-            lexical = {row["id"]: (i, row) for i, row in enumerate(lexical_rows)}
+            lexical = {}
+            for match in lexical_rows:
+                if match["match_kind"] == "fts_relaxed":
+                    support = _phrase_support(match["text"], phrases)
+                    if not support:
+                        continue
+                    match["match_quality"] *= support
+                lexical[match["id"]] = (len(lexical), match)
             # Character hashes improve ordering, but collisions are not evidence.
             # A real fallback vector has the configured hash width.
             hashed = (
@@ -617,7 +648,7 @@ class KnowledgeSearch:
             strong = {item.entry_id for item in candidates if item.method != "semantic_weak"}
             per_entry: dict[str, int] = defaultdict(int)
             selected = []
-            for item in sorted(candidates, key=lambda c: c.score, reverse=True):
+            for item in sorted(candidates, key=lambda c: (c.method == "semantic_weak", -c.score)):
                 if item.method == "semantic_weak" and item.entry_id in strong:
                     continue
                 if per_entry[item.entry_id] < 3:
@@ -634,8 +665,9 @@ class KnowledgeSearch:
 
     def _eligible(self, score: float, kind: str, scoped: bool) -> bool:
         if self.embeddings.provider_name == "sentence-transformers:BAAI/bge-small-zh-v1.5":
-            # Unrelated short Chinese passages routinely exceed the generic floor.
-            return score >= 0.55
+            # Text on unrelated screens (menus, fees, forms) can score above
+            # the prose threshold. Literal hits bypass this semantic-only test.
+            return score >= (0.60 if kind in {"ocr", "image_ocr"} else 0.55)
         if not scoped:
             return score >= 0.32
         return score >= (
@@ -643,36 +675,61 @@ class KnowledgeSearch:
         )
 
 
-def _fts_groups(value: str, *, relaxed: bool) -> Iterator[tuple[list[str], bool]]:
-    """Each whitespace-delimited group can match, using all terms or any bigram."""
-    for part in re.split(r"\s+", value):
-        tokens = lexical_tokens(part)
-        if tokens:
-            if relaxed and re.fullmatch(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+", part):
-                # A continuous phrase may contain useful terms separated by other
-                # words in the document (e.g. 手机技巧 -> 手机拍照技巧). Use CJK
-                # bigrams as a lower-weight recall channel without broad unigram hits.
-                bigrams = [token for token in tokens if len(token) == 2]
-                yield bigrams or tokens, True
-            else:
-                yield tokens, False
+_CJK_PHRASE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]{2,}")
+_QUESTION = re.compile(r"请问|为什么|如何|怎么样?|怎样|什么是|是?什么|是?多少")
 
 
-def _fts_query(value: str, *, relaxed: bool = False) -> str:
-    groups = []
-    for terms, match_any in _fts_groups(value, relaxed=relaxed):
-        operator = " OR " if match_any else " AND "
-        groups.append(operator.join(f'"{token.replace(chr(34), "")}"' for token in terms))
-    return " OR ".join(f"({group})" for group in groups)
+def _phrases(value: str) -> Iterator[str]:
+    # Keep question words in strict searches, but never count them as
+    # corroboration for a partial hit, even in the middle or at the end.
+    for part in _CJK_PHRASE.findall(unicodedata.normalize("NFKC", value)):
+        for phrase in _QUESTION.split(part):
+            if len(phrase) >= 2:
+                yield phrase
+
+
+def _phrase_support(text: str, phrases: tuple[str, ...]) -> float:
+    """Require a subject or independent word pairs, not an incidental suffix."""
+    if not phrases:
+        return 0.0
+    text = unicodedata.normalize("NFKC", text)
+    length = sum(map(len, phrases))
+    # A leading topic (知识库怎么…) may stand alone. Longer questions
+    # require more than a two-character prefix.
+    leading = phrases[0]
+    if (len(leading) >= 3 or length == 2) and leading in text:
+        return 1.0
+    subject = leading.partition("的")[0]
+    width = 3 if length > 6 or 3 <= len(subject) < len(leading) else 2
+    support = 0.0
+    if len(leading) > width and leading[:width] in text:
+        support = 0.95 if width == 3 else 0.8
+
+    # Two disjoint pairs allow insertions such as 手机技巧 -> 手机拍照技巧.
+    # 手续 + 续费 count only once, even when 手续费 is a separate word.
+    pairs = set()
+    for phrase in phrases:
+        start = 0
+        for i in range(len(phrase) - 1):
+            pair = phrase[i:i + 2]
+            if i >= start and pair not in pairs and pair in text:
+                pairs.add(pair)
+                start = i + 2
+    if len(pairs) >= 2:
+        support = max(support, min(1.0, 2 * len(pairs) / length))
+    return support
+
+
+def _fts_query(terms: Iterable[str], *, relaxed: bool = False) -> str:
+    # Do not let one broad token (e.g. AI) exhaust the strict candidate
+    # window before we retrieve partial matches for the rest of the query.
+    operator = " OR " if relaxed else " AND "
+    return operator.join(f'"{term}"' for term in terms)
 
 
 def _matches_summary_field(value: str, query: str, method: str) -> bool:
-    if method not in {"fts_strict", "fts_relaxed"}:
-        return query.casefold() in value.casefold()
-    tokens = set(lexical_tokens(value))
-    for terms, match_any in _fts_groups(query, relaxed=method == "fts_relaxed"):
-        if match_any and not tokens.isdisjoint(terms):
-            return True
-        if not match_any and tokens.issuperset(terms):
-            return True
-    return False
+    if method == "fts_relaxed":
+        return bool(_phrase_support(value, tuple(_phrases(query))))
+    if method == "fts_strict":
+        return set(lexical_tokens(value)).issuperset(lexical_tokens(query))
+    return query.casefold() in value.casefold()

@@ -197,6 +197,31 @@ def _index_semantic_fixture(service):
     service.indexer.record_embedding_signature()
 
 
+async def test_search_shows_condition_before_cut_quote():
+    def prepare(config, service):
+        _reading_evidence(config, service)
+        entry = service.database.get_entry("dy-123")
+        data = service.database.get_entry_data(entry.id)
+        a, b = data["transcript_corrected"]
+        a.update(text="前一个例子。没有明确提醒它", timestamp_precision="window")
+        b.update(text="检查数据，系统才容易漏检。", timestamp_precision="window")
+        service.database.upsert_entry(entry, data)
+        _index_semantic_fixture(service)
+
+    async with browser_fixture(prepare=prepare) as (page, _topics, _gates):
+        await page.locator("#search-mode").select_option("semantic")
+        await page.locator("#search-input").fill("检查数据")
+        result = page.locator(".search-evidence")
+        await expect(result.locator(".quote-context")).to_have_text(
+            "前文 · 约 00:00–00:30 没有明确提醒它"
+        )
+        await expect(result).to_contain_text("检查数据，系统才容易漏检。")
+        await page.get_by_role("button", name="查看证据：测试文章").click()
+        highlighted = page.locator(".transcript-segment.is-search-evidence")
+        await expect(highlighted).to_have_count(1)
+        await expect(highlighted).to_contain_text("检查数据，系统才容易漏检。")
+
+
 async def test_indexed_transcript_chunk_highlights_both_segments_and_survives_refresh():
     def prepare(config, service):
         _reading_evidence(config, service)

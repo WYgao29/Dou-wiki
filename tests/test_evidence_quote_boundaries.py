@@ -112,6 +112,54 @@ def test_decimal_quote_across_segments_selects_only_the_correct_time_window(serv
     assert (timing["timestamp_start_ms"], timing["timestamp_end_ms"]) == (0, 2000)
 
 
+def test_quote_context_uses_only_the_unfinished_sentence_and_its_own_time():
+    rows = [
+        {"start_ms": 0, "end_ms": 1000, "text": "上一句。如果没有"},
+        {"start_ms": 1000, "end_ms": 2000, "text": "事先提醒检查数据，就"},
+        {"start_ms": 2100, "end_ms": 3000, "text": "可能漏掉。下一句。"},
+    ]
+    rows[0]["timestamp_precision"] = "window"
+    hit = locate_quote({"transcript_raw": rows}, {"timestamp_ms": 1000, "quote": "检查数据"})
+    assert (hit["quote"], hit["timestamp_start_ms"], hit["timestamp_end_ms"]) == (
+        "检查数据", 1000, 2000,
+    )
+    assert hit["source_context"] == {
+        "before": {"text": "如果没有事先提醒", "start_ms": 0, "end_ms": 2000,
+                   "timestamp_precision": "window"},
+        "after": {"text": "，就可能漏掉。", "start_ms": 1000, "end_ms": 3000,
+                  "timestamp_precision": "unknown"},
+    }
+
+
+def test_quote_context_respects_pauses_closing_quotes_and_repeated_lines():
+    rows = [
+        {"start_ms": 0, "end_ms": 1000, "text": "可以直接发布。"},
+        {"start_ms": 1000, "end_ms": 2000, "text": "不可以直接发布。"},
+        {"start_ms": 4000, "end_ms": 5000, "text": "前一段"},
+        {"start_ms": 7000, "end_ms": 8000, "text": "“核实过了。”"},
+        {"start_ms": 8000, "end_ms": 9000, "text": "下一段。"},
+    ]
+    hit = locate_quote({"transcript_raw": rows}, {"timestamp_ms": 1000, "quote": "可以直接发布。"})
+    assert hit["timestamp_start_ms"] == 1000
+    assert hit["source_context"]["before"]["text"] == "不"
+    for row in rows[:2]:
+        row["timestamp_precision"] = "window"
+    timing = audio_timing(rows, 1000, hit["quote"])
+    assert (timing["timestamp_start_ms"], timing["timestamp_end_ms"]) == (1000, 2000)
+    # Without a cited time both occurrences remain possible.
+    assert audio_timing(rows, None, hit["quote"])["timestamp_start_ms"] == 0
+    hit = locate_quote({"transcript_raw": rows}, {"timestamp_ms": 7000, "quote": "“核实过了。”"})
+    assert "source_context" not in hit
+
+
+def test_long_context_preserves_text_nearest_to_the_quote():
+    rows = [{"start_ms": 0, "end_ms": 1000, "text": "前" * 200 + "没有核对时" + "后" * 200}]
+    hit = locate_quote({"transcript_raw": rows}, {"timestamp_ms": 0, "quote": "核对"})
+    before, after = (hit["source_context"][side] for side in ("before", "after"))
+    assert before["truncated"] and before["text"] == "前" * 158 + "没有"
+    assert after["truncated"] and after["text"] == "时" + "后" * 159
+
+
 @pytest.mark.parametrize("separator", [".", "/"])
 def test_excerpt_cannot_start_inside_a_number_split_across_three_segments(separator):
     rows = [

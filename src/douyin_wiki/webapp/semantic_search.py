@@ -100,14 +100,17 @@ def register_semantic_search(app, core, catalog, item_payload, facets, read_tags
                             if match.transcript_range_ms is not None:
                                 payload["transcript_range_ms"] = list(match.transcript_range_ms)
                             evidence[match.entry_id].append(payload)
+                        notice = semantic_notice
+                        if ordered and all(hit.match_method == "semantic_weak" for hit in found):
+                            notice = "没有找到足够的证据。下方仅列出相近内容，供浏览。"
                         shown, mode, notice, evidence, truncated, total = pack(
-                            ordered, "semantic", semantic_notice, evidence
+                            ordered, "semantic", notice, evidence
                         )
                         # A saturated candidate window can still hide later unique entries
                         # behind duplicate evidence, even when this page is not full.
                         if not truncated and len(found) >= limit * 3:
                             truncated = True
-                            notice = f"{semantic_notice} 显示前 {len(shown)} 条。"
+                            notice = f"{notice} 显示前 {len(shown)} 条。"
                         return shown, mode, notice, evidence, truncated, total
             except (ExternalToolError, OSError, sqlite3.Error, ValueError):
                 pass
