@@ -277,3 +277,24 @@ def test_disabled_topic_and_image_locator_are_consistent_in_snapshot(service, mo
     assert hit.provenance == "image_ocr" and hit.timestamp_ms is None
     assert hit.source_locator == {"field": "ocr", "index": 1}
     assert service.search_topic(topic, "Q4量化") == []
+
+
+@pytest.mark.parametrize("query,method,field", [
+    ("冰岛极光", "fts_strict", "title"),
+    ("冰岛 极光", "fts_strict", "title"),
+    ("冰岛极光拍摄方法", "fts_relaxed", "title"),
+    ("公司 会计", "fts_strict", "analysis.one_liner"),
+    ("会计人员岗位", "fts_relaxed", "analysis.one_liner"),
+])
+def test_lexical_summary_reports_the_matching_field(service, query, method, field):
+    entry, data = _video(service, "1234567890123456781", "其他材料")
+    data["analysis"]["one_liner"] = "公司会计流程介绍"
+    entry = entry.model_copy(update={"title": "冰岛极光路线"})
+    data["analysis"]["title"] = entry.title
+    service.database.upsert_entry(entry, data)
+    service.indexer.index_entry(entry, data)
+    hit = next(r for r in service.search_knowledge(query) if r.match_kind == "summary")
+    assert (hit.match_method, hit.match_field) == (method, field)
+    assert hit.source_type == ("metadata" if field == "title" else "analysis")
+    if field == "title":
+        assert hit.snippet == entry.title

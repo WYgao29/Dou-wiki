@@ -87,6 +87,9 @@
     if (typeof report.stale_chunks === "number" && report.stale_chunks) {
       parts.push(`过期切片 ${report.stale_chunks} 条`);
     }
+    if (report.source_conflicts?.length) {
+      parts.push(`${report.source_conflicts.length} 篇资料有手写修改，请查看维护报告`);
+    }
     if (typeof report.loaded_entries === "number") parts.push(`将载入 ${report.loaded_entries} 篇`);
     if (typeof report.entry_count === "number") parts.push(`资料 ${report.entry_count} 篇`);
     return parts.join(" · ");

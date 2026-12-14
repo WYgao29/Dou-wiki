@@ -36,7 +36,9 @@ from .topic_changes import SourceRows, compare_sources, fingerprint, quote_hashe
 def _note_payload(note: TopicArtifact) -> dict[str, Any]:
     # The comparison fingerprints belong to storage, not every Agent and list response.
     return note.model_dump(mode="json", exclude={
-        "source_revisions": {"__all__": {"material_hash", "analysis_hash", "quote_hashes"}},
+        "source_revisions": {
+            "__all__": {"material_hash", "analysis_hash", "actions_hash", "quote_hashes"},
+        },
     })
 
 

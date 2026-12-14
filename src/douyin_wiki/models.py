@@ -775,6 +775,7 @@ class SourceRevision(BaseModel):
     enabled: bool = True
     material_hash: str | None = None
     analysis_hash: str | None = None
+    actions_hash: str | None = None
     quote_hashes: list[str] | None = None
 
 

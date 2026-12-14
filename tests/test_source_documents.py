@@ -219,3 +219,69 @@ async def test_writes_through_old_file_descriptor_are_merged_during_commit(servi
         service.add_inspiration(entry.id, InspirationInput(text="新灵感"))
     assert source.read_bytes().endswith(note)
     assert "新灵感" in source.read_text()
+
+
+async def test_tag_rename_then_reanalysis_preserves_page_and_rebuild(service):
+    entry = await _capture_entry(service)
+    path = service.config.vault_path / entry.source_path
+    service.tags.rename(entry.tags[0], "调整后的标签")
+    assert "调整后的标签" in path.read_text()
+    custom = "custom: '保留'  # 个人字段\n"
+    note = "\n\n手写补充。\n"
+    path.write_text(path.read_text().replace("---\n", "---\n" + custom, 1) + note)
+    analysis = service.database.get_entry_data(entry.id)["analysis"]
+    service.submit_analysis(
+        entry.id, {**analysis, "tags": ["新分析标签"], "one_liner": "重新整理"}, producer="test",
+    )
+    assert custom in path.read_text() and path.read_text().endswith(note)
+    assert "新分析标签" in path.read_text()
+    assert service.rebuild_database_from_vault(apply=True)["status"] == "rebuilt"
+    assert service.database.get_entry(entry.id).tags == ["新分析标签"]
+
+
+def test_inline_tag_list_keeps_comments_and_windows_line_endings():
+    from douyin_wiki.source_document import update_properties
+
+    text = '---\r\ntags: ["旧标签"] # 分类\r\nowner: 我\r\n---\r\n正文\r\n'
+    assert update_properties(text, {"tags": ["新标签"]}) == text.replace("旧标签", "新标签")
+
+
+@pytest.mark.parametrize("conflict_index", [0, 1])
+def test_maintenance_isolates_handwritten_conflict(service, conflict_index):
+    from tests.test_topic_changes import _video
+
+    entries = []
+    for i in range(2):
+        entry, data = _video(service, str(1234567890123456781 + i), f"旧观点{i}。")
+        data["analysis"]["knowledge_atoms"][0]["valid_until"] = "2020-01-01T00:00:00Z"
+        service.database.upsert_entry(entry, data)
+        service.vault.write_entry(entry, data)
+        entries.append(entry)
+    blocked = entries[conflict_index]
+    remaining = entries[1 - conflict_index]
+    root = service.config.vault_path
+    page = root / blocked.source_path
+    original = page.read_text()
+    edited = original.replace("## ", "手工修订\n## ", 1)
+    page.write_text(edited)
+    report = service.run_maintenance(apply=True)
+    assert report["stale_chunks"] == 1
+    [conflict] = report["source_conflicts"]
+    assert conflict["entry_id"] == blocked.id
+    assert conflict["source_path"] == blocked.source_path
+    assert (root / conflict["pending_path"]).is_file()
+    [summary] = (root / "wiki/syntheses").glob("维护报告 *.md")
+    assert conflict["pending_path"] in summary.read_text()
+    assert page.read_text() == edited
+    assert not service.database.get_entry_data(blocked.id)["analysis"]["knowledge_atoms"][0].get(
+        "stale"
+    )
+    assert service.database.get_entry_data(remaining.id)["analysis"]["knowledge_atoms"][0]["stale"]
+    assert not any(
+        hit.match_kind == "knowledge_atom" and hit.entry_id == remaining.id
+        for hit in service.search_knowledge("旧观点")
+    )
+    assert not (service.config.state_dir / "file-publication").exists()
+    page.write_text(original)
+    retry = service.run_maintenance(apply=True)
+    assert retry["stale_chunks"] == 1 and not retry["source_conflicts"]

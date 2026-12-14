@@ -1740,3 +1740,25 @@ async def test_daily_report_select_and_follow_topic_quote_to_original(ui, width)
     await expect(page).to_have_url("http://testserver/articles/dy-123")
     await expect(page.locator(".transcript-segment.is-search-evidence")).to_contain_text(quote)
     await expect(page.locator(".article-transcript .transcript-text")).to_be_visible()
+
+
+async def test_topic_same_ai_summary_does_not_hide_new_warranty_period(ui):
+    page, service, _, _ = ui
+    for name, quote in [("dy-1000", "保修期是1年。"), ("dy-1001", "保修期延长到3年。")]:
+        entry = service.database.get_entry(name)
+        data = service.database.get_entry_data(name)
+        data["transcript_corrected"] = [
+            {"id": 0, "start_ms": 0, "end_ms": 2000, "text": quote},
+        ]
+        data["analysis"]["knowledge_atoms"] = [{
+            "id": "warranty", "statement": "产品提供保修。", "provenance": "audio",
+            "quote": quote, "timestamp_ms": 0,
+        }]
+        service.database.upsert_entry(entry, data)
+    tid = service.create_topic("保修", ["dy-1000"])["topic"]["id"]
+    service.save_topic_note(tid, "保修一年", confirmed=True)
+    service.set_topic_sources(tid, [{"entry_id": "dy-1000"}, {"entry_id": "dy-1001"}])
+    await page.goto(f"http://testserver/topics/{tid}")
+    quote = page.locator(".topic-changes blockquote:visible")
+    await expect(quote).to_have_text("保修期延长到3年。")
+    await expect(page.locator(".topic-changes")).not_to_contain_text("没有可核对的新增引句")

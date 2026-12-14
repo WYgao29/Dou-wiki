@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from collections.abc import Callable
 from typing import Any
@@ -85,6 +86,16 @@ def update_properties(
         )
         if header.startswith(old, start):
             end = start + len(old)
+        elif (
+            name == "tags" and isinstance(node, yaml.SequenceNode) and node.flow_style
+            and node.start_mark.line == node.end_mark.line
+            and node.start_mark.index > key.end_mark.index
+            and header[node.start_mark.index] == "["
+        ):
+            # Tag management writes a JSON array, sometimes below the key.
+            # Replace just the array, retaining indentation and inline comments.
+            start = node.start_mark.index
+            replacement = json.dumps(fields[name], ensure_ascii=False)
         elif isinstance(node, yaml.ScalarNode) and node.start_mark.line == node.end_mark.line:
             # A scalar may have an inline comment. Leave the comment in place.
             start = node.start_mark.index

@@ -4069,10 +4069,31 @@ class Database:
                 (iso_now(), entry_id),
             )
 
+    @staticmethod
+    def _claim_due(item: dict[str, Any], now: datetime) -> bool:
+        return not item.get("stale") and any(
+            (value := parse_datetime(item.get(field))) is not None and value <= now
+            for field in ("valid_until", "review_after")
+        )
+
+    def entries_due_for_review(self, now: datetime) -> list[str]:
+        """Find candidates without opening a write transaction for every entry."""
+        ids = []
+        with self.connect() as conn:
+            for row in conn.execute("SELECT id, data_json FROM entries"):
+                analysis = json.loads(row["data_json"]).get("analysis", {})
+                if any(
+                    self._claim_due(item, now)
+                    for key in ("claims", "knowledge_atoms") for item in analysis.get(key, [])
+                ):
+                    ids.append(row["id"])
+        return ids
+
     def mark_stale_claims(
         self,
         now: datetime | None = None,
         *,
+        entry_id: str | None = None,
         publish_entry: Callable[[EntryRecord, dict[str, Any]], None] | None = None,
         publication_id: str | None = None,
     ) -> tuple[int, list[str]]:
@@ -4081,7 +4102,11 @@ class Database:
         entry_ids: list[str] = []
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            rows = conn.execute("SELECT id, data_json FROM entries").fetchall()
+            query = "SELECT id, data_json FROM entries"
+            rows = (
+                conn.execute(query) if entry_id is None
+                else conn.execute(query + " WHERE id=?", (entry_id,))
+            ).fetchall()
             for row in rows:
                 data = json.loads(row["data_json"])
                 analysis = data.get("analysis", {})
@@ -4089,13 +4114,7 @@ class Database:
                 atoms = analysis.get("knowledge_atoms", [])
                 changed_keys: set[str] = set()
                 for item in [*claims, *atoms]:
-                    valid_until = parse_datetime(item.get("valid_until"))
-                    review_after = parse_datetime(item.get("review_after"))
-                    expiry = min(
-                        (value for value in (valid_until, review_after) if value is not None),
-                        default=None,
-                    )
-                    if expiry and expiry <= current and not item.get("stale"):
+                    if self._claim_due(item, current):
                         item["stale"] = True
                         changed_keys.add(str(item.get("id") or item.get("text") or id(item)))
                 if changed_keys:

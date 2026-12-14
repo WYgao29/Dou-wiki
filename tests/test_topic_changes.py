@@ -206,3 +206,57 @@ async def test_mcp_version_survives_rebuild_and_cross_segment_quote(service, mon
     assert expected["new_evidence"][0]["timestamp_end_ms"] == 30000
     service.rebuild_database_from_vault(apply=True)
     assert mcp_server.get_topic(tid)["changes"] == expected
+
+
+def test_action_change_invalidates_draft_and_survives_rebuild(service):
+    entry, data = _video(service, "1234567890123456781", "固定时间整理。")
+    data["analysis"]["actions"] = ["每个工作日整理一份筛选结果"]
+    service.vault.write_entry(entry, data)
+    service.submit_analysis(entry.id, data["analysis"], producer="test")
+    topic = service.create_topic("整理", [entry.id])["topic"]
+    tid = topic["id"]
+    service.save_topic_note(tid, "按工作日整理", confirmed=True)
+    before = topic["source_revision"]
+    updated = {**data["analysis"], "actions": ["每周末整理一份筛选结果"]}
+    service.submit_analysis(entry.id, updated, producer="test")
+    result = service.get_topic(tid)
+    assert result["topic"]["source_revision"] != before
+    assert [s["entry_id"] for s in result["changes"]["reanalyzed"]] == [entry.id]
+    assert not result["changes"]["modified"]
+    with pytest.raises(ValueError, match="专题来源已变化"):
+        service.save_topic_note(tid, "旧草稿", confirmed=True, expected_revision=before)
+    assert service.rebuild_database_from_vault(apply=True)["status"] == "rebuilt"
+    assert service.get_topic(tid)["topic"]["source_revision"] == result["topic"]["source_revision"]
+
+
+def test_only_known_action_history_is_compared(service):
+    entry, data = _video(service, "first", "整理资料。")
+    data["analysis"]["actions"] = ["每周检查"]
+    service.database.upsert_entry(entry, data)
+    tid = service.create_topic("旧专题", [entry.id])["topic"]["id"]
+    saved = service.save_topic_note(tid, "以前的笔记", confirmed=True)
+    assert "actions_hash" not in saved["source_revisions"][0]
+    note = service.database.get_topic_artifact(saved["id"])
+    note.source_revisions[0].actions_hash = None
+    service.database.save_topic_artifact(note)
+    assert not service.get_topic(tid)["changes"]["reanalyzed"]
+    service.save_topic_note(tid, "新的比较起点", confirmed=True)
+    data["analysis"]["actions"] = []
+    service.database.upsert_entry(entry, data)
+    assert service.get_topic(tid)["changes"]["reanalyzed"][0]["entry_id"] == entry.id
+
+
+def test_same_statement_different_quotes_remain_new_evidence(service):
+    items = []
+    for name, quote in (("first", "保修期是1年。"), ("next", "保修期延长到3年。"),
+                        ("same", "保修期延长到3年。")):
+        entry, data = _video(service, name, quote)
+        data["analysis"]["knowledge_atoms"][0]["statement"] = "产品提供保修。"
+        service.database.upsert_entry(entry, data)
+        items.append(entry)
+    tid = service.create_topic("保修", [items[0].id])["topic"]["id"]
+    service.save_topic_note(tid, "一年", confirmed=True)
+    changes = _sources(service, tid, *items)["changes"]
+    assert [e["quote"] for e in changes["new_evidence"]] == ["保修期延长到3年。"]
+    assert [r["basis"] for r in changes["repeated"]] == ["statement", "quote"]
+    assert not changes["conflicts"]

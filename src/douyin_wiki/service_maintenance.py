@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -13,6 +15,7 @@ from .adapters.media import (
 )
 from .errors import (
     JobStateError,
+    SourceConflictError,
 )
 from .models import (
     EntryRecord,
@@ -429,20 +432,37 @@ class MaintenanceMixin:
             ],
             "orphan_pages": self._find_orphan_pages(),
             "relation_updates": [],
+            "source_conflicts": [],
         }
         changed: list[Path] = []
         if apply:
+            blocked: set[str] = set()
+
+            @contextmanager
+            def isolate_conflict(entry_id: str) -> Iterator[None]:
+                # Run outside the file journal so it has rolled back before we continue.
+                try:
+                    yield
+                except SourceConflictError as exc:
+                    blocked.add(entry_id)
+                    report["source_conflicts"].append({"entry_id": entry_id, **exc.details})
+
             def publish(entry: EntryRecord, data: dict[str, Any]) -> None:
                 changed.extend(self.vault.write_entry(entry, data).changed_paths)
 
             self.indexer.ensure_embedding_compatibility()
             with self.vault.locked():
-                with self.vault.entry_publication() as receipt:
-                    report["stale_chunks"], _ = self.database.mark_stale_claims(
-                        publish_entry=publish, publication_id=receipt,
-                    )
+                now = utc_now()
+                for entry_id in self.database.entries_due_for_review(now):
+                    with isolate_conflict(entry_id), self.vault.entry_publication() as receipt:
+                        count, _ = self.database.mark_stale_claims(
+                            now, entry_id=entry_id, publish_entry=publish, publication_id=receipt,
+                        )
+                        report["stale_chunks"] += count
                 relation_index = self.indexer.relation_index()
                 for entry in self.database.list_entries():
+                    if entry.id in blocked:
+                        continue
                     data = self.database.get_entry_data(entry.id)
                     relations = self.indexer.build_relations(
                         entry, data, persist=False, index=relation_index,
@@ -451,23 +471,26 @@ class MaintenanceMixin:
                     if relations == data.get("relations", []):
                         continue
                     data["relations"] = relations
-                    with self.vault.entry_publication() as receipt:
+                    with isolate_conflict(entry.id), self.vault.entry_publication() as receipt:
                         self.database.upsert_entry(
                             entry, data, relations=relations,
                             publish_documents=partial(publish, entry, data),
                             publication_id=receipt,
                         )
-                    report["relation_updates"].append(entry.id)
+                        report["relation_updates"].append(entry.id)
                 for entry in expired:
+                    if entry.id in blocked:
+                        continue
                     current = self.database.get_entry(entry.id)
                     refreshed = current.model_copy(
                         update={"media_status": "removed", "updated_at": utc_now()}
                     )
                     data = self.database.get_entry_data(entry.id)
-                    changed.extend(self._update_entry_files_locked(
-                        refreshed, data, remove_media=True,
-                    ))
-                    report["media_removed"].append(entry.id)
+                    with isolate_conflict(entry.id):
+                        changed.extend(self._update_entry_files_locked(
+                            refreshed, data, remove_media=True,
+                        ))
+                        report["media_removed"].append(entry.id)
                 report_path = self.vault.write_maintenance_report(report)
                 index = self.vault.rebuild_index(self.database.list_entries())
                 log = self.vault.append_log(

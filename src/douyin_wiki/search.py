@@ -479,14 +479,16 @@ def _evidence(
             if quote:
                 text += "\n原文：" + quote
     elif kind == "summary":
+        content_type = str(saved.get("analysis", {}).get("content_type", ""))
         if method == "tags":
             category, field, reason = "metadata", "tags", "作品标签与问题匹配"
             text = " ".join(entry.tags)
-        elif query.casefold() in entry.title.casefold():
+        elif _matches_summary_field(entry.title, query, method):
             category, field, reason = "metadata", "title", "作品标题与问题匹配"
             text = entry.title
-        elif query.casefold() in str(saved.get("analysis", {}).get("content_type", "")).casefold():
+        elif _matches_summary_field(content_type, query, method):
             category, field, reason = "metadata", "analysis.content_type", "作品类型与问题匹配"
+            text = content_type
 
     timing = audio_timing(
         transcript if provenance in {"audio", "audio+ocr"} else [], timestamp, quote
@@ -641,8 +643,8 @@ class KnowledgeSearch:
         )
 
 
-def _fts_query(value: str, *, relaxed: bool = False) -> str:
-    groups: list[str] = []
+def _fts_groups(value: str, *, relaxed: bool) -> Iterator[tuple[list[str], bool]]:
+    """Each whitespace-delimited group can match, using all terms or any bigram."""
     for part in re.split(r"\s+", value):
         tokens = lexical_tokens(part)
         if tokens:
@@ -651,8 +653,26 @@ def _fts_query(value: str, *, relaxed: bool = False) -> str:
                 # words in the document (e.g. 手机技巧 -> 手机拍照技巧). Use CJK
                 # bigrams as a lower-weight recall channel without broad unigram hits.
                 bigrams = [token for token in tokens if len(token) == 2]
-                terms = bigrams or tokens
-                groups.append(" OR ".join(f'"{token.replace(chr(34), "")}"' for token in terms))
+                yield bigrams or tokens, True
             else:
-                groups.append(" AND ".join(f'"{token.replace(chr(34), "")}"' for token in tokens))
+                yield tokens, False
+
+
+def _fts_query(value: str, *, relaxed: bool = False) -> str:
+    groups = []
+    for terms, match_any in _fts_groups(value, relaxed=relaxed):
+        operator = " OR " if match_any else " AND "
+        groups.append(operator.join(f'"{token.replace(chr(34), "")}"' for token in terms))
     return " OR ".join(f"({group})" for group in groups)
+
+
+def _matches_summary_field(value: str, query: str, method: str) -> bool:
+    if method not in {"fts_strict", "fts_relaxed"}:
+        return query.casefold() in value.casefold()
+    tokens = set(lexical_tokens(value))
+    for terms, match_any in _fts_groups(query, relaxed=method == "fts_relaxed"):
+        if match_any and not tokens.isdisjoint(terms):
+            return True
+        if not match_any and tokens.issuperset(terms):
+            return True
+    return False

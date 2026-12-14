@@ -61,6 +61,7 @@ def fingerprint(entry: EntryRecord, data: dict) -> SourceRevision:
     return SourceRevision(
         entry_id=entry.id, updated_at=entry.updated_at,
         material_hash=_digest(material), analysis_hash=_digest(interpretation),
+        actions_hash=_digest(analysis.get("actions") or []),
     )
 
 
@@ -74,7 +75,13 @@ def revision_id(revisions: list[SourceRevision], rows: SourceRows) -> str:
         for c in (data.get("analysis") or {}).get("contradictions") or []
         if c.get("conflicts_with_entry_id") in rows and c.get("status", "open") == "open"
     ]
-    return _digest([sources, sorted(links)])
+    # Keep existing versions stable for works without action recommendations.
+    empty = _digest([])
+    actions = sorted(
+        (r.entry_id, r.actions_hash)
+        for r in revisions if r.actions_hash and r.actions_hash != empty
+    )
+    return _digest([sources, sorted(links), actions] if actions else [sources, sorted(links)])
 
 
 def _compact(text):
@@ -140,7 +147,9 @@ def compare_sources(
         if not previous or previous.material_hash != item.material_hash:
             result["modified" if previous else "added"].append(source)
             changed.add(item.entry_id)
-        elif previous.analysis_hash != item.analysis_hash:
+        elif previous.analysis_hash != item.analysis_hash or (
+            previous.actions_hash is not None and previous.actions_hash != item.actions_hash
+        ):
             result["reanalyzed"].append(source)
 
     now = utc_now()
@@ -179,14 +188,15 @@ def compare_sources(
             result["needs_review"].append({**source, "reason": "没有可定位的原文引句"})
     # Index retained evidence first, independent of the user's ordering of sources.
     for key, statement, point in pending:
+        # Equal summaries can conceal a different amount, date or condition.
+        if key not in quotes:
+            result["new_evidence"].append(point)
         match = quotes.get(key) or statements.get(statement)
         if match:
             result["repeated"].append({
                 "basis": "quote" if key in quotes else "statement",
                 "evidence": point, "matches": match,
             })
-        else:
-            result["new_evidence"].append(point)
         quotes.setdefault(key, point)
         if statement:
             statements.setdefault(statement, point)

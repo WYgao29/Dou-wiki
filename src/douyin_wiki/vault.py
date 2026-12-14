@@ -1013,6 +1013,12 @@ class VaultWriter:
             "",
         ]
         content.extend(f"- `{item}`" for item in report.get("orphan_pages", []))
+        if conflicts := report.get("source_conflicts"):
+            content.extend(["", "## 需要核对的手写修改", ""])
+            for conflict in conflicts:
+                content.append(
+                    f"- 原文件 `{conflict['source_path']}`，待更新版本 `{conflict['pending_path']}`"
+                )
         self._atomic_write(path, "\n".join(content).rstrip() + "\n")
         return path
 
