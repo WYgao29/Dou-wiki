@@ -134,6 +134,9 @@ async def test_scheduled_report_from_mcp_to_obsidian_and_gateway_analysis(daily)
     assert [row["entry_id"] for row in result.structured_content["topic_candidates"]] == [
         f"dy-{new.work_id}", f"dy-{second.work_id}",
     ]
+    assert [row["work_id"] for row in result.structured_content["topic_candidates"]] == [
+        new.work_id, second.work_id,
+    ]
     enriched = path.read_text()
     assert enriched == result.structured_content["markdown"]
     assert "信息源质量比数量重要" in enriched and "自动转写摘录" not in enriched

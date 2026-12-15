@@ -1674,6 +1674,21 @@ async def test_creator_report_web_entry_shows_subscription_and_historical_report
     assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
 
 
+def _report_for_topic_selection(service, day="2026-11-25", job_id="daily"):
+    from datetime import date, timedelta
+
+    start = (date.fromisoformat(day) - timedelta(days=1)).isoformat()
+    with service.database.connect() as conn:
+        conn.execute("""INSERT INTO creator_daily_reports(day,window_start,window_end,timezone)
+            VALUES (?,?,?,'Asia/Shanghai')""", (day, f"{start}T01:00:00Z", f"{day}T01:00:00Z"))
+        conn.execute("""INSERT INTO creator_daily_history
+            (job_id,day,position,source,status,result_json,nickname)
+            VALUES (?,?,0,'creator','completed','{}','博主')""", (job_id, day))
+        conn.executemany("""INSERT INTO creator_daily_history_works
+            (job_id,work_id,title,published_at) VALUES (?,?,'标题',?)""",
+            [(job_id, wid, f"{start}T12:00:00Z") for wid in ("123", "1000", "1001", "9999")])
+
+
 @pytest.mark.parametrize("width", [960, 1440])
 async def test_daily_report_select_and_follow_topic_quote_to_original(ui, width):
     page, service, _client, calls = ui
@@ -1692,34 +1707,36 @@ async def test_daily_report_select_and_follow_topic_quote_to_original(ui, width)
         "timestamp_ms": 30000, "quote": "需要人工预览。",
     }]
     service.database.upsert_entry(entry, data)
-    with service.database.connect() as conn:
-        conn.execute("""INSERT INTO creator_daily_reports(day,window_start,window_end,timezone)
-            VALUES ('2026-11-25','2026-11-24T01:00:00Z','2026-11-25T01:00:00Z','Asia/Shanghai')""")
-        conn.execute("""INSERT INTO creator_daily_history
-            (job_id,day,position,source,status,result_json,nickname)
-            VALUES ('daily','2026-11-25',0,'creator','completed','{}','博主')""")
-        conn.executemany("""INSERT INTO creator_daily_history_works
-            (job_id,work_id,title,published_at) VALUES ('daily',?,'标题','2026-11-24T12:00:00Z')""",
-            [("123",), ("1000",), ("1001",)])
+    _report_for_topic_selection(service)
     await page.set_viewport_size({"width": width, "height": 800})
     picker = page.locator(".report-topic-picker")
     await page.goto("http://testserver/reports/creators")
-    await picker.locator("summary").click()
+    body = page.locator(".creator-report-body")
+    await expect(body.get_by_role("checkbox")).to_have_count(3)
+    missing = body.locator("li").filter(has=page.locator('a[href$="/video/9999"]'))
+    await expect(missing).to_contain_text("资料笔记已不可用")
+    await expect(missing.get_by_role("checkbox")).to_have_count(0)
     await expect(picker.locator("input:checked")).to_have_count(0)
     await expect(picker.get_by_role("button")).to_be_disabled()
-    await picker.locator('input[value="dy-1000"]').check()
+    work = body.locator("li").filter(has=page.locator('a[href$="/video/1000"]'))
+    await expect(work.locator('a[href="/articles/dy-1000"]')).to_be_visible()
+    await work.get_by_role("checkbox").check()
+    await expect(picker.locator("summary")).to_contain_text("已选 1 篇")
     await picker.get_by_label("专题名称").fill("剪辑变化")
+    await picker.get_by_label("专题名称").press("Enter")
+    await expect(picker.get_by_role("button")).to_be_enabled()
+    assert not service.database.list_topics()
     await picker.get_by_role("button").click()
     await expect(page.locator("#topic-content")).to_contain_text("保存第一篇专题笔记")
     topic, = service.database.list_topics()
     assert [s.entry_id for s in topic.sources] == ["dy-1000"]
     service.save_topic_note(topic.id, "先记下来", confirmed=True)
     await page.goto("http://testserver/reports/creators")
-    await picker.locator("summary").click()
     await picker.get_by_role("combobox", name="目标专题").click()
     await page.get_by_role("option", name="剪辑变化").click()
-    await expect(picker.locator('input[value="dy-1000"]')).to_be_disabled()
-    await picker.locator('input[value="dy-123"]').check()
+    await expect(work.get_by_role("checkbox")).to_be_disabled()
+    await expect(work).to_contain_text("已加入")
+    await body.locator('input[value="dy-123"]').check()
     await picker.get_by_role("button").click()
     await expect(page.locator(".topic-changes blockquote:visible")).to_have_text(quote)
     await expect(page.get_by_text("其余新增引句 · 1")).to_be_visible()
@@ -1740,6 +1757,109 @@ async def test_daily_report_select_and_follow_topic_quote_to_original(ui, width)
     await expect(page).to_have_url("http://testserver/articles/dy-123")
     await expect(page.locator(".transcript-segment.is-search-evidence")).to_contain_text(quote)
     await expect(page.locator(".article-transcript .transcript-text")).to_be_visible()
+
+
+async def test_daily_report_inline_selection_keeps_only_eligible_works(ui):
+    page, service, _client, calls = ui
+    _report_for_topic_selection(service)
+    topic = service.create_topic("目标专题", ["dy-123", "dy-1000"])["topic"]
+    tid = topic["id"]
+    service.set_topic_sources(tid, [
+        {"entry_id": "dy-123", "enabled": False}, {"entry_id": "dy-1000"},
+    ])
+    await page.set_viewport_size({"width": 960, "height": 630})
+    await page.goto("http://testserver/reports/creators?report_date=2026-11-25")
+    await page.evaluate("window.DoukuTheme.set('dark')")
+    body = page.locator(".creator-report-body")
+    toolbar = page.locator(".report-topic-toolbar")
+    await expect(toolbar).to_be_in_viewport()
+    for check in await body.get_by_role("checkbox").all():
+        await check.check()
+    await toolbar.locator("summary").click()
+    await expect(toolbar.locator("li")).to_have_count(3)
+    assert len(set(await toolbar.locator("li").all_text_contents())) == 3
+    await toolbar.get_by_role("combobox", name="目标专题").click()
+    await page.get_by_role("option", name="目标专题").click()
+    for work_id, status in (("123", "已停用"), ("1000", "已加入")):
+        row = body.locator("li").filter(has=page.locator(f'a[href$="/video/{work_id}"]'))
+        await expect(row.get_by_role("checkbox")).to_be_disabled()
+        await expect(row.get_by_role("checkbox")).not_to_be_checked()
+        await expect(row).to_contain_text(status)
+    await expect(toolbar.locator("summary")).to_contain_text("已选 1 篇")
+    await expect(body.locator('input[value="dy-1001"]')).to_be_checked()
+    await page.locator("#main-content").evaluate("node => {node.scrollTop = node.scrollHeight}")
+    await expect(toolbar.get_by_role("button")).to_be_in_viewport()
+    assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    path = f"/api/topics/{tid}/sources"
+    assert ("PUT", path) not in calls
+    async with page.expect_request(lambda r: urlsplit(r.url).path == path) as saved:
+        await toolbar.get_by_role("button", name="加入专题").click()
+    assert (await saved.value).post_data_json == {
+        "report_date": "2026-11-25", "sources": [{"entry_id": "dy-1001"}],
+    }
+    await expect(page).to_have_url(f"http://testserver/topics/{tid}")
+    assert [(s.entry_id, s.enabled) for s in service.database.get_topic(tid).sources] == [
+        ("dy-123", False), ("dy-1000", True), ("dy-1001", True),
+    ]
+
+
+async def test_daily_report_refresh_rechecks_selection_and_changing_date_clears_it(ui):
+    page, service, _, _ = ui
+    _report_for_topic_selection(service, "2026-11-24", "previous")
+    _report_for_topic_selection(service)
+    tid = service.create_topic("剪辑变化", ["dy-123"])["topic"]["id"]
+    await page.goto("http://testserver/reports/creators")
+    toolbar = page.locator(".report-topic-toolbar")
+    refresh = page.get_by_role("button", name="刷新", exact=True)
+    choice = toolbar.get_by_role("combobox")
+    await choice.click()
+    await page.get_by_role("option", name="剪辑变化").click()
+    first = page.locator('.report-topic-work input[value="dy-1000"]')
+    second = page.locator('.report-topic-work input[value="dy-1001"]')
+    await first.check()
+    await second.check()
+    service.set_topic_sources(tid, [{"entry_id": "dy-123"}, {"entry_id": "dy-1000"}])
+    await refresh.click()
+    await expect(first).to_be_disabled()
+    await expect(first).not_to_be_checked()
+    await expect(second).to_be_checked()
+    await expect(choice).to_contain_text("剪辑变化")
+    await expect(toolbar.locator("summary")).to_contain_text("已选 1 篇")
+
+    await choice.click()
+    await page.get_by_role("option", name="新建专题").click()
+    await toolbar.get_by_label("专题名称").fill("新方向")
+    await refresh.click()
+    await expect(refresh).to_be_enabled()
+    await expect(toolbar.get_by_label("专题名称")).to_have_value("新方向")
+    await expect(second).to_be_checked()
+    await page.get_by_role("link", name="上一期 2026-11-24").click()
+    await expect(page.get_by_role("heading", name="2026-11-24")).to_be_visible()
+    await expect(second).not_to_be_checked()
+    await expect(choice).to_contain_text("选择专题")
+    await expect(toolbar.get_by_role("button")).to_be_disabled()
+
+
+async def test_daily_report_missing_and_ambiguous_links_get_one_separate_choice_each(ui):
+    page, service, client, _ = ui
+    _report_for_topic_selection(service)
+    payload = client.get("/api/reports/creators").json()
+    report = payload["report"]
+    report["html"] = report["html"].replace("/video/123\"", "/video/1000\"")
+    report["topic_candidates"].reverse()
+    await page.route("**/api/reports/creators", lambda route: route.fulfill(json=payload))
+    await page.goto("http://testserver/reports/creators")
+    body = page.locator(".creator-report-body")
+    await expect(body.get_by_role("checkbox")).to_have_count(1)
+    await expect(body.get_by_role("checkbox")).to_have_value("dy-1001")
+    other = page.locator(".report-topic-other")
+    await expect(other.get_by_role("checkbox")).to_have_count(2)
+    await other.locator('input[value="dy-123"]').check()
+    await page.get_by_label("专题名称").fill("补选作品")
+    await page.get_by_role("button", name="新建并加入").click()
+    await expect(page.locator("#topic-content")).to_contain_text("补选作品")
+    topic, = service.database.list_topics()
+    assert [s.entry_id for s in topic.sources] == ["dy-123"]
 
 
 async def test_topic_same_ai_summary_does_not_hide_new_warranty_period(ui):

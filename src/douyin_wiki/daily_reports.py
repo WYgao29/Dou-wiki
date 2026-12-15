@@ -579,7 +579,7 @@ class CreatorDailyReports:
     @staticmethod
     def _topic_candidates(conn, day: str) -> list[dict]:
         rows = conn.execute(
-            """SELECT e.id AS entry_id, e.title, e.original_url, w.published_at,
+            """SELECT e.id AS entry_id, w.work_id, e.title, e.original_url, w.published_at,
                       coalesce(s.nickname, json_extract(e.data_json,'$.metadata.author')) AS author
                FROM creator_daily_work_refs w
                JOIN creator_daily_scans s ON s.job_id=w.job_id AND s.day=w.day
