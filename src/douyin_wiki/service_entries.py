@@ -14,6 +14,7 @@ from typing import Any
 from .errors import (
     FeatureDisabledError,
     JobStateError,
+    ReviewConflictError,
     SourceConflictError,
 )
 from .models import (
@@ -31,14 +32,17 @@ from .models import (
     TopicNoteType,
 )
 from .time_utils import utc_now
-from .topic_changes import SourceRows, compare_sources, fingerprint, quote_hashes, revision_id
+from .topic_changes import SourceRows, compare_sources, fingerprint, quote_fingerprints, revision_id
 
 
 def _note_payload(note: TopicArtifact) -> dict[str, Any]:
     # The comparison fingerprints belong to storage, not every Agent and list response.
     return note.model_dump(mode="json", exclude={
         "source_revisions": {
-            "__all__": {"material_hash", "analysis_hash", "actions_hash", "quote_hashes"},
+            "__all__": {
+                "material_hash", "analysis_hash", "actions_hash", "quote_hashes",
+                "quote_context_hashes",
+            },
         },
     })
 
@@ -278,11 +282,36 @@ class EntriesMixin:
         goal: str = "",
         instructions: str = "",
         report_date: date | None = None,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
         with self.vault.entry_operations_locked():
+            topic_id = f"topic-{uuid.uuid4().hex[:12]}"
+            digest = None
+            if request_id is not None:
+                if not request_id.strip() or len(request_id) > 200:
+                    raise ValueError("创建专题的 request_id 须为 1 至 200 个字符")
+                topic_id = "topic-" + hashlib.sha256(request_id.encode()).hexdigest()[:32]
+                payload = json.dumps([
+                    title, entry_ids, goal, instructions,
+                    report_date.isoformat() if report_date else None,
+                ])
+                digest = hashlib.sha256(payload.encode()).hexdigest()
+                try:
+                    saved = self.database.get_topic(topic_id)
+                except KeyError:
+                    if any(item["topic_id"] == topic_id for item in self.list_trashed_topics()):
+                        raise ValueError("该请求创建的专题已移入废纸篓，请先恢复专题") from None
+                else:
+                    if saved.creation_digest != digest:
+                        raise ValueError("此 request_id 已用于不同的创建专题请求")
+                    # A retry must not replay an old selection over newer edits.
+                    return self.get_topic(topic_id)
             if report_date is not None:
                 self.daily_reports.validate_topic_selection(report_date, entry_ids)
-            return self._create_topic_locked(title, entry_ids, goal=goal, instructions=instructions)
+            return self._create_topic_locked(
+                title, entry_ids, goal=goal, instructions=instructions,
+                topic_id=topic_id, creation_digest=digest,
+            )
 
     def _create_topic_locked(
         self,
@@ -291,6 +320,8 @@ class EntriesMixin:
         *,
         goal: str,
         instructions: str,
+        topic_id: str,
+        creation_digest: str | None,
     ) -> dict[str, Any]:
         normalized_title = title.strip()
         if not normalized_title:
@@ -300,10 +331,10 @@ class EntriesMixin:
             raise ValueError("请至少选择一篇文章作为专题来源")
         entries = [self.database.get_entry(entry_id) for entry_id in unique_ids]
         revision, _ = self.topic_revision([(entry, True) for entry in entries])
-        topic_id = f"topic-{uuid.uuid4().hex[:12]}"
         with self._topic_source_publication_locked(topic_id) as conn:
             self.database.create_topic(
                 topic_id=topic_id,
+                creation_digest=creation_digest,
                 title=normalized_title[:200],
                 goal=goal.strip()[:4000],
                 instructions=instructions.strip()[:8000],
@@ -328,7 +359,7 @@ class EntriesMixin:
             topic, rows, revisions = self._topic_snapshot_locked(topic_id)
             artifacts = self.database.list_topic_artifacts(topic_id)
         result = {
-            "topic": topic.model_dump(mode="json"),
+            "topic": topic.model_dump(mode="json", exclude={"creation_digest"}),
             "artifacts": [_note_payload(artifact) for artifact in artifacts],
         }
         if include_changes:
@@ -427,6 +458,7 @@ class EntriesMixin:
         expected_revision: str | None = None,
         note_type: TopicNoteType = "review",
         open_questions: list[str] | None = None,
+        expected_review_id: str | None = None,
     ) -> dict[str, Any]:
         if not confirmed:
             raise ValueError("保存专题笔记前需要用户明确确认")
@@ -434,6 +466,8 @@ class EntriesMixin:
             raise ValueError("专题笔记不能为空")
         if note_type not in ("review", "memo"):
             raise ValueError("专题笔记类型须为 review 或 memo")
+        if note_type != "review" and expected_review_id is not None:
+            raise ValueError("只有正式复盘可以校验上次复盘编号")
         if open_questions is not None:
             if note_type != "review":
                 raise ValueError("只有正式复盘可以更新待查问题")
@@ -467,11 +501,13 @@ class EntriesMixin:
                     return _note_payload(saved)
             return self._save_topic_note_locked(
                 topic_id, content, title, note_id, expected_revision, note_type, open_questions,
+                expected_review_id,
             )
 
     def _save_topic_note_locked(
         self, topic_id: str, literal: str, title: str, note_id: str, expected_revision: str | None,
         note_type: TopicNoteType, open_questions: list[str] | None,
+        expected_review_id: str | None,
     ) -> dict[str, Any]:
         topic, rows, revisions = self._topic_snapshot_locked(topic_id)
         if expected_revision is not None and topic.source_revision != expected_revision:
@@ -479,11 +515,17 @@ class EntriesMixin:
         if note_type == "review":
             if not revisions:
                 raise ValueError("当前专题没有启用的来源")
+            previous = _select_review(self.database.list_topic_artifacts(topic_id))
+            latest_id = previous.id if previous else ""
+            questions = previous.open_questions if previous else []
+            if expected_review_id is not None and expected_review_id != latest_id:
+                raise ReviewConflictError(latest_id, questions)
             if open_questions is None:
-                previous = _select_review(self.database.list_topic_artifacts(topic_id))
-                open_questions = previous.open_questions if previous else []
+                open_questions = questions
             for item in revisions:
-                item.quote_hashes = quote_hashes(rows[item.entry_id][1])
+                item.quote_hashes, item.quote_context_hashes = quote_fingerprints(
+                    rows[item.entry_id][1]
+                )
         now = utc_now()
         artifact = TopicArtifact(
             id=note_id,

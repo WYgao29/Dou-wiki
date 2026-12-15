@@ -265,7 +265,7 @@ Web 左侧「工作 → 博主日报」显示订阅状态、下一次检查时�
 
 日报返回的 `topic_candidates` 列出当期已入库的作品，包含 `work_id`、`entry_id`、标题、作者、发布时间和原作链接。用 `work_id` 区分同名作品，加入专题时提交对应的 `entry_id`。待分析作品入库后才可选择。告诉用户有哪些候选，按用户选定的作品操作，不默认把整期加入专题。用户也可以在网页日报正文里勾选作品，再到顶部的「选入专题」确认。
 
-- 新建时使用 `create_topic(title, entry_ids, report_date="YYYY-MM-DD")`。
+- 新建时使用 `create_topic(title, entry_ids, report_date="YYYY-MM-DD", request_id=本次创建编号)`。首次提交前生成唯一编号。回执丢失时用原编号和原参数重试，返回已创建专题的当前状态。另建同名专题需换新编号。
 - 加入已有专题时使用 `set_topic_sources(topic_id, sources=[{"entry_id": "dy-…"}], report_date="YYYY-MM-DD")`。只传所选作品，日期取自该期回执。重复提交同一作品只保留一份，已停用的来源需要在专题内单独启用。日期或作品不匹配时整批拒绝，重新读取日报后核对。
 - 省略 `report_date` 时，`set_topic_sources` 继续按完整清单替换来源。不要用省略日期的调用追加日报作品。
 
@@ -321,19 +321,21 @@ Web 左侧「工作 → 博主日报」显示订阅状态、下一次检查时�
 | 用户意图 | `save_topic_note` 参数 | 对下次比较的影响 |
 | --- | --- | --- |
 | 记录想法、阅读顺序或普通笔记 | `note_type="memo"` | 保留上次复盘和待查问题 |
-| 保存本次正式复盘 | `note_type="review"`，附 `expected_revision` 和 `open_questions` | 以当前启用来源作为新起点，保留历史复盘 |
+| 保存本次正式复盘 | `note_type="review"`，附 `expected_revision`。改动待查问题时另传 `open_questions` 和 `expected_review_id` | 以当前启用来源作为新起点，保留历史复盘 |
 
 | 返回字段 | 使用方法 |
 | --- | --- |
 | `changes.status`、`baseline_id` | `compared` 表示可与该复盘比较。`no_baseline` 表示尚未保存正式复盘，`legacy` 表示旧笔记缺少内容记录。后两种情况说明原因，只整理当前证据。 |
 | `review_questions` | 所选复盘单独记录的待查问题。逐项列出能回答它的新引句，资料不足时保留问题。旧笔记可能仅在正文中写了问题，也要回看正文。 |
 | `added`、`modified`、`reanalyzed`、`excluded_count` | 分别是新进入范围的资料、原文或定位变化、仅分析变化和已退出范围的数量。刚加入专题的作品可能早已发布。 |
-| `new_evidence`、`repeated` | 先挑能改变判断的引句，再按问题合并相似观点。相同引句只核对一次。相同 AI 概括对应不同原话时，新引句仍列入 `new_evidence`，同时在 `repeated` 中提示概括相同。展开检查条件和例外。 |
+| `new_evidence`、`repeated` | 先挑能改变判断的引句，再按问题合并相似观点。短引句相同时，先检查前后文中的条件和否定词。相同 AI 概括对应不同原话时，新引句仍列入 `new_evidence`，同时在 `repeated` 中提示概括相同。 |
 | `conflicts`、`needs_review`、`questions` | 这些是当前仍待核实的分歧、过时或缺乏可定位引句的资料，以及来源分析中留下的问题。它们可以早于本次比较。 |
 
 只用 `search_topic` 补查当前启用来源。区分 `quote` 原话和 `statement` 概括，引用作品链接、转写时间范围或图片序号。标为 `window` 的时间只给近似范围。分歧先核实是否同一对象、条件和时期，列出两边的原话。单方缺失或比较条件不同时说明证据不足。没有相关证据时直接说明，不用全库补齐。
 
-把比较草稿先交给用户。用户要求保存正式复盘或已有授权时，传 `note_type="review"`、`expected_revision=topic.source_revision` 和本次 `request_id`。用 `open_questions` 传入完整的待查问题列表。省略时沿用最近一次正式复盘的问题，传 `[]` 表示全部解决。回看历史复盘时也要检查最近一次复盘还有哪些问题未解决。来源版本已变化时重新读取、核对并更新草稿。同一次保存回执丢失时复用原请求。
+把比较草稿先交给用户。用户要求保存正式复盘或已有授权时，传 `note_type="review"`、`expected_revision=topic.source_revision` 和本次 `request_id`。来源版本已变化时重新读取、核对并更新草稿。同一次保存回执丢失时复用原请求。
+
+没有改动待查问题时，省略 `open_questions` 和 `expected_review_id`，保存时自动沿用最新问题。改动时用 `open_questions` 传完整列表，全部解决时传 `[]`。`expected_review_id` 取编辑前未指定历史起点的 `get_topic(topic_id)` 返回的 `changes.baseline_id`，首次复盘传 `""`。即使对照更早的复盘，也要以最新问题为准。遇到复盘冲突时重新读取，核对双方改动后再保存。
 
 ### 共享采集任务
 

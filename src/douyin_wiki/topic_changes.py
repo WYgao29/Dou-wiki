@@ -88,8 +88,18 @@ def _compact(text):
     return "".join((text or "").split())
 
 
-def quote_hashes(data: dict) -> list[str]:
-    return sorted({_digest(_compact(a["quote"])) for a in _atoms(data) if locate_quote(data, a)})
+def _quote_key(point: dict) -> tuple[str, str]:
+    # Keep the old literal fingerprint. The same excerpt can have a different
+    # meaning when a condition or a negation sits just outside it.
+    quote = _compact(point["quote"])
+    context = point.get("source_context") or {}
+    around = [_compact(context.get(side, {}).get("text")) for side in ("before", "after")]
+    return _digest(quote), _digest([quote, *around])
+
+
+def quote_fingerprints(data: dict) -> tuple[list[str], list[str]]:
+    keys = {_quote_key(point) for atom in _atoms(data) if (point := locate_quote(data, atom))}
+    return sorted({key[0] for key in keys}), sorted({key[1] for key in keys})
 
 
 def _review_reason(atom, now):
@@ -117,7 +127,7 @@ def _conflicts(rows, verified):
             pair = frozenset((left, right))
             if pair in seen or left not in verified or right not in verified:
                 continue
-            if _compact(verified[left]["quote"]) == _compact(verified[right]["quote"]):
+            if _quote_key(verified[left]) == _quote_key(verified[right]):
                 continue
             seen.add(pair)
             yield {"left": verified[left], "right": verified[right], "reason": record["reason"]}
@@ -166,6 +176,7 @@ def compare_sources(
             result["questions"].append({**source, "question": question})
         previous = old.get(entry_id)
         known = set(previous.quote_hashes or []) if previous else set()
+        contexts = set(previous.quote_context_hashes or []) if previous else set()
         located = False
         for atom in _atoms(data):
             if not (location := locate_quote(data, atom)):
@@ -177,11 +188,16 @@ def compare_sources(
                 continue
             if atom.get("id"):
                 verified[entry_id, atom["id"]] = point
-            key = _digest(_compact(point["quote"]))
+            key = _quote_key(point)
             statement = _compact(point["statement"])
-            if entry_id in changed and key not in known:
+            if entry_id in changed and key[0] not in known:
                 pending.append((key, statement, point))
             else:
+                if entry_id in changed and key[1] not in contexts:
+                    reason = ("旧复盘未记录前后文，原文已更新"
+                              if previous.quote_context_hashes is None
+                              else "引句相同，前后文已变化")
+                    result["needs_review"].append({**point, "reason": reason})
                 quotes.setdefault(key, point)
                 if statement:
                     statements.setdefault(statement, point)
@@ -193,7 +209,7 @@ def compare_sources(
         if key not in quotes:
             result["new_evidence"].append(point)
         match = quotes.get(key) or statements.get(statement)
-        if match:
+        if match and (key in quotes or _compact(match["quote"]) != _compact(point["quote"])):
             result["repeated"].append({
                 "basis": "quote" if key in quotes else "statement",
                 "evidence": point, "matches": match,

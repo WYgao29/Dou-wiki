@@ -2559,6 +2559,29 @@ async def test_daily_topic_append_retry_survives_rebuild(daily, monkeypatch, fai
     assert [(s.entry_id, s.enabled) for s in service.database.get_topic(tid).sources] == expected
 
 
+async def test_daily_creation_retry_survives_edits_rebuild_and_trash(daily):
+    service, report, first, second, _ = await _daily_topic_candidates(daily)
+    day = date.fromisoformat(report["report_date"])
+    args = {"report_date": day, "request_id": "daily-create"}
+    tid = service.create_topic("选读", [first], **args)["topic"]["id"]
+    service.set_topic_sources(tid, [{"entry_id": second}], report_date=day)
+    service.save_topic_note(tid, "首次复盘", confirmed=True)
+    assert service.rebuild_database_from_vault(apply=True)["status"] == "rebuilt"
+    result = service.create_topic("选读", [first], **args)
+    assert result["topic"]["id"] == tid
+    assert [row["entry_id"] for row in result["topic"]["sources"]] == [first, second]
+    assert len(result["artifacts"]) == 1
+    with pytest.raises(ValueError, match="request_id"):
+        service.create_topic("选读", [second], **args)
+    service.trash_topic(tid, confirmed=True)
+    with pytest.raises(ValueError, match="废纸篓"):
+        service.create_topic("选读", [first], **args)
+    assert not service.database.list_topics()
+    [item] = service.list_trashed_topics()
+    service.restore_trashed_topic(item["trash_id"], confirmed=True)
+    assert service.create_topic("选读", [first], **args)["topic"]["id"] == tid
+
+
 async def test_daily_topic_creation_failure_does_not_leave_an_empty_topic(daily, monkeypatch):
     service, report, first, _, _ = await _daily_topic_candidates(daily)
     day = date.fromisoformat(report["report_date"])

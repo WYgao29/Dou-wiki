@@ -1733,7 +1733,7 @@ font-size: var(--fs-13); line-height: 20px;
 .report-topic-toolbar:has(input:not([type]):not([hidden])) .select-widget { max-width: 9rem; }
 .report-topic-toolbar p { flex-basis: 100%; }
 .report-topic-toolbar p:empty { display: none; }
-.report-topic-work { list-style: none; scroll-margin-top: 128px; }
+.report-topic-work { list-style: none; }
 .report-topic-check {
   display: inline-flex; align-items: center; justify-content: center;
   cursor: pointer; min-height: 1lh;
@@ -2044,6 +2044,10 @@ display: grid; gap: var(--space-3); margin-inline: 0;
 .topic-guide-actions .text-button { min-height: 32px; padding: 0; font-size: var(--fs-13); }
 .topic-source-list { border: 0; border-radius: 0; }
 .topic-changes { margin-block: var(--space-8); overflow-wrap: anywhere; }
+#topic-note-conflict { overflow-wrap: anywhere; padding-block: var(--space-2); }
+#topic-note-conflict ul {
+  max-height: 16vh; overflow: auto; margin-block: var(--space-2); padding-left: var(--space-5);
+}
 .topic-comparison-heading, .topic-comparison-picker {
   display: flex; align-items: center; gap: var(--space-3); margin-bottom: var(--space-3);
 }

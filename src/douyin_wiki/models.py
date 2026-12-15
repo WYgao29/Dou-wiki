@@ -778,6 +778,7 @@ class SourceRevision(BaseModel):
     analysis_hash: str | None = None
     actions_hash: str | None = None
     quote_hashes: list[str] | None = None
+    quote_context_hashes: list[str] | None = None
 
 
 class TopicSource(BaseModel):
@@ -821,6 +822,7 @@ class ResearchTopic(BaseModel):
     instructions: str = ""
     sources: list[TopicSource] = Field(default_factory=list)
     source_revision: str
+    creation_digest: str | None = None
     created_at: datetime
     updated_at: datetime
 

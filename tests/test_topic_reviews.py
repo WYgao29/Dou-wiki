@@ -1,6 +1,7 @@
 """Topic reviews advance comparisons, ordinary memos never do."""
 
 import pytest
+import yaml
 
 from douyin_wiki import mcp_server
 from douyin_wiki.webapp.app import create_app
@@ -74,6 +75,25 @@ def test_baseline_scope_and_request_identity(service):
     assert len(service.get_topic(tid)["artifacts"]) == 2
 
 
+def test_question_edit_checks_latest_review_and_allows_idempotent_retry(service):
+    entry, _ = _video(service, "source", "资料。")
+    tid = service.create_topic("复盘", [entry.id])["topic"]["id"]
+
+    def save(body, **args):
+        return service.save_topic_note(tid, body, confirmed=True, **args)
+
+    first = save("初始", open_questions=["旧问题"], expected_review_id="")
+    save("备忘", note_type="memo")
+    args = dict(open_questions=["新问题"], request_id="same", expected_review_id=first["id"])
+    second = save("另一端", **args)
+    for before in ("", first["id"]):
+        with pytest.raises(ValueError, match="复盘"):
+            save("过期修改", open_questions=[], expected_review_id=before)
+    assert save("沿用")["open_questions"] == ["新问题"]
+    assert save("另一端", **args) == second
+    assert len(service.get_topic(tid)["artifacts"]) == 4
+
+
 def test_existing_notes_keep_original_files_and_comparison_after_upgrade(service):
     entry, data = _video(service, "1234567890123456789", "已经核对。")
     service.vault.write_entry(entry, data)
@@ -83,17 +103,25 @@ def test_existing_notes_keep_original_files_and_comparison_after_upgrade(service
     path = root / "artifacts" / f"{legacy['id']}.md"
     # Reproduce the two pre-upgrade documents and schema 16 without the new columns.
     for doc in (path, root / ".data" / "topic.md"):
-        doc.write_bytes(b"".join(
-            line for line in doc.read_bytes().splitlines(keepends=True)
-            if not line.lstrip().startswith((b"note_type:", b"open_questions:"))
-        ))
+        _, header, body = doc.read_text().split("---\n", 2)
+        metadata = yaml.safe_load(header)
+        metadata.pop("creation_digest", None)
+        for note in metadata.get("artifacts", [metadata]):
+            note.pop("note_type")
+            note.pop("open_questions")
+            for source in note["source_revisions"]:
+                source.pop("quote_context_hashes")
+        doc.write_text(service.vault._frontmatter(metadata) + body)
     original = path.read_bytes()
     with service.database.connect() as conn:
+        conn.execute("ALTER TABLE research_topics DROP COLUMN creation_digest")
         conn.execute("ALTER TABLE topic_artifacts DROP COLUMN note_type")
         conn.execute("ALTER TABLE topic_artifacts DROP COLUMN open_questions_json")
     service.database.initialize()
     assert service.get_topic(tid)["changes"]["baseline_id"] == legacy["id"]
     service.rebuild_database_from_vault(apply=True)
+    revision, = service.database.get_topic_artifact(legacy["id"]).source_revisions
+    assert revision.quote_context_hashes is None and len(revision.quote_hashes) == 1
     assert service.save_topic_note(tid, "旧笔记", confirmed=True, request_id="old")["id"] == (
         legacy["id"]
     )
@@ -120,14 +148,20 @@ def test_memo_can_be_saved_without_enabling_a_source_or_changing_the_review(serv
 async def test_mcp_and_web_select_the_same_review(tmp_path, monkeypatch):
     config, service = _web_fixture(tmp_path)
     monkeypatch.setattr(mcp_server, "_SERVICE", service)
-    tid = service.create_topic("季度回顾", ["dy-123"])["topic"]["id"]
+    create = {"title": "季度回顾", "entry_ids": ["dy-123"], "request_id": "quarterly"}
+    result = await mcp_server.mcp.call_tool("create_topic", create)
+    tid = result.structured_content["topic"]["id"]
     root = f"/api/topics/{tid}"
     params = {"content": "核对来源", "confirmed": True, "note_type": "review"}
     review = await mcp_server.mcp.call_tool("save_topic_note", {
-        **params, "topic_id": tid, "open_questions": ["还缺哪些材料？"],
+        **params, "topic_id": tid, "open_questions": ["还缺哪些材料？"], "expected_review_id": "",
     })
     original = review.structured_content["id"]
     with local_client(create_app(config, service=service, start_watcher=False)) as client:
+        retry = client.post("/api/topics", json=create).json()
+        assert retry["topic"]["id"] == tid and retry["artifacts"][0]["id"] == original
+        assert "creation_digest" not in retry["topic"]
+        assert "quote_context_hashes" not in retry["artifacts"][0]["source_revisions"][0]
         memo = client.post(f"{root}/notes", json={**params, "note_type": "memo"})
         assert memo.status_code == 201 and memo.json()["note_type"] == "memo"
         assert client.get(root).json()["changes"]["baseline_id"] == original

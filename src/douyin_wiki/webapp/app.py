@@ -27,7 +27,13 @@ from ..config import (
     default_config_path,
     load_config,
 )
-from ..errors import DouyinWikiError, EntryNotFoundError, JobStateError, SourceConflictError
+from ..errors import (
+    DouyinWikiError,
+    EntryNotFoundError,
+    JobStateError,
+    ReviewConflictError,
+    SourceConflictError,
+)
 from ..localization import add_display_labels, label_entry_status
 from ..models import (
     InspirationDraft,
@@ -46,6 +52,7 @@ from .version import WEB_VERSION
 
 
 class CreateTopicRequest(BaseModel):
+    request_id: str | None = Field(default=None, min_length=1, max_length=200)
     title: str = Field(min_length=1, max_length=200)
     entry_ids: list[str] = Field(min_length=1, max_length=500)
     goal: str = Field(default="", max_length=4000)
@@ -69,6 +76,7 @@ class SaveTopicNoteRequest(BaseModel):
     confirmed: bool = False
     request_id: str | None = Field(default=None, max_length=200)
     expected_revision: str | None = None
+    expected_review_id: str | None = None
     note_type: TopicNoteType = "review"
     open_questions: list[str] | None = None
 
@@ -791,6 +799,7 @@ def create_app(
                 goal=payload.goal,
                 instructions=payload.instructions,
                 report_date=payload.report_date,
+                request_id=payload.request_id,
             )
         except (ValueError, EntryNotFoundError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -853,9 +862,15 @@ def create_app(
                 confirmed=payload.confirmed,
                 request_id=payload.request_id,
                 expected_revision=payload.expected_revision,
+                expected_review_id=payload.expected_review_id,
                 note_type=payload.note_type,
                 open_questions=payload.open_questions,
             )
+        except ReviewConflictError as exc:
+            return JSONResponse(status_code=409, content={
+                "detail": str(exc),
+                "latest_review": {"id": exc.review_id, "open_questions": exc.questions},
+            })
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:

@@ -97,6 +97,7 @@ Worker 定时清点，get_creator_daily_report 读取合并日报及 awaiting_an
 set_favorites_selection 保存选择，confirm_favorites_import 按已有授权确认；没有 Web 新建入口。
 专题研究使用 search_knowledge / get_entry 找资料、create_topic / set_topic_sources 保存范围；
 从日报加入专题时只提交用户选定的 topic_candidates，并带 report_date 追加，禁止默认全选。
+新建专题时生成唯一的 request_id，同一次创建重试时沿用原编号和参数。
 追踪变化先读 get_topic.changes，默认对照最近一次正式复盘。传 baseline_id 回看本专题的历史复盘。
 先逐项核对 review_questions 中的待查问题，保留未解决的问题。区分新增原文、分析调整和待核实内容，
 折叠重复观点。分歧须附双方原话和时间范围或图号，证据不足就说明。旧笔记不能替代当前启用来源。
@@ -104,7 +105,8 @@ get_topic 读取专题与笔记，search_topic 只检索当前启用来源。专
 明确回复“当前专题没有相关证据”，不得调用 search_knowledge 回退到全库。用户要求保存或已有授权
 覆盖保存专题笔记时调用 save_topic_note，不重复确认。每次明确传 note_type，普通笔记、备忘传 memo，
 只有用户要求保存正式复盘时传 review 并更新比较起点。复盘用 open_questions 记录仍待核实的问题，
-省略时沿用最近一次复盘的问题，传空列表清空。为每次保存生成一个 request_id，
+省略时沿用最近一次复盘的问题，传空列表清空。改动列表时用 expected_review_id 传入编辑前
+最新正式复盘的编号，尚无复盘时传空字符串。为每次保存生成一个 request_id，
 同一次保存重试时复用该标识。保存比较结果时用 expected_revision 传入核对过的 topic.source_revision。
 持续执行到完成（含提示）、失败、取消或确实需要用户补充信息。
 completed、completed_with_warnings、failed、cancelled 都是终态；回复对应结果并按事件确认规则处理后，
@@ -536,10 +538,12 @@ def create_topic(
     goal: str = "",
     instructions: str = "",
     report_date: date | None = None,
+    request_id: str | None = None,
 ) -> dict[str, Any]:
-    """从明确选定的文章创建专题。从日报选取时传 report_date 校验所属日期。"""
+    """从明确选定的文章创建专题。日报选取传 report_date，同一次创建重试复用 request_id。"""
     return _payload(_service().create_topic(
         title, entry_ids, goal=goal, instructions=instructions, report_date=report_date,
+        request_id=request_id,
     ))
 
 
@@ -586,14 +590,17 @@ def save_topic_note(
     expected_revision: str | None = None,
     note_type: TopicNoteType = "review",
     open_questions: list[str] | None = None,
+    expected_review_id: str | None = None,
 ) -> dict[str, Any]:
     """逐字保存。普通备忘传 note_type=memo，正式复盘传 review 更新比较起点并可列出 open_questions。
 
     传 confirmed=true，重试复用 request_id。比较后传 expected_revision 校验来源。
+    改动待查问题时用 expected_review_id 校验编辑前最新复盘的编号，首次复盘传空字符串。
     """
     return _payload(_service().save_topic_note(
         topic_id, content, title=title, confirmed=confirmed, request_id=request_id,
         expected_revision=expected_revision, note_type=note_type, open_questions=open_questions,
+        expected_review_id=expected_review_id,
     ))
 
 

@@ -12,10 +12,17 @@ from typing import Any, NamedTuple
 import numpy as np
 
 from .adapters.embeddings import EmbeddingService, cosine_similarity
-from .database import Database, lexical_tokens
+from .database import Database, identifier_tokens, lexical_tokens
 from .errors import EntryNotFoundError
 from .evidence import locate_quote
-from .models import AnalysisResult, EntryRecord, Evidence, OCRObservation, TranscriptSegment
+from .models import (
+    AnalysisResult,
+    EntryRecord,
+    Evidence,
+    OCRObservation,
+    TimestampQuality,
+    TranscriptSegment,
+)
 from .timing import audio_timing, coarse_label
 
 
@@ -425,6 +432,7 @@ def _evidence(
     transcript = saved.get("transcript_corrected") or saved.get("transcript_raw", [])
     quote = text if category == "original" else None
     locator = None
+    location = None
     context = None
     transcript_range = None
     if kind == "transcript":
@@ -510,9 +518,13 @@ def _evidence(
         if category == "analysis":
             lines.append("AI 归纳（需结合上下文核对） · " + text)
         text = "\n".join(lines)
-    timing = audio_timing(
-        transcript if provenance in {"audio", "audio+ocr"} else [], timestamp, quote
-    )
+    if location and location["match_kind"] == "transcript":
+        timestamp = location["timestamp_ms"]
+        timing = TimestampQuality.model_validate(location).model_dump()
+    else:
+        timing = audio_timing(
+            transcript if provenance in {"audio", "audio+ocr"} else [], timestamp, quote
+        )
     label = coarse_label(timing)
     return Evidence(
         entry_id=entry.id,
@@ -583,23 +595,37 @@ class KnowledgeSearch:
                 if not allowed_ids:
                     return []
             phrases = tuple(_phrases(cleaned))
+            identifiers = _query_identifiers(cleaned)
             fts_query = _fts_query(lexical_tokens(cleaned))
-            relaxed = _fts_query(dict.fromkeys(
-                part[i:i + 2] for part in phrases for i in range(len(part) - 1)
-            ), relaxed=True)
+            substring = cleaned
+            if identifiers:
+                relaxed = _fts_query(sorted(identifiers), relaxed=True)
+                # A lone word may occur only inside a longer name (MaxKBPro).
+                # For mixed queries the full-word subject is always required.
+                substring = "" if _CJK_PHRASE.search(cleaned) else next(iter(identifiers))
+            else:
+                relaxed = _fts_query(dict.fromkeys(
+                    part[i:i + 2] for part in phrases for i in range(len(part) - 1)
+                ), relaxed=True)
             lexical_rows = self.database.fts_search(
                 fts_query,
                 relaxed_query=relaxed if relaxed != fts_query else None,
-                raw_query=cleaned,
+                raw_query=substring,
                 include_stale=include_stale,
                 limit=max(limit * 5, 50),
                 entry_ids=allowed_ids,
                 conn=conn,
             )
             lexical = {}
+            # With no textual occurrence at all a lone English word can be a
+            # translation. A partial name cannot establish a semantic match.
+            named_entries = None
+            if identifiers and (lexical_rows or not substring):
+                lexical_rows = [r for r in lexical_rows if r["match_kind"] != "exact_substring"]
+                named_entries = {row["entry_id"] for row in lexical_rows}
             for match in lexical_rows:
                 if match["match_kind"] == "fts_relaxed":
-                    support = _phrase_support(match["text"], phrases)
+                    support = _phrase_support(match["text"], phrases, identifiers)
                     if not support:
                         continue
                     match["match_quality"] *= support
@@ -620,7 +646,10 @@ class KnowledgeSearch:
             for row, similarity in _batch_scores(batches, vector):
                 kind = row["kind"]
                 hit = lexical.get(row["id"])
-                weak = hit is None and not self._eligible(similarity, kind, allowed_ids is not None)
+                weak = hit is None and (
+                    (named_entries is not None and row["entry_id"] not in named_entries)
+                    or not self._eligible(similarity, kind, allowed_ids is not None)
+                )
                 if weak and (allowed_ids is None or scope_cosine_floor or similarity <= 0):
                     continue
                 # Type priority can order eligible hits, never admit an unrelated passage.
@@ -679,6 +708,13 @@ _CJK_PHRASE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]{2,}")
 _QUESTION = re.compile(r"请问|为什么|如何|怎么样?|怎样|什么是|是?什么|是?多少")
 
 
+def _query_identifiers(value: str) -> set[str]:
+    names = identifier_tokens(value)
+    if _CJK_PHRASE.search(value) or unicodedata.normalize("NFKC", value).casefold() in names:
+        return names
+    return set()
+
+
 def _phrases(value: str) -> Iterator[str]:
     # Keep question words in strict searches, but never count them as
     # corroboration for a partial hit, even in the middle or at the end.
@@ -688,8 +724,14 @@ def _phrases(value: str) -> Iterator[str]:
                 yield phrase
 
 
-def _phrase_support(text: str, phrases: tuple[str, ...]) -> float:
+def _phrase_support(text: str, phrases: tuple[str, ...], identifiers: set[str]) -> float:
     """Require a subject or independent word pairs, not an incidental suffix."""
+    if identifiers:
+        if identifier_tokens(text).isdisjoint(identifiers):
+            return 0.0
+        # A name is more specific than a generic verb such as 部署. Prefer
+        # passages that also discuss the requested action.
+        return 1.0 if any(part in text for part in phrases) else 0.85
     if not phrases:
         return 0.0
     text = unicodedata.normalize("NFKC", text)
@@ -729,7 +771,7 @@ def _fts_query(terms: Iterable[str], *, relaxed: bool = False) -> str:
 
 def _matches_summary_field(value: str, query: str, method: str) -> bool:
     if method == "fts_relaxed":
-        return bool(_phrase_support(value, tuple(_phrases(query))))
+        return bool(_phrase_support(value, tuple(_phrases(query)), _query_identifiers(query)))
     if method == "fts_strict":
         return set(lexical_tokens(value)).issuperset(lexical_tokens(query))
     return query.casefold() in value.casefold()

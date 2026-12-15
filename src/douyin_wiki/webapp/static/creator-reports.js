@@ -9,6 +9,8 @@
   const title = D.$("creator-reports-title");
   const subscriptionHint = "把要跟踪的博主主页链接和每天的检查时间发给 Agent。";
   let request = 0;
+  let creationSequence = 0;
+  let pendingCreation;
 
   function subscription(schedule) {
     const section = D.node("section", null, "operation-section");
@@ -135,6 +137,19 @@
     submit.type = "submit";
     const {items, other} = attachWorkChoices(body, report.topic_candidates, picked);
     const selected = () => items.filter(({check}) => check.checked);
+    form.addEventListener("focusin", ({target}) => {
+      if (toolbar.contains(target)) return;
+      // Let native tab scrolling finish before measuring the expandable sticky toolbar.
+      requestAnimationFrame(() => {
+        if (!target.matches(":focus-visible")) return;
+        const main = D.$("main-content");
+        const top = toolbar.getBoundingClientRect().bottom + 6;
+        const bottom = main.getBoundingClientRect().bottom - 6;
+        const rect = target.getBoundingClientRect();
+        if (rect.top < top) main.scrollTop -= top - rect.top;
+        else if (rect.bottom > bottom) main.scrollTop += rect.bottom - bottom;
+      });
+    });
     let busy = false;
     function update() {
       const existing = topics.find(topic => topic.id === choices.value)?.existing || {};
@@ -166,8 +181,17 @@
       const id = choices.value;
       const create = id === "new";
       const ids = selected().map(item => item.check.value);
-      const payload = create ? {title: name.value.trim(), entry_ids: ids}
-        : {sources: ids.map(entry_id => ({entry_id}))};
+      const payload = {report_date: report.report_date};
+      if (create) {
+        Object.assign(payload, {title: name.value.trim(), entry_ids: ids});
+        const body = JSON.stringify(payload);
+        if (pendingCreation?.body !== body) {
+          pendingCreation = {body, id: `${D.clientId}-topic-${++creationSequence}`};
+        }
+        payload.request_id = pendingCreation.id;
+      } else {
+        payload.sources = ids.map(entry_id => ({entry_id}));
+      }
       const current = request;
       busy = true;
       refresh.disabled = true;
@@ -177,8 +201,9 @@
         const url = create ? "/api/topics" : `/api/topics/${encodeURIComponent(id)}/sources`;
         const result = await D.api(url, {
           method: create ? "POST" : "PUT",
-          body: JSON.stringify({...payload, report_date: report.report_date}),
+          body: JSON.stringify(payload),
         });
+        if (create && pendingCreation?.id === payload.request_id) pendingCreation = null;
         if (current === request && form.isConnected) D.navigate("/topics/" + encodeURIComponent(result.topic.id));
       } catch (error) {
         busy = false;

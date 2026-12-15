@@ -1690,53 +1690,87 @@ function openTopicNote({topic, artifacts}, noteType) {
   const title = $("#topic-note-title");
   const content = $("#topic-note-content");
   const questions = $("#topic-note-questions");
+  const conflict = $("#topic-note-conflict");
+  const submit = $("#save-topic-note");
   const key = `${topic.id}:${noteType}`;
   const retry = state.topicNoteRetries.get(key);
   const latest = artifacts.find(item => item.note_type === "review");
+  let reviewId = retry?.reviewId ?? latest?.id ?? "";
+  let originalQuestions = retry?.originalQuestions ?? (latest?.open_questions || []).join("\n");
+  let pendingReview = retry?.pendingReview;
   const kind = review ? "正式复盘" : "普通备忘";
   form.reset();
+  conflict.hidden = true;
+  submit.disabled = false;
   error.classList.add("hidden");
   $("#topic-note-heading").textContent = kind;
   $("#topic-note-help").textContent = review
     ? "保存后，将以当前启用的来源作为下次比较的起点。历史复盘仍可查看。"
     : "记录想法或阅读顺序，不会改变复盘起点和待查问题。";
-  $("#topic-note-questions-help").textContent = latest?.open_questions.length
+  $("#topic-note-questions-help").textContent = retry
+    ? "已恢复上次未保存的草稿。每行一个问题。"
+    : latest?.open_questions.length
     ? "已带入最近一次复盘的待查问题。每行一个，删去已解决的问题。"
     : "每行写一个问题，下次复盘时可以继续核对。";
   title.placeholder = kind;
   $("#topic-note-pending").classList.toggle("hidden", !review);
-  questions.value = review ? (latest?.open_questions || []).join("\n") : "";
+  questions.value = review ? originalQuestions : "";
   if (retry) {
     title.value = retry.title;
     content.value = retry.content;
     questions.value = retry.questions;
     state.topicNoteRetries.delete(key);
   }
-  $("#save-topic-note").textContent = review ? "保存本次复盘" : "保存普通备忘";
-  for (const button of form.querySelectorAll('button[type="button"]')) {
+  submit.textContent = review ? "保存本次复盘" : "保存普通备忘";
+  for (const button of form.querySelectorAll('header button, .dialog-actions button[type="button"]')) {
     button.onclick = () => dialog.close();
+  }
+  function showConflict(current) {
+    pendingReview = current;
+    conflict.hidden = false;
+    submit.disabled = true;
+    const list = current.open_questions.length ? current.open_questions : ["没有待查问题"];
+    conflict.querySelector("ul").replaceChildren(...list.map(text => window.Douku.node("li", text)));
+    function resolve(useLatest) {
+      reviewId = current.id;
+      originalQuestions = current.open_questions.join("\n");
+      pendingReview = null;
+      if (useLatest) questions.value = originalQuestions;
+      conflict.hidden = true;
+      error.classList.add("hidden");
+      submit.disabled = false;
+      questions.focus();
+    }
+    $("#topic-note-use-latest").onclick = () => resolve(true);
+    $("#topic-note-keep-edits").onclick = () => resolve(false);
   }
   let busy = false;
   let previousBody = retry?.body, requestId = retry?.requestId;
-  let failed = false;
+  let failed = Boolean(retry);
+  if (pendingReview) {
+    showConflict(pendingReview);
+    error.textContent = "另一份复盘已保存，请核对最新待查问题。";
+    error.classList.remove("hidden");
+  }
   dialog.onclose = () => {
     // A failed save may require leaving the dialog to check the current sources.
     // Keep the draft in this page only, including edits made after the error.
     if (failed) state.topicNoteRetries.set(key, {
       title: title.value, content: content.value, questions: questions.value,
-      body: previousBody, requestId,
+      body: previousBody, requestId, reviewId, originalQuestions, pendingReview,
     });
   };
   dialog.oncancel = event => { if (busy) event.preventDefault(); };
   form.onsubmit = async event => {
     event.preventDefault();
-    if (busy) return;
+    if (busy || !conflict.hidden) return;
     const payload = {
       note_type: noteType, title: title.value.trim() || kind,
       content: content.value, confirmed: true,
     };
-    if (review) {
+    if (review && questions.value !== originalQuestions) {
       payload.open_questions = questions.value.split("\n").map(line => line.trim()).filter(Boolean);
+      payload.expected_review_id = reviewId;
     }
     // A lost reply must not create a duplicate. Editing the draft starts a new request.
     const body = JSON.stringify(payload);
@@ -1762,13 +1796,16 @@ function openTopicNote({topic, artifacts}, noteType) {
       failed = true;
       error.textContent = failure.message;
       error.classList.remove("hidden");
-      if (review && failure.status === 400 && state.currentTopic === topic.id) {
+      if (review && failure.status === 409 && failure.latestReview) {
+        showConflict(failure.latestReview);
+      } else if (review && failure.status === 400 && state.currentTopic === topic.id) {
         error.textContent += "。关闭后可在本页重新打开复盘草稿。";
         openTopic(topic.id, false);
       }
     } finally {
       busy = false;
       for (const field of form.elements) field.disabled = false;
+      submit.disabled = !conflict.hidden;
     }
   };
   dialog.showModal();

@@ -1,6 +1,6 @@
 """Server-owned precision annotations for audio evidence."""
 
-from .evidence import transcript_match_rank, transcript_matches
+from .evidence import locate_quote, transcript_match_rank, transcript_matches, transcript_timing
 from .models import TimestampQuality
 
 
@@ -15,6 +15,16 @@ def audio_timing(transcript, timestamp_ms, quote=None) -> dict:
         return default
     selected = []
     if quote:
+        # A punctuation-insensitive match in a neighbouring segment must not
+        # override the literal occurrence used for publishing the quotation.
+        if timestamp_ms is not None:
+            location = locate_quote(
+                {"transcript_corrected": rows}, {"quote": quote, "timestamp_ms": timestamp_ms}
+            )
+            if location:
+                if location["timestamp_precision"] == "window":
+                    return TimestampQuality.model_validate(location).model_dump()
+                return {**default, "timestamp_precision": location["timestamp_precision"]}
         texts = [row.get("text", "") for row in rows]
         best = None
         for first, last, _ in transcript_matches(texts, quote):
@@ -34,19 +44,7 @@ def audio_timing(transcript, timestamp_ms, quote=None) -> dict:
             selected.extend(rows[first : last + 1])
     if not selected and timestamp_ms is not None:
         selected = [row for row in rows if row["start_ms"] <= timestamp_ms <= row["end_ms"]]
-    coarse = [row for row in selected if row.get("timestamp_precision") == "window"]
-    if coarse:
-        return {
-            "timestamp_precision": "window",
-            "timestamp_start_ms": min(row["start_ms"] for row in selected),
-            "timestamp_end_ms": max(row["end_ms"] for row in selected),
-            "alignment_reason": ",".join(
-                sorted({row.get("alignment_reason") or "alignment_failed" for row in coarse})
-            ),
-        }
-    if selected and all(row.get("timestamp_precision") == "aligned" for row in selected):
-        return {**default, "timestamp_precision": "aligned"}
-    return default
+    return {**default, **transcript_timing(selected)}
 
 
 def apply_timing(item, info):

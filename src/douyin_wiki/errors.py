@@ -11,6 +11,15 @@ class DouyinWikiError(Exception):
         self.details = details or {}
 
 
+class ReviewConflictError(ValueError):
+    """The draft edits a question list based on an older review."""
+
+    def __init__(self, review_id: str, questions: list[str]) -> None:
+        super().__init__("另一份复盘已保存，请核对最新待查问题。")
+        self.review_id = review_id
+        self.questions = questions
+
+
 class InvalidShareTextError(DouyinWikiError):
     code = "invalid_share_text"
 

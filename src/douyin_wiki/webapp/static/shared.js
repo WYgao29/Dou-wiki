@@ -42,6 +42,7 @@
         : body.detail;
       const error = new Error(detail || "请求失败");
       error.status = response.status;
+      if (body.latest_review) error.latestReview = body.latest_review;
       throw error;
     }
     return body;

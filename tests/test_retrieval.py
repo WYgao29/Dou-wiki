@@ -109,6 +109,79 @@ def test_semantic_ocr_noise_stays_browsable_but_cannot_answer_by_itself(service,
     assert paraphrase.match_method == "semantic"
 
 
+def test_mixed_queries_retain_product_names_despite_generic_chinese_matches(service):
+    product, data = _video(service, "target", "运行MaxKB时使用 Docker，再启动容器。")
+    service.indexer.index_entry(product, data)
+    noise, data = _video(service, "noise", "前端部署到静态网站，绑定域名。ABCMaxKB 如何部署？")
+    data["ocr"] = [{"text": f"MaxKBPro 部署设置 {i}", "timestamp_ms": i} for i in range(65)]
+    service.database.upsert_entry(noise, data)
+    service.indexer.index_entry(noise, data)
+    tid = service.create_topic("部署工具", [product.id, noise.id])["topic"]["id"]
+    for query in (
+        "MaxKB", "ＭａｘＫＢ", "MaxKB 如何部署", "maxkb怎么部署", "如何部署 MaxKB",
+        "ＭａｘＫＢ 如何启动容器", "什么是MaxKB",
+    ):
+        for hits in (service.search_knowledge(query), service.search_topic(tid, query)):
+            assert {hit.entry_id for hit in hits} == {product.id}, query
+    assert not service.search_knowledge("FictitiousZX 如何部署")
+    service.set_topic_sources(tid, [{"entry_id": noise.id}])
+    assert not service.search_topic(tid, "MaxKB 如何部署")
+    assert not service.search_topic(tid, "MaxKB")
+
+
+def test_identifier_after_another_name_in_continuous_chinese_text(service):
+    entry, data = _video(service, "joined", "用Docker运行MaxKB时请预留内存。")
+    service.indexer.index_entry(entry, data)
+    for query in ("MaxKB", "MaxKB 怎么部署"):
+        assert {hit.entry_id for hit in service.search_knowledge(query)} == {entry.id}
+
+
+def test_mixed_text_upgrade_only_rebuilds_lexical_index_once(service):
+    entry, data = _video(service, "legacy", "用Docker运行MaxKB时请预留内存。")
+    service.indexer.index_entry(entry, data)
+    service.indexer.record_embedding_signature()
+    db = service.database
+
+    def stored_values(conn):
+        return [tuple(row) for row in conn.execute(
+            "SELECT c.id, c.text, v.embedding FROM chunks c "
+            "JOIN chunk_vectors v ON c.id=v.chunk_id ORDER BY c.id"
+        )]
+
+    with db.connect() as conn:
+        conn.execute("DELETE FROM index_metadata WHERE key='lexical_version'")
+        conn.execute("UPDATE chunks_fts SET text='用 docker运行maxkb时请预留内存'")
+        original = stored_values(conn)
+    assert original and not db.fts_search('"maxkb"', raw_query="")
+    with patch.object(db, "_rebuild_fts_conn", wraps=db._rebuild_fts_conn) as rebuild:
+        db.initialize()
+        db.initialize()
+        rebuild.assert_called_once()
+    assert db.fts_search('"maxkb"', raw_query="")
+    assert service.search_knowledge("MaxKB 如何部署")[0].entry_id == entry.id
+    with db.connect() as conn:
+        assert stored_values(conn) == original
+
+
+def test_semantic_match_without_named_product_is_only_browsable(service, monkeypatch):
+    entry, _ = _video(service, "other", "其他产品")
+    service.embeddings.provider_name = "sentence-transformers:BAAI/bge-small-zh-v1.5"
+    monkeypatch.setattr(service.embeddings, "embed", lambda texts: [[1.0, 0.0]])
+    service.database.replace_chunks(entry.id, [
+        {"kind": "ocr", "text": "MaxKBPro 部署设置", "embedding": [1.0, 0.0]},
+    ])
+    service.indexer.record_embedding_signature()
+    query = "MaxKB 如何部署"
+    assert not service.search_knowledge(query)
+    [hit] = service.search_knowledge(query, entry_ids=[entry.id], scope_cosine_floor=False)
+    assert hit.match_method == "semantic_weak"
+    assert not service.search_knowledge("MaxKB", entry_ids=[entry.id])
+    assert not service.search_knowledge("ＭａｘＫＢ")
+    # A lone English word may be a translation with no literal match.
+    [translated] = service.search_knowledge("deploy")
+    assert translated.entry_id == entry.id and translated.match_method == "semantic"
+
+
 def test_short_general_term_does_not_fill_search_window(service):
     entry, data = _video(service, "reference", "建设知识库前先核对脏数据。")
     service.indexer.index_entry(entry, data)
@@ -123,6 +196,40 @@ def test_short_general_term_does_not_fill_search_window(service):
         assert service.search_topic(tid, query, limit=1)[0].entry_id == entry.id
     assert not service.search_knowledge("AI 海水淡化设备报价")
     assert service.search_knowledge("AI")[0].entry_id == noise.id
+
+
+@pytest.mark.parametrize("precision", ["aligned", "window"])
+def test_verified_quote_uses_literal_occurrence_for_context_and_timing(service, precision):
+    from douyin_wiki.models import AnalysisResult
+
+    entry, data = _video(service, "literal", "可以直接发布。")
+    data["transcript_corrected"] = [
+        {"id": 0, "start_ms": 0, "end_ms": 5000, "text": "不可以，直接发布。",
+         "timestamp_precision": "window", "alignment_reason": "first"},
+        {"id": 1, "start_ms": 5000, "end_ms": 10000, "text": "复核后可以直接发布。",
+         "timestamp_precision": precision, "alignment_reason": "second"},
+    ]
+    data["analysis"]["knowledge_atoms"][0].update(timestamp_ms=4900, statement="审核发布条件")
+    analysis = AnalysisResult.model_validate(data["analysis"])
+    service.validate_analysis_evidence(analysis, data)
+    atom = analysis.knowledge_atoms[0]
+    assert atom.timestamp_precision == precision
+    if precision == "window":
+        assert (atom.timestamp_start_ms, atom.timestamp_end_ms) == (5000, 10000)
+    service.database.upsert_entry(entry, data)
+    service.indexer.index_entry(entry, data)
+    tid = service.create_topic("审核", [entry.id])["topic"]["id"]
+    for hits in (
+        service.search_knowledge("审核发布条件"), service.search_topic(tid, "审核发布条件"),
+    ):
+        hit = next(h for h in hits if h.match_kind == "knowledge_atom")
+        assert hit.source_context["before"]["text"] == "复核后"
+        assert hit.timestamp_ms == 5000
+        assert hit.timestamp_precision == precision
+        assert hit.transcript_range_ms == (5000, 10000)
+        assert (hit.timestamp_start_ms, hit.timestamp_end_ms) == hit.transcript_range_ms
+        if precision == "window":
+            assert hit.alignment_reason == "second"
 
 
 async def test_cut_sentence_keeps_quote_and_separate_context_across_readers(

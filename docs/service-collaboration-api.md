@@ -89,9 +89,13 @@ Gateway 协议1和2的任务查询均保留结果中的 `shared_capture_job_id` 
 
 `save_topic_note` 与 `POST /api/topics/{topic_id}/notes` 接受 `note_type` 和 `open_questions`。普通备忘传 `memo`，不推进比较起点。正式复盘传 `review`，需要至少一篇启用来源，省略问题列表时沿用最近一次复盘的待查问题，传 `[]` 清空。未传类型的旧调用沿用原有的正式复盘行为。新调用应明确传入类型。
 
+修改待查问题时，`expected_review_id` 传编辑前最近一次正式复盘的编号，尚无复盘时传 `""`。省略时保留旧调用行为。Service 在操作锁内依次判断请求是否已保存、来源版本是否变化、最新复盘是否匹配。复盘编号不符时抛出 `ReviewConflictError`，Web 返回 409，附 `latest_review.id` 和 `latest_review.open_questions`，不写入笔记。
+
 `get_topic(topic_id, baseline_id=...)` 与 `GET /api/topics/{topic_id}?baseline_id=...` 只在当前专题的正式复盘中选择。省略时按保存时间选择最近一次。指定备忘、其他专题的笔记或不存在的编号时，Service 抛出 `ValueError`，Web 返回 400。选择只影响本次读取，不会写入专题版本。保存备忘或复盘都不改变 `topic.source_revision`。
 
 `create_topic`、`set_topic_sources` 的可选 `report_date` 在条目操作锁内核对当期已入库作品。指定日期后，后者读取最新专题，只追加未加入的选项，保留原有顺序和启用状态。省略日期保持完整替换。`get_topic` 在原字段之外返回 [`changes`](gateway-agents.md#追踪专题变化)。`save_topic_note` 可传 `expected_revision`，先核对 `request_id` 是否已保存，再校验当前启用来源版本，避免把旧草稿标记成基于新资料的笔记。
+
+`create_topic` 与 `POST /api/topics` 可传唯一的 `request_id`（1 至 200 个字符）。同一编号和创建参数再次提交时返回当前专题，保留后续修改。同一编号换用其他参数会被拒绝。若专题在废纸篓中，先恢复再重试。省略编号时每次新建。
 
 ## 专题废纸篓
 

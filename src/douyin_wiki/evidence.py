@@ -124,6 +124,22 @@ def transcript_match_rank(row: dict, time: int) -> tuple[int, int]:
     return distance, abs(time - start)
 
 
+def transcript_timing(selected: list[dict]) -> dict:
+    """Describe only the segments that contributed to this occurrence."""
+    coarse = [row for row in selected if row.get("timestamp_precision") == "window"]
+    if coarse:
+        return {
+            "timestamp_precision": "window",
+            "timestamp_start_ms": min(row["start_ms"] for row in selected),
+            "timestamp_end_ms": max(row["end_ms"] for row in selected),
+            "alignment_reason": ",".join(
+                sorted({row.get("alignment_reason") or "alignment_failed" for row in coarse})
+            ),
+        }
+    aligned = selected and all(row.get("timestamp_precision") == "aligned" for row in selected)
+    return {"timestamp_precision": "aligned" if aligned else "unknown"}
+
+
 def _audio_location(rows: list[dict], time: int, quote: str) -> dict | None:
     # Limit the literal search to possible starting segments plus enough text to
     # complete a cross-segment quote. Include adjacent text for numeric boundaries.
@@ -162,14 +178,11 @@ def _audio_location(rows: list[dict], time: int, quote: str) -> dict | None:
         return None
     _, first, last, left, right, excerpt = best
     start = rows[first]["start_ms"]
-    precision = rows[first].get("timestamp_precision")
-    if any(r.get("timestamp_precision") == "window" for r in rows[first:last + 1]):
-        precision = "window"
     context = _context(rows, first, last, left, right)
     return {
         "quote": excerpt, "match_kind": "transcript", "timestamp_ms": start,
         "timestamp_start_ms": start, "timestamp_end_ms": rows[last]["end_ms"],
-        "timestamp_precision": precision,
+        **transcript_timing(rows[first:last + 1]),
         **({"source_context": context} if context else {}),
     }
 

@@ -1759,6 +1759,60 @@ async def test_daily_report_select_and_follow_topic_quote_to_original(ui, width)
     await expect(page.locator(".article-transcript .transcript-text")).to_be_visible()
 
 
+@pytest.mark.parametrize("width, height, expanded", [(960, 900, False), (1440, 650, True)])
+async def test_daily_report_keyboard_focus_stays_clear_of_toolbar(ui, width, height, expanded):
+    page, service, _client, _calls = ui
+    _report_for_topic_selection(service)
+    for entry_id in ("dy-123", "dy-1000", "dy-1001"):
+        entry = service.database.get_entry(entry_id)
+        data = service.database.get_entry_data(entry_id)
+        data["analysis"].update(
+            one_liner="这个演示比较了不同的处理方式。" * 6,
+            takeaways=["先确认来源，再核对结论。" * 5, "最后记录每次判断的依据。" * 6],
+        )
+        service.database.upsert_entry(entry, data)
+    await page.set_viewport_size({"width": width, "height": height})
+    await page.goto("http://testserver/reports/creators")
+    body = page.locator(".creator-report-body")
+    await expect(body.get_by_role("checkbox")).to_have_count(3)
+    await page.evaluate("document.fonts.ready")
+    if expanded:
+        await body.get_by_role("checkbox").first.check()
+        await page.locator(".report-topic-toolbar summary").click()
+    await page.locator("#main-content").evaluate("el => el.scrollTop = el.scrollHeight")
+    await page.get_by_role("button", name="复制日报路径").focus()
+    controls = await body.locator("a[href], input[type=checkbox]").all()
+
+    async def verify_visible(control):
+        await page.evaluate(
+            "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))"
+        )
+        assert await control.evaluate("""el => {
+            const box = el.getBoundingClientRect();
+            const bar = document.querySelector('.report-topic-toolbar').getBoundingClientRect();
+            const hit = document.elementFromPoint(box.x + box.width/2, box.y + box.height/2);
+            return el === document.activeElement && el.contains(hit)
+                && box.top >= bar.bottom && box.bottom <= innerHeight;
+        }""")
+
+    for control in reversed(controls):
+        await page.keyboard.press("Shift+Tab")
+        await verify_visible(control)
+    for control in controls[1:]:
+        await page.keyboard.press("Tab")
+        await verify_visible(control)
+    assert await page.locator(".report-topic-toolbar details").evaluate("el => el.open") == expanded
+    last = body.get_by_role("checkbox").last
+    for _ in controls:
+        await page.keyboard.press("Shift+Tab")
+        if await last.evaluate("el => el === document.activeElement"):
+            break
+    await verify_visible(last)
+    await page.keyboard.press("Space")
+    await expect(last).to_be_checked()
+    await verify_visible(last)
+
+
 async def test_daily_report_inline_selection_keeps_only_eligible_works(ui):
     page, service, _client, calls = ui
     _report_for_topic_selection(service)
@@ -1838,6 +1892,42 @@ async def test_daily_report_refresh_rechecks_selection_and_changing_date_clears_
     await expect(second).not_to_be_checked()
     await expect(choice).to_contain_text("选择专题")
     await expect(toolbar.get_by_role("button")).to_be_disabled()
+
+
+async def test_daily_report_create_retry_after_lost_response_returns_same_topic(ui):
+    page, service, client, _ = ui
+    _report_for_topic_selection(service)
+    await page.goto("http://testserver/reports/creators")
+    form = page.locator(".report-topic-picker")
+    await form.locator('input[value="dy-123"]').check()
+    await form.get_by_label("专题名称").fill("复测重试")
+
+    async def lose_response(route):
+        response = await asyncio.to_thread(
+            client.post, "/api/topics", json=route.request.post_data_json,
+        )
+        assert response.status_code == 201
+        await route.fulfill(status=503, json={"detail": "回执丢失"})
+
+    await page.route("**/api/topics", lose_response, times=1)
+    submit = form.get_by_role("button", name="新建并加入")
+    await submit.click()
+    await expect(form).to_contain_text("回执丢失")
+    topic, = service.database.list_topics()
+    await page.get_by_role("button", name="刷新", exact=True).click()
+    await expect(form).not_to_contain_text("回执丢失")
+    await submit.click()
+    await expect(page.locator(".topic-changes")).to_be_visible()
+    assert [item.id for item in service.database.list_topics()] == [topic.id]
+    await expect(page).to_have_url(f"http://testserver/topics/{topic.id}")
+    await page.goto("http://testserver/reports/creators")
+    await form.get_by_role("combobox").click()
+    await page.get_by_role("option", name="新建专题").click()
+    await form.locator('input[value="dy-123"]').check()
+    await form.get_by_label("专题名称").fill("复测重试")
+    await submit.click()
+    await expect(page.locator(".topic-changes")).to_be_visible()
+    assert len(service.database.list_topics()) == 2
 
 
 async def test_daily_report_missing_and_ambiguous_links_get_one_separate_choice_each(ui):
@@ -1960,6 +2050,69 @@ async def test_topic_review_picker_and_memo_save(ui, width):
     await page.get_by_role("option", name="最近一次复盘").click()
     await expect(page).to_have_url(url)
     await expect(changes).to_contain_text("新增 0 篇")
+
+
+async def test_topic_review_untouched_questions_follow_latest_but_edits_need_review(ui):
+    page, service, _, _ = ui
+    tid = service.create_topic("协作", ["dy-123"])["topic"]["id"]
+    save = service.save_topic_note
+    save(tid, "第一次", confirmed=True, open_questions=["原问题"])
+    await page.goto(f"http://testserver/topics/{tid}")
+    write = page.get_by_role("button", name="写复盘")
+    dialog = page.locator("#topic-note-dialog")
+    submit = dialog.get_by_role("button", name="保存本次复盘")
+    questions = dialog.get_by_label("待查问题")
+    await write.click()
+    await dialog.get_by_label("正文").fill("未改问题")
+    save(tid, "另一端", confirmed=True, open_questions=["新问题"])
+    await submit.click()
+    await expect(dialog).not_to_be_visible()
+    assert service.get_topic(tid)["changes"]["review_questions"] == ["新问题"]
+    await expect(page.locator(".topic-review-questions")).to_contain_text("新问题")
+    await write.click()
+    await dialog.get_by_label("正文").fill("手动清空")
+    await questions.fill("")
+    save(tid, "另一端再次编辑", confirmed=True, open_questions=["补充问题"])
+    await submit.click()
+    await expect(dialog.get_by_role("alert")).to_contain_text("复盘")
+    await expect(dialog).to_contain_text("补充问题")
+    assert service.get_topic(tid)["changes"]["review_questions"] == ["补充问题"]
+    await expect(questions).to_have_value("")
+    await expect(submit).to_be_disabled()
+    await dialog.get_by_role("button", name="带入最新问题").click()
+    await expect(questions).to_have_value("补充问题")
+    await expect(dialog.get_by_label("正文")).to_have_value("手动清空")
+    await questions.fill("")
+    await submit.click()
+    await expect(dialog).not_to_be_visible()
+    assert service.get_topic(tid)["changes"]["review_questions"] == []
+
+
+async def test_first_review_conflict_keeps_draft_until_reconciled(ui):
+    page, service, _, _ = ui
+    tid = service.create_topic("首次复盘", ["dy-123"])["topic"]["id"]
+    await page.set_viewport_size({"width": 960, "height": 650})
+    await page.goto(f"http://testserver/topics/{tid}")
+    write = page.get_by_role("button", name="写复盘")
+    dialog = page.locator("#topic-note-dialog")
+    submit = dialog.get_by_role("button", name="保存本次复盘")
+    await write.click()
+    await dialog.get_by_label("正文").fill("我的复盘")
+    await dialog.get_by_label("待查问题").fill("本地问题")
+    service.save_topic_note(tid, "另一次复盘", confirmed=True, open_questions=["共享问题"])
+    await submit.click()
+    await expect(dialog).to_contain_text("共享问题")
+    await page.keyboard.press("Escape")
+    await expect(dialog).not_to_be_visible()
+    await write.click()
+    await expect(dialog.get_by_label("待查问题")).to_have_value("本地问题")
+    await expect(submit).to_be_disabled()
+    await dialog.get_by_role("button", name="保留我的列表").click()
+    await submit.click()
+    await expect(dialog).not_to_be_visible()
+    result = service.get_topic(tid)
+    assert result["changes"]["review_questions"] == ["本地问题"]
+    assert len(result["artifacts"]) == 2
 
 
 async def test_topic_note_retries_lost_response_without_duplicate(ui):

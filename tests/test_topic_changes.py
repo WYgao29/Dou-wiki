@@ -146,6 +146,39 @@ def test_comparison_skips_inference_bad_locators_and_expired_evidence(service):
     assert not value["repeated"] and not value["conflicts"]
 
 
+def test_context_changes_survive_deduplication_and_review(service):
+    quote = "可以直接发布。"
+    first, _ = _video(service, "first", quote)
+    other, data = _video(service, "other", quote)
+    data["transcript_corrected"][0]["text"] = "不" + quote
+    data["analysis"]["contradictions"] = [{
+        "claim_id": "atom-other", "conflicts_with_entry_id": first.id,
+        "conflicts_with_claim_id": "atom-first", "reason": "发布条件不同",
+    }]
+    service.database.upsert_entry(other, data)
+    tid = service.create_topic("核对发布条件", [first.id])["topic"]["id"]
+    service.save_topic_note(tid, "首轮", confirmed=True)
+    changes = _sources(service, tid, first, other)["changes"]
+    [point] = changes["new_evidence"]
+    assert point["source_context"]["before"]["text"] == "不"
+    assert not changes["repeated"]
+    [conflict] = changes["conflicts"]
+    assert conflict["left"] == point
+    assert "source_context" not in conflict["right"]
+    service.save_topic_note(tid, "核实后", confirmed=True)
+    assert not service.get_topic(tid)["changes"]["needs_review"]
+    data["analysis"]["contradictions"] = []
+    data["transcript_corrected"][0]["text"] = "现在" + quote
+    service.database.upsert_entry(other, data)
+    changes = service.get_topic(tid)["changes"]
+    [check] = changes["needs_review"]
+    assert check["source_context"]["before"]["text"] == "现在"
+    assert "前后文" in check["reason"]
+    assert not changes["conflicts"] and not changes["new_evidence"]
+    service.save_topic_note(tid, "完成复核", confirmed=True)
+    assert not service.get_topic(tid)["changes"]["needs_review"]
+
+
 def test_legacy_note_is_not_a_known_baseline(service):
     first, _ = _video(service, "first", "第一条")
     second, _ = _video(service, "second", "第二条")

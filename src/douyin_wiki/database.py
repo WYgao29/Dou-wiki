@@ -112,6 +112,7 @@ CREATE INDEX IF NOT EXISTS idx_entries_favorite ON entries(favorite, updated_at 
 
 CREATE TABLE IF NOT EXISTS research_topics (
     id TEXT PRIMARY KEY,
+    creation_digest TEXT,
     title TEXT NOT NULL,
     goal TEXT NOT NULL DEFAULT '',
     instructions TEXT NOT NULL DEFAULT '',
@@ -315,7 +316,10 @@ ON auth_sessions(channel, updated_at DESC);
 """
 
 
-_LEXICAL_PARTS = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+|[\w]+", re.UNICODE)
+_CJK_RANGE = r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
+# \w also includes Chinese. Split in both directions, e.g. 用Docker运行MaxKB时.
+_LEXICAL_PARTS = re.compile(rf"[{_CJK_RANGE}]+|[^\W{_CJK_RANGE}]+")
+_LEXICAL_VERSION = "1"
 _ACTIVE_CLAIM: ContextVar[tuple[str, str] | None] = ContextVar("active_job_claim", default=None)
 
 
@@ -325,7 +329,7 @@ def lexical_tokens(value: str) -> list[str]:
     tokens: list[str] = []
     for match in _LEXICAL_PARTS.finditer(normalized):
         part = match.group(0)
-        if re.fullmatch(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+", part):
+        if re.fullmatch(rf"[{_CJK_RANGE}]+", part):
             tokens.extend(part)
             tokens.extend(part[index : index + 2] for index in range(len(part) - 1))
         else:
@@ -335,6 +339,15 @@ def lexical_tokens(value: str) -> list[str]:
 
 def lexical_document(value: str) -> str:
     return " ".join(lexical_tokens(value))
+
+
+def identifier_tokens(value: str) -> set[str]:
+    """Separate Latin names from adjacent Chinese, keeping model numbers intact."""
+    parts = re.findall(r"[a-z0-9]+", unicodedata.normalize("NFKC", value).casefold())
+    return {
+        part for part in parts if not part.isdigit()
+        and (len(part) >= 3 or (len(part) == 2 and not part.isalpha()))
+    }
 
 
 class Database:
@@ -422,6 +435,20 @@ class Database:
                         statement = ""
                 if statement.strip():
                     raise JobStateError("状态库建表语句不完整")
+            # Only the full-text projection needs new word boundaries. Existing
+            # embeddings and chunk IDs stay valid, including in a v3 index.
+            if not conn.execute(
+                "SELECT 1 FROM index_metadata WHERE key='lexical_version' AND value=?",
+                (_LEXICAL_VERSION,),
+            ).fetchone():
+                if conn.execute("SELECT 1 FROM chunks LIMIT 1").fetchone():
+                    self._rebuild_fts_conn(conn)
+                self._set_index_metadata_conn(conn, "lexical_version", _LEXICAL_VERSION)
+            topic_columns = {
+                row["name"] for row in conn.execute("PRAGMA table_info(research_topics)")
+            }
+            if "creation_digest" not in topic_columns:
+                conn.execute("ALTER TABLE research_topics ADD COLUMN creation_digest TEXT")
             note_columns = {
                 row["name"] for row in conn.execute("PRAGMA table_info(topic_artifacts)")
             }
@@ -556,11 +583,11 @@ class Database:
         conn.execute("DELETE FROM chunks_fts")
         rows = conn.execute(
             "SELECT id, entry_id, text, purposes_text, tags_text FROM chunks"
-        ).fetchall()
+        )
         conn.executemany(
             """INSERT INTO chunks_fts(chunk_id, entry_id, text, purposes, tags)
                VALUES (?, ?, ?, ?, ?)""",
-            [
+            (
                 (
                     row["id"],
                     row["entry_id"],
@@ -569,7 +596,7 @@ class Database:
                     lexical_document(row["tags_text"]),
                 )
                 for row in rows
-            ],
+            ),
         )
 
 
@@ -3146,6 +3173,7 @@ class Database:
                     (item["last_job_id"], item["creator_id"], item["work_id"]),
                 )
             self._set_index_metadata_conn(conn, "embedding_signature", embedding_signature)
+            self._set_index_metadata_conn(conn, "lexical_version", _LEXICAL_VERSION)
 
     def clear_knowledge_cache(self, *, include_creators: bool = False) -> None:
         """Remove only rebuildable knowledge projections; keep jobs and maintenance history."""
@@ -3708,20 +3736,20 @@ class Database:
         filter_clause = "" if not conditions else "AND " + " AND ".join(conditions)
         rows: list[dict[str, Any]] = []
         # Search only passage text. Tags are work-level matches on the summary.
-        fields = "c.*" if conn is None else "c.id"
+        fields = "c.*" if conn is None else "c.id, c.entry_id"
         with (self.connect() if conn is None else nullcontext(conn)) as reader:
 
             def append_fts(
                 match_query: str, match_kind: str, quality: float, *, tags: bool = False
             ) -> None:
-                if not match_query:
+                if not match_query or len(rows) >= limit:
                     return
                 column = "tags" if tags else "text"
                 restrict = "AND c.kind='summary'" if tags else ""
                 # Only partial matches need passage text before ranking.
                 projection = fields
                 if conn is not None and match_kind == "fts_relaxed":
-                    projection = "c.id, c.text"
+                    projection += ", c.text"
                 try:
                     matched = reader.execute(
                         f"""SELECT {projection}, bm25(chunks_fts, 0, 0, 1.0, 1.6, 0.8) AS rank
@@ -3826,15 +3854,16 @@ class Database:
         goal: str = "",
         instructions: str = "",
         source_revision: str,
+        creation_digest: str | None = None,
         conn: sqlite3.Connection | None = None,
     ) -> ResearchTopic:
         now = iso_now()
         with (self.connect() if conn is None else nullcontext(conn)) as conn:
             conn.execute(
                 """INSERT INTO research_topics
-                   (id, title, goal, instructions, source_revision, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (topic_id, title, goal, instructions, source_revision, now, now),
+                   (id,title,goal,instructions,source_revision,created_at,updated_at,creation_digest)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (topic_id, title, goal, instructions, source_revision, now, now, creation_digest),
             )
             return self.get_topic(topic_id, conn=conn)
 
@@ -4006,9 +4035,10 @@ class Database:
         """Restore one topic, its sources, and artifacts using one connection."""
         conn.execute(
             """INSERT INTO research_topics
-               (id, title, goal, instructions, source_revision, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?)
+               (id,title,goal,instructions,source_revision,created_at,updated_at,creation_digest)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(id) DO UPDATE SET title=excluded.title, goal=excluded.goal,
+               creation_digest=excluded.creation_digest,
                instructions=excluded.instructions, source_revision=excluded.source_revision,
                created_at=excluded.created_at, updated_at=excluded.updated_at""",
             (
@@ -4019,6 +4049,7 @@ class Database:
                 topic.source_revision,
                 topic.created_at.isoformat(),
                 topic.updated_at.isoformat(),
+                topic.creation_digest,
             ),
         )
         conn.execute("DELETE FROM topic_sources WHERE topic_id=?", (topic.id,))
@@ -4276,6 +4307,7 @@ class Database:
     def _topic_from_rows(row: sqlite3.Row, source_rows: Iterable[sqlite3.Row]) -> ResearchTopic:
         return ResearchTopic(
             id=row["id"],
+            creation_digest=row["creation_digest"],
             title=row["title"],
             goal=row["goal"],
             instructions=row["instructions"],
