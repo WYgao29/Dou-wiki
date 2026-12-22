@@ -121,12 +121,13 @@ class ImportMixin:
         *,
         ordinals: list[int] | None = None,
         work_ids: list[str] | None = None,
+        pending_only: bool = False,
     ) -> dict[str, Any]:
         # Confirmation takes the same lock, so a late selection cannot publish
         # a result snapshot that predates the child jobs.
         with self.vault.entry_operations_locked():
             changed = self.database.set_creator_run_selection(
-                job_id, decision, ordinals=ordinals, work_ids=work_ids
+                job_id, decision, ordinals=ordinals, work_ids=work_ids, pending_only=pending_only
             )
             job = self.database.get_job(job_id)
             self.refresh_creator_documents(str(job.artifacts["creator_id"]), action="selection")

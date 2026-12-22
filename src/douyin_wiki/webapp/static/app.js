@@ -182,7 +182,7 @@ function rememberLibraryScroll() {
   const top = $("#main-content").scrollTop;
   state.libraryScrollTop = top;
   const current = history.state && typeof history.state === "object" ? history.state : {};
-  history.replaceState({...current, libraryScrollTop: top}, "");
+  history.replaceState({...current, libraryScrollTop: top, libraryDepth: $("#library-results").childElementCount}, "");
 }
 
 let libraryScrollWrite = 0;
@@ -975,20 +975,56 @@ function makeGalleryCard(item) {
   return article;
 }
 
-function renderLibraryList(items) { return items.map(makeListItem); }
-function renderLibraryGallery(items) { return items.map(makeGalleryCard); }
+// Keep the first paint small. The full filtered array still drives keyboard
+// navigation, selection and counts, including results not in the DOM yet.
+const libraryBatchSize = 48;
+let libraryObserver;
+let ensureLibraryRow;
+function renderLibraryRows(root, items, view) {
+  libraryObserver?.disconnect();
+  const makeRow = view === "gallery" ? makeGalleryCard : makeListItem;
+  const main = $("#main-content");
+  const keepDepth = root.classList.contains(view) && (main.scrollTop > 0 || state.restoreLibraryScroll > 0);
+  const previousCount = keepDepth ? root.childElementCount : 0;
+  const indices = new Map(items.map((item, index) => [item.entry_id, index]));
+  const observer = new IntersectionObserver((entries) => {
+    if (observer !== libraryObserver) return;
+    if (entries.some((entry) => entry.isIntersecting && entry.target === root.lastElementChild)) {
+      appendThrough(root.childElementCount + libraryBatchSize);
+    }
+  }, {root: main, rootMargin: "1200px 0px"});
+  libraryObserver = observer;
+  function appendThrough(count) {
+    const start = root.childElementCount;
+    if (start >= count || start >= items.length) return;
+    observer.disconnect();
+    root.append(...items.slice(start, count).map(makeRow));
+    if (root.childElementCount < items.length) observer.observe(root.lastElementChild);
+  }
+  ensureLibraryRow = (id) => {
+    const index = indices.get(id);
+    if (index === undefined) return null;
+    if (index >= root.childElementCount) appendThrough(index + libraryBatchSize);
+    return root.children[index];
+  };
+  root.className = "library-results " + view;
+  root.replaceChildren();
+  const savedDepth = state.restoreLibraryScroll > 0 ? history.state?.libraryDepth || 0 : 0;
+  appendThrough(Math.max(libraryBatchSize, previousCount, savedDepth, (indices.get(state.focusedEntryId) ?? 0) + 1));
+}
 
 function focusEntry(entryId, {focus = true, scroll = true} = {}) {
-  if (!filteredItems().some((item) => item.entry_id === entryId)) return;
+  const activeRow = ensureLibraryRow?.(entryId);
+  if (!activeRow) return;
   const changed = state.focusedEntryId !== entryId;
+  const old = $("#library-results .is-focused");
   state.focusedEntryId = entryId;
-  let activeRow;
-  $$("#library-results [data-entry-id]").forEach((row) => {
-    const active = row.dataset.entryId === entryId;
+  for (const row of [old, activeRow]) {
+    if (!row) continue;
+    const active = row === activeRow;
     row.classList.toggle("is-focused", active);
     $$("[data-entry-action]", row).forEach((control) => { control.tabIndex = active ? 0 : -1; });
-    if (active) activeRow = row;
-  });
+  }
   if (changed && state.panelPage === "library") renderPanelSummary();
   if (focus) $("[data-entry-action='open']", activeRow)?.focus({preventScroll: true});
   if (scroll) activeRow?.scrollIntoView({block: "nearest", behavior: "instant"});
@@ -1004,7 +1040,7 @@ function openFocused() {
   const item = findLibraryItem(state.focusedEntryId); if (!item) return;
   if (state.topicSelectionMode) { toggleTopicEntry(item.entry_id); return; }
   state.lastOpenedEntryId = item.entry_id;
-  const row = $$("#library-results [data-entry-id]").find((value) => value.dataset.entryId === item.entry_id);
+  const row = ensureLibraryRow(item.entry_id);
   openArticle(item.entry_id, true, row?.querySelector(".gallery-cover"));
 }
 
@@ -1107,6 +1143,7 @@ function renderLibraryEmptyState(items) {
   title.textContent = recentOnly ? "近 7 天没有新加入的资料" : "没有匹配的资料";
   copy.classList.toggle("hidden", recentOnly);
   clear.classList.toggle("hidden", recentOnly || bareFavorite);
+  clear.textContent = state.query && state.tags.length ? "清除搜索，保留标签" : "清除搜索和筛选";
   copy.textContent = recentOnly ? "" : favoriteOnly
     ? "还没有库内收藏。打开一篇资料，点「库内收藏」，视频会永久留在本机。"
     : state.query
@@ -1155,7 +1192,15 @@ function renderLibrary() {
   };
   const tag = state.tags.length === 1 ? state.tags[0] : "";
   const tagCount = state.facets.tag_details?.find(row => row.name === tag)?.count ?? items.length;
-  $("#view-title").textContent = tag ? `# ${tag} · ${tagCount} 条` : titles[state.section];
+  const narrowed = state.query || state.authors.length || state.types.length || state.sources.length ||
+    state.inspirationOnly || state.section !== "all" || state.favoritesJob;
+  const tagStat = (state.searchTruncated ? "显示前 " : "匹配 ") + items.length + " 条 / 共 " + tagCount + " 条";
+  const heading = $("#view-title");
+  heading.textContent = tag ? "# " + tag + (narrowed ? "" : " · " + tagCount + " 条") : titles[state.section];
+  heading.title = heading.textContent;
+  heading.tabIndex = tag ? 0 : -1;
+  $("#tag-match-count").hidden = !tag || !narrowed;
+  $("#tag-match-count").textContent = tag && narrowed ? tagStat : "";
   $("#tag-manage-link").classList.toggle("hidden", !tag);
   $("#result-count").classList.toggle("hidden", Boolean(tag));
   $("#view-summary").textContent = summaries[state.section];
@@ -1176,9 +1221,7 @@ function renderLibrary() {
   const action = focusInMenu ? "more" : document.activeElement?.dataset.entryAction || "open";
   closeEntryMenu();
   if (!items.some((item) => item.entry_id === state.focusedEntryId)) state.focusedEntryId = items[0]?.entry_id || "";
-  const effectiveView = state.libraryView;
-  root.className = `library-results ${effectiveView}`;
-  root.replaceChildren(...(effectiveView === "gallery" ? renderLibraryGallery(items) : renderLibraryList(items)));
+  renderLibraryRows(root, items, state.libraryView);
   root.classList.toggle("hidden", items.length === 0);
   renderLibraryEmptyState(items);
   renderAppliedFilters();
@@ -1186,7 +1229,7 @@ function renderLibrary() {
   renderPanelSummary();
   renderSidebarCounts();
   if (restoreFocus && state.panelPage === "library" && state.focusedEntryId) {
-    const row = $$("[data-entry-id]", root).find((value) => value.dataset.entryId === state.focusedEntryId);
+    const row = ensureLibraryRow(state.focusedEntryId);
     const control = $(`[data-entry-action='${action}']:not([disabled])`, row) || $("[data-entry-action='open']", row);
     control?.focus({preventScroll: true});
   }
@@ -1345,6 +1388,7 @@ function renderSidebarTopics() {
     const button = document.createElement("button");
     button.type = "button";
     button.className = "nav-item sidebar-topic";
+    button.title = topic.title;
     button.append(window.Douku.node("span", topic.title));
     button.addEventListener("click", () => openTopic(topic.id));
     return button;
@@ -3376,9 +3420,7 @@ function handleGlobalKeydown(event) {
       if (key === "j" || event.key === "ArrowDown") delta = 1;
       if (key === "k" || event.key === "ArrowUp") delta = -1;
       if (state.libraryView === "gallery" && event.key.startsWith("Arrow")) {
-        const rows = $$("#library-results [data-entry-id]");
-        const top = rows[0]?.getBoundingClientRect().top;
-        const columns = rows.filter((row) => Math.abs(row.getBoundingClientRect().top - top) < 1).length || 1;
+        const columns = getComputedStyle(results).gridTemplateColumns.split(" ").length;
         delta = {ArrowDown: columns, ArrowUp: -columns, ArrowLeft: -1, ArrowRight: 1}[event.key];
       }
       if (delta !== null && delta !== undefined) { event.preventDefault(); moveFocus(delta); return; }
@@ -3389,7 +3431,7 @@ function handleGlobalKeydown(event) {
         event.preventDefault();
         const item = findLibraryItem(state.focusedEntryId);
         if (isDatabaseManaged(item)) {
-          const row = $$("#library-results [data-entry-id]").find((value) => value.dataset.entryId === item.entry_id);
+          const row = ensureLibraryRow(item.entry_id);
           const button = $("[data-entry-action='favorite']", row) || makeFavoriteButton(item); if (!button.disabled) button.click();
         } else toast("只读 Markdown 文章不能标为库内收藏");
         return;
@@ -3470,13 +3512,36 @@ async function loadRecentImports() {
     const jobs = (data.items || []).filter((job) => ["capture", "creator_import", "favorites_import", "collection_import"].includes(job.kind)).slice(0, 5);
     root.replaceChildren(...jobs.map((job) => {
       const link = window.Douku.node("a", null, "recent-import-row"); link.href = `/jobs/${encodeURIComponent(job.id)}`; link.dataset.route = link.href.replace(location.origin, "");
-      link.append(window.Douku.node("strong", job.display_title || job.kind_label), window.Douku.node("span", job.state_label), window.Douku.node("time", String(job.updated_display || "").replace(/（北京时间）/g, ""))); return link;
+      link.append(window.Douku.node("strong", window.Douku.jobTitle(job)), window.Douku.node("span", job.state_label), window.Douku.node("time", String(job.updated_display || "").replace(/（北京时间）/g, ""))); return link;
     }));
-    if (!jobs.length) root.append(window.Douku.node("p", "还没有导入记录", "hint-copy"));
+    const recent = root.closest(".imports-recent");
+    if (jobs.length) $("#imports-view").insertBefore(recent, $("#agent-import"));
+    else {
+      root.append(window.Douku.node("p", "还没有导入记录", "hint-copy"));
+      $("#imports-view").append(recent);
+    }
   } catch (_error) { root.replaceChildren(window.Douku.node("p", "最近导入暂时无法载入", "hint-copy")); }
 }
 
+function bindImportExamples() {
+  const buttons = $$("#agent-import [data-example]");
+  function selectExample(tab) {
+    for (const button of buttons) {
+      button.setAttribute("aria-pressed", String(button === tab));
+    }
+    const code = $("code", tab.parentElement).cloneNode(true);
+    code.hidden = false;
+    $("#import-example").replaceChildren(code);
+  }
+  for (const button of buttons) {
+    button.addEventListener("click", () => selectExample(button));
+    $("[data-copy-command]", button.parentElement).addEventListener("click", () => selectExample(button));
+  }
+  if (buttons.length) selectExample(buttons[0]);
+}
+
 function bindEvents() {
+  bindImportExamples();
   const filters = $("#jobs-view .favorites-controls");
   const header = $("#jobs-view .view-header");
   if (filters && header) header.insertBefore(filters, $("#jobs-view .view-header-right"));
@@ -3543,7 +3608,6 @@ function bindEvents() {
     window.Douku?.navigate(path);
   }));
   $$("[data-back='library']").forEach((node) => node.addEventListener("click", () => showLibrary()));
-  $("#back-jobs")?.addEventListener("click", () => window.Douku?.navigate("/jobs"));
   $("#topic-select-toggle").addEventListener("click", () => {
     if (!state.topicSelectionMode) {
       state.topicSelectionMode = true;
@@ -3581,6 +3645,9 @@ function bindEvents() {
     else if (state.sort === "relevance") state.sort = "captured_desc";
     state.libraryRequestId += 1;
     renderToolbarState(); writeStateToURL(); loadLibrary({showLoading: false});
+  });
+  $("#view-title").addEventListener("focus", ({currentTarget: title}) => {
+    title.toggleAttribute("data-clipped", title.scrollWidth > title.clientWidth);
   });
   let searchTimer = 0;
   $("#search-input").addEventListener("input", (event) => {
@@ -3637,7 +3704,15 @@ function bindEvents() {
     writePreference(STORAGE.view, state.libraryView);
     renderToolbarState(); renderLibrary(); writeStateToURL();
   }));
-  $("#empty-clear").addEventListener("click", clearSearchAndFilters);
+  $("#empty-clear").addEventListener("click", () => {
+    if (state.query && state.tags.length) {
+      state.query = "";
+      $("#search-input").value = "";
+      renderFilters();
+      writeStateToURL();
+      loadLibrary();
+    } else clearSearchAndFilters();
+  });
   $("#library-retry").addEventListener("click", () => loadLibrary({showLoading: true}));
   $("#back-library").addEventListener("click", () => showLibrary());
   $("#reader-previous").addEventListener("click", () => openAdjacentArticle(-1));

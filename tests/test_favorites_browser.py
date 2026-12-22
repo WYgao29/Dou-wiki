@@ -3,7 +3,7 @@
 from pathlib import Path
 
 import pytest
-from playwright.async_api import async_playwright
+from playwright.async_api import async_playwright, expect
 
 from douyin_wiki.adapters.favorites import (
     _ACCOUNT_SNAPSHOT_JS,
@@ -425,11 +425,10 @@ async def test_ui_inventory_requires_separate_confirm_and_partial_acceptance(
         await route.fulfill(json=result)
 
     await page.route("http://fixture.test/**", route_handler)
-    # A synthetic origin allows relative fetch without connecting to any service.
-    await page.route(
-        "http://fixture.test/", lambda route: route.fulfill(body=html, content_type="text/html")
-    )
-    await page.goto("http://fixture.test/")
+    # The batch address is checked before enabling any operation.
+    url = "http://fixture.test/imports/favorites"
+    await page.route(url, lambda route: route.fulfill(body=html, content_type="text/html"))
+    await page.goto(url)
     await page.add_style_tag(content=(root / "static/app.css").read_text())
     await page.add_script_tag(content=(root / "static/shared.js").read_text())
     await page.evaluate(
@@ -441,6 +440,7 @@ async def test_ui_inventory_requires_separate_confirm_and_partial_acceptance(
     )
     await page.locator(".fav-advanced > summary").click()
     await page.locator("#favorites-history").select_option("fixture-parent")
+    await expect(page).to_have_url(url + "?job=fixture-parent")
     await page.locator("#favorites-items a").wait_for()
     assert await page.locator("#favorites-items img").count() == 0
     assert await page.locator("#favorites-confirm").is_disabled()

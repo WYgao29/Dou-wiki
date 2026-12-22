@@ -6,6 +6,8 @@
   let events = null;
   let navigationEpoch = 0;
   let requestEpoch = 0;
+  let renderedList = null;
+  let restoreFocus = null;
   const childPages = new Map();
   const terminal = new Set(["completed", "completed_with_warnings", "failed", "cancelled"]);
 
@@ -62,7 +64,30 @@
   }
 
   function jobTitle(job) {
-    return job.display_title || job.kind_label || job.kind;
+    const title = job.display_title || job.kind_label || job.kind;
+    return job.kind === "capture" && job.id && (!job.display_title || title === "单条采集" || title === job.kind_label)
+      ? title + " · #" + job.id.slice(-8) : title;
+  }
+
+  D.jobTitle = jobTitle;
+
+  function jobLabel(job) {
+    const title = jobTitle(job);
+    return title.endsWith("#" + job.id.slice(-8)) ? title : title + " · #" + job.id.slice(-8);
+  }
+
+  // A jobs event may replace DOM nodes while the confirmation dialog is open.
+  // Re-check the route and the current record, not the detached button.
+  async function confirmJobAction(job, prompt) {
+    const path = location.pathname + location.search;
+    if (!await D.confirmDanger(prompt) || location.pathname + location.search !== path) return false;
+    if (location.pathname === "/jobs") {
+      return !D.$("jobs-view").classList.contains("hidden") &&
+        [...D.$("jobs-list").querySelectorAll(".job-row")].some((row) => row.dataset.jobId === job.id);
+    }
+    return location.pathname === "/jobs/" + encodeURIComponent(job.id)
+      && !D.$("job-detail-view").classList.contains("hidden")
+      && D.$("job-detail-content").dataset.loadedJob === job.id;
   }
 
   function progressLabel(job) {
@@ -178,7 +203,14 @@
 
   function creatorRepaste(job) {
     if (job.kind !== "creator_import" || job.status !== "failed" || job.daily_report_date) return null;
-    return followLink("/imports/creators", "去导入页重贴");
+    const button = D.node("button", "复制重新导入指令", "secondary-button");
+    button.type = "button";
+    button.addEventListener("click", () => {
+      const source = job.share_text || ("请从原任务 " + job.id + " 读取博主主页链接");
+      D.copyText("请重新清点这位抖音博主的作品，等我选择后再导入。" + source,
+        "已复制重新导入指令，请发给 Agent。");
+    });
+    return button;
   }
 
   function dismissButton(job, {reloadDetail = false} = {}) {
@@ -205,11 +237,11 @@
     button.addEventListener("click", async () => {
       const paused = job.status === "queued" || job.requires_user_action
         || job.status === "awaiting_agent_analysis" || job.status === "monitoring";
-      const confirmed = await D.confirmDanger({
+      const confirmed = await confirmJobAction(job, {
         title: "取消这个任务？",
-        description: paused
+        description: jobLabel(job) + "。" + (paused
           ? "取消后不再继续处理；若仍有正在执行的步骤，将在安全检查点停止。"
-          : "运行中的任务会在下一个安全检查点停止，不会在下载中途打断。",
+          : "运行中的任务会在下一个安全检查点停止，不会在下载中途打断。"),
         confirmLabel: "取消任务",
       });
       if (!confirmed) return;
@@ -230,9 +262,9 @@
     const button = D.node("button", "删除", "danger-text-button");
     button.type = "button";
     button.addEventListener("click", async () => {
-      const confirmed = await D.confirmDanger({
+      const confirmed = await confirmJobAction(job, {
         title: "删除这个任务？",
-        description: "只删除任务记录，已经入库的资料会保留。",
+        description: jobLabel(job) + "。只删除任务记录，已经入库的资料会保留。",
         confirmLabel: "删除任务",
       });
       if (!confirmed) return;
@@ -264,11 +296,25 @@
 
   function renderRow(job) {
     const row = D.node("article", null, "job-row");
-    row.tabIndex = 0;
+    row.tabIndex = -1;
     row.dataset.jobId = job.id;
-    row.setAttribute("role", "link");
     if (job.requires_user_action) row.dataset.attention = attentionGroup(job);
-    const title = D.node("h2", jobTitle(job));
+    const title = D.node("h2");
+    const link = D.node("a", jobTitle(job), "job-title-link");
+    link.href = "/jobs/" + encodeURIComponent(job.id);
+    title.append(link);
+    function openJob() {
+      const list = location.pathname + location.search;
+      history.replaceState({...history.state, focusedJob: job.id}, "", list);
+      D.navigate(link.pathname);
+      history.replaceState({...history.state, jobsReturn: list, focusedJob: job.id}, "", location.href);
+      setBackLink();
+    }
+    link.addEventListener("click", (event) => {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      openJob();
+    });
     const message = D.node("p", listMessage(job));
     if (job.status === "completed" || job.status === "completed_with_warnings") message.classList.add("job-oneline");
     const updated = String(job.updated_display || "").replace(/（北京时间）/g, "").trim();
@@ -303,26 +349,28 @@
     }
     row.addEventListener("click", (event) => {
       if (event.target.closest("button, a")) return;
-      D.navigate(`/jobs/${job.id}`);
+      openJob();
     });
     row.addEventListener("keydown", (event) => {
-      if (!D.canUsePageKeys(event) || event.shiftKey || event.target.closest("button,a")) return;
+      if (!D.canUsePageKeys(event) || event.shiftKey || event.target.closest("button,a:not(.job-title-link)")) return;
       if (["j", "k", "ArrowDown", "ArrowUp"].includes(event.key)) {
         event.preventDefault();
         const rows = [...D.$("jobs-list").querySelectorAll(".job-row")];
         const delta = ["j", "ArrowDown"].includes(event.key) ? 1 : -1;
-        rows[Math.max(0, Math.min(rows.length - 1, rows.indexOf(row) + delta))]?.focus();
+        rows[Math.max(0, Math.min(rows.length - 1, rows.indexOf(row) + delta))]?.querySelector(".job-title-link")?.focus();
       } else if (!event.repeat && event.key === "r") {
         const retry = row.querySelector("[data-action=retry]:enabled");
         if (retry) { event.preventDefault(); retry.click(); }
-      } else if (!event.repeat && event.key === "Enter") { event.preventDefault(); D.navigate(`/jobs/${job.id}`); }
+      } else if (!event.repeat && event.key === "Enter") { event.preventDefault(); openJob(); }
     });
     return row;
   }
 
   function renderList(data) {
     const root = D.$("jobs-list");
-    const focused = document.activeElement.closest(".job-row")?.dataset.jobId;
+    const focused = document.activeElement.closest(".job-row")?.dataset.jobId || restoreFocus;
+    const returning = Boolean(restoreFocus);
+    restoreFocus = null;
     if (!data.items.length) {
       root.replaceChildren(D.emptyState("没有符合条件的任务", "提交导入后，任务会出现在这里。", null, null, "list-checks"));
       return;
@@ -358,13 +406,39 @@
     root.replaceChildren(...nodes);
     const rows = [...root.querySelectorAll(".job-row")];
     const active = rows.find((row) => row.dataset.jobId === focused);
-    if (active) active.focus({preventScroll: true});
+    if (active) active.querySelector(".job-title-link").focus({preventScroll: !returning});
+  }
+
+  function setBackLink() {
+    const link = D.$("back-jobs");
+    const path = history.state?.jobsReturn;
+    link.href = link.dataset.route = path?.startsWith("/jobs?") ? path : "/jobs";
+  }
+
+  D.$("back-jobs").addEventListener("click", () => {
+    restoreFocus = history.state?.focusedJob || null;
+  }, {capture: true});
+
+  function goPage(page) {
+    const params = new URLSearchParams(location.search);
+    if (page > 1) params.set("page", page);
+    else params.delete("page");
+    D.navigate("/jobs" + (params.size ? "?" + params : ""));
+    D.$("jobs-title").scrollIntoView({block: "start"});
   }
 
   async function loadList() {
     const isCurrent = requestScope("jobs-view");
     const params = new URLSearchParams(location.search);
     const query = new URLSearchParams();
+    const requested = Number(params.get("page"));
+    const page = Number.isSafeInteger(requested) && requested > 0 ? requested : 1;
+    if (page > 1) query.set("page", page);
+    if (renderedList !== location.search) {
+      D.$("jobs-pager").hidden = true;
+      D.$("jobs-count").textContent = "";
+      D.$("jobs-list").replaceChildren(D.node("p", "正在读取任务…", "hint-copy"));
+    }
     if (params.get("kind")) query.set("kind", params.get("kind"));
     if (params.get("status")) query.set("status", params.get("status"));
     if (params.get("requires_user_action") === "1") query.set("requires_user_action", "true");
@@ -372,12 +446,34 @@
     try {
       data = await D.api(`/api/jobs?${query}`);
     } catch (error) {
-      if (isCurrent()) throw error;
+      if (isCurrent()) {
+        D.$("jobs-pager").hidden = true;
+        D.$("jobs-list").replaceChildren(D.emptyState("无法读取任务列表", error.message, "重新加载",
+          () => D.navigate(location.pathname + location.search, false)));
+      }
       return false;
     }
     if (!isCurrent()) return false;
+    const limit = data.limit || 50;
+    const last = Math.max(1, Math.ceil(data.total / limit));
+    if (page > last) {
+      if (last > 1) params.set("page", last);
+      else params.delete("page");
+      history.replaceState(history.state, "", "/jobs" + (params.size ? "?" + params : ""));
+      return loadList();
+    }
+    renderedList = location.search;
     renderList(data);
-    D.$("jobs-count").textContent = String(data.total);
+    const start = (page - 1) * limit;
+    const range = (start + 1) + "–" + (start + data.items.length) + " / 共 " + data.total + " 条";
+    D.$("jobs-count").textContent = last > 1 ? range : String(data.total);
+    D.$("jobs-range").textContent = range;
+    D.$("jobs-pager").hidden = last === 1;
+    const previous = D.$("jobs-previous"), next = D.$("jobs-next");
+    previous.disabled = page === 1;
+    next.disabled = page === last;
+    previous.onclick = () => goPage(page - 1);
+    next.onclick = () => goPage(page + 1);
     const kind = D.$("jobs-filter-kind");
     const action = D.$("jobs-filter-action");
     if (kind) kind.value = params.get("kind") || "";
@@ -398,11 +494,24 @@
     if (!match || decodeURIComponent(match[1]) !== jobId || D.$("job-detail-view").classList.contains("hidden")) return false;
     const isCurrent = requestScope("job-detail-view");
     const root = D.$("job-detail-content");
+    if (root.dataset.loadedJob !== jobId) {
+      delete root.dataset.loadedJob;
+      D.$("job-detail-title").textContent = "任务详情";
+      document.title = "任务详情 · Dou-wiki";
+      root.replaceChildren(D.node("p", "正在读取任务…", "hint-copy"));
+    }
     let job;
     try {
       job = await D.api(`/api/jobs/${encodeURIComponent(jobId)}`);
+      if (job.id !== jobId) throw new Error("返回的任务不匹配");
     } catch (error) {
-      if (isCurrent()) throw error;
+      if (!isCurrent()) return false;
+      delete root.dataset.loadedJob;
+      D.$("job-detail-title").textContent = "任务详情";
+      document.title = "任务详情 · Dou-wiki";
+      root.replaceChildren(D.emptyState("无法读取任务", error.message, "重新加载任务",
+        () => D.navigate(location.pathname + location.search, false)));
+      if (error.status === 404) throw error;
       return false;
     }
     if (!isCurrent()) return false;
@@ -636,6 +745,7 @@
     if (review.childNodes.length) parts.push(review);
     if (evidenceAudit.childNodes.length) parts.push(evidenceAudit);
     if (!isCurrent()) return false;
+    root.dataset.loadedJob = jobId;
     root.replaceChildren(...parts);
     return true;
   }
@@ -643,10 +753,12 @@
   async function loadFromPath(path) {
     if (location.pathname !== path || (path !== "/jobs" && !path.startsWith("/jobs/"))) return false;
     const match = path.match(/^\/jobs\/([^/]+)$/);
+    const wasList = !D.$("jobs-view").classList.contains("hidden");
     D.hideAllViews();
     D.setNav("jobs-nav");
     if (match) {
       D.setPage("job-detail");
+      setBackLink();
       D.$("job-detail-view").classList.remove("hidden");
       try {
         if (!await loadDetail(decodeURIComponent(match[1]))) return false;
@@ -659,6 +771,7 @@
       }
       D.warnIfWorkerDown("job-detail-view");
     } else {
+      if (!wasList) restoreFocus ||= history.state?.focusedJob;
       D.setPage("jobs");
       D.$("jobs-view").classList.remove("hidden");
       document.title = "任务中心 · Dou-wiki";
@@ -691,6 +804,7 @@
     else params.delete("requires_user_action");
     if (value && value !== "waiting" && value !== "all") params.set("status", value);
     else params.delete("status");
+    params.delete("page");
     D.navigate(`/jobs?${params}`);
   });
   D.$("jobs-filter-kind")?.addEventListener("change", () => {
@@ -698,6 +812,7 @@
     const value = D.$("jobs-filter-kind").value;
     if (value) params.set("kind", value);
     else params.delete("kind");
+    params.delete("page");
     D.navigate(`/jobs?${params}`);
   });
 })();

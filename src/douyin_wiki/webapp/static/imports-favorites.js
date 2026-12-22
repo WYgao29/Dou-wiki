@@ -12,6 +12,15 @@
   let pollTimer = null, elapsedTimer = null, searchTimer = null, saveTimer = null;
   let saving = null, saveError = false, loadedFilters = null;
   const pending = new Map();
+  let routeVersion = 0, activeRun = null;
+  function isDisplayed(target) {
+    return active() && location.pathname === "/imports/favorites" && target && target === jobId &&
+      current?.job_id === target && new URLSearchParams(location.search).get("job") === target;
+  }
+  function batchLabel() {
+    return [formatTime(current.created_at), current.nickname, (current.summary?.discovered || 0) + " 件",
+      "批次 " + jobId.slice(-8)].filter(Boolean).join(" · ");
+  }
 
   async function request(path, body) {
     return D.api(path, body === undefined ? {} : {
@@ -21,7 +30,7 @@
   function active() { return !view.classList.contains("hidden"); }
   function stopPolling() { clearTimeout(pollTimer); pollTimer = null; }
   function canSelect() {
-    return current?.status === "needs_selection" && !current.directory_only && !current.confirmed && !current.cancel_requested;
+    return isDisplayed(jobId) && current.status === "needs_selection" && !current.directory_only && !current.confirmed && !current.cancel_requested;
   }
   function legacy(data) {
     return (data?.warnings || []).some((warning) => String(warning).includes("无法确认收藏夹目录分页结束"));
@@ -88,10 +97,11 @@
     $("retry").disabled = busy || !current?.can_retry;
     $("stop").hidden = !current || current.directory_only && !ongoing.has(current.status) ||
       !(ongoing.has(current.status) || canSelect());
-    $("stop").disabled = busy || Boolean(current?.cancel_requested);
+    $("stop").disabled = busy || !isDisplayed(jobId) || Boolean(current?.cancel_requested);
     $("stop").textContent = current?.cancel_requested ? "正在停止…"
       : current?.confirmed ? "取消剩余任务" : canSelect() ? "取消本批" : "停止读取";
-    $("delete-history").disabled = busy || !jobId;
+    $("delete-history").disabled = busy || !isDisplayed(jobId);
+    $("reload-batch").hidden = !jobId || Boolean(current) || busy;
     view.querySelectorAll("input[data-work]").forEach((input) => {
       input.disabled = busy || !canSelect() || !currentScope || input.dataset.eligible !== "true";
     });
@@ -103,14 +113,24 @@
     view.classList.toggle("is-idle", !current);
     view.classList.toggle("no-records", !hasHistory);
   }
-  async function run(action, {flush = true} = {}) {
-    if (busy) return;
+  function run(action, options) {
+    if (busy) return activeRun;
+    activeRun = perform(action, options);
+    return activeRun;
+  }
+  async function perform(action, {flush = true} = {}) {
+    const route = routeVersion;
     busy = true; stopPolling(); generation++; clearTimeout(searchTimer);
     $("error").textContent = ""; controls();
     try {
       if (flush) await flushSelections();
-      await action();
+      if (route === routeVersion && active()) await action();
     } catch (error) {
+      if (route !== routeVersion) return;
+      if (jobId && !current) {
+        $("status").textContent = "无法读取批次 " + jobId.slice(-8);
+        $("summary").textContent = "请重新加载批次或从历史任务选择其他记录。";
+      }
       const detail = String(error?.message || "操作未完成");
       const message = "抖音收藏操作失败：" + detail;
       $("error").textContent = message; D.toast(message);
@@ -165,7 +185,7 @@
         try { await load(); } catch (_error) { /* Keep unsaved choices if the state cannot be read. */ }
         if (!canSelect()) {
           pending.clear(); saveError = false;
-          render(current);
+          if (current) render(current);
           D.toast("本批状态已改变，未保存的勾选不能继续提交。可以选择其他记录，需要新批次时请交给 Agent。");
           return;
         }
@@ -185,6 +205,7 @@
     current = null; pending.clear(); saveError = false;
     clearTimeout(saveTimer); clearTimeout(elapsedTimer); clearFilters();
     $("status").textContent = message;
+    $("batch-updated").textContent = "";
     $("summary").textContent = "选择已有清单中的作品，确认后继续下载和分析。";
     ["waits", "warnings", "items", "error"].forEach((id) => $(id).replaceChildren());
     ["auth", "gateway", "partial-row", "cancelled", "progress", "elapsed", "library", "selection-inheritance"].forEach((id) => { $(id).hidden = true; });
@@ -226,7 +247,12 @@
     const summary = data.summary || {}, reading = ongoing.has(data.status) && !data.confirmed;
     const directoryReady = data.directory_only && ["completed", "completed_with_warnings"].includes(data.status);
     const label = directoryReady ? legacy(data) ? "旧版本目录记录" : "收藏夹目录已读取" : data.status_label || data.status;
-    $("status").textContent = (data.nickname || "收藏任务") + " · " + label;
+    $("status").textContent = "当前批次 · " + (data.nickname || "收藏任务") + " · " + label;
+    $("inventory-hint").textContent = canSelect() ? "勾选后确认导入。"
+      : data.status === "cancelled" ? "本批已取消，清单仅供查看。"
+      : data.confirmed || data.day ? "清单仅供查看。已入库的作品可打开资料。" : "读取完成后更新清单。";
+    $("batch-updated").textContent = [data.day || formatTime(data.created_at), "批次 " + jobId.slice(-8),
+      data.updated_at && "更新于 " + formatTime(data.updated_at)].filter(Boolean).join(" · ");
     $("status").classList.toggle("is-running", ongoing.has(data.status));
     const discovered = summary.discovered || 0, imported = summary.in_library ?? summary.imported ?? 0;
     $("summary").textContent = directoryReady ? "已读取 " + (data.folders?.length || 0) + " 个收藏夹 · 尚未读取作品"
@@ -324,7 +350,7 @@
       only_new: $("only-new").checked, only_unimported: $("only-unimported").checked};
   }
   function filtersAreCurrent() { return loadedFilters === JSON.stringify(filters()); }
-  async function load() {
+  async function load({switching = false} = {}) {
     if (!jobId) return;
     const token = generation, target = jobId;
     const values = filters(), params = new URLSearchParams({page, limit: $("limit").value, query: values.query});
@@ -332,13 +358,16 @@
     if (values.only_new) params.set("only_new", "true");
     if (values.only_unimported) params.set("only_unimported", "true");
     const data = await request(base + "/" + encodeURIComponent(target) + "?" + params);
-    if (token === generation && target === jobId && active()) {
+    if (token === generation && target === jobId && active()
+        && (switching || new URLSearchParams(location.search).get("job") === target)) {
+      if (data.job_id !== target) throw new Error("返回的批次不匹配，请重新加载");
       loadedFilters = JSON.stringify(values);
       render(data);
     }
   }
   async function confirmImport() {
     if (!canSelect()) throw new Error("本批已不能导入，请选择其他记录，需要新批次时请交给 Agent");
+    const target = jobId;
     const count = selectedCount(), preview = current.confirmation_preview || {};
     if (!count) throw new Error("请先选择尚未入库的作品");
     const mode = "外部 Agent，后续由外部 Agent 接续";
@@ -384,9 +413,10 @@
       input.addEventListener("keydown", enter);
       dialog.showModal(); (count > 30 ? input : button).focus();
     });
-    if (!ok) return;
-    await request(base + "/" + encodeURIComponent(jobId) + "/confirm", {accept_partial: $("partial").checked});
-    await load(); await history(); D.navigate("/jobs/" + encodeURIComponent(jobId));
+    if (!ok || !isDisplayed(target)) return;
+    await request(base + "/" + encodeURIComponent(target) + "/confirm", {accept_partial: $("partial").checked});
+    await load(); await history();
+    if (isDisplayed(target)) D.navigate("/jobs/" + encodeURIComponent(target));
   }
   let dailyRequest = 0;
   async function readDaily() {
@@ -440,15 +470,20 @@
           item.job_id ? "/jobs/" + encodeURIComponent(item.job_id) : null;
         const link = node(href ? "a" : "span", label);
         if (href) link.href = href;
+        if (item.entry_id) link.textContent = label + " · 打开资料";
         row.append(link); items.append(row);
       }
     } catch (error) {
       if (serial === dailyRequest) status.textContent = error.message || "无法读取收藏进度";
     }
   }
-  $("daily").addEventListener("toggle", () => { if ($("daily").open) readDaily(); });
+  function refreshProgress() {
+    readDaily();
+    if (current && !canSelect()) run(load);
+  }
+  $("daily").addEventListener("toggle", () => { if ($("daily").open) refreshProgress(); });
   $("daily-day").addEventListener("change", readDaily);
-  $("daily-refresh").addEventListener("click", readDaily);
+  $("daily-refresh").addEventListener("click", refreshProgress);
   function search() { return run(async () => { page = 1; await load(); }); }
   function scheduleSearch() {
     controls();
@@ -456,21 +491,34 @@
     searchTimer = setTimeout(() => { if (busy) scheduleSearch(); else search(); }, 300);
   }
   window.addEventListener("douku:route", async (event) => {
+    const route = ++routeVersion;
     const path = String(event.detail.path || "").split("?")[0];
     if (path !== "/imports/favorites") {
+      dailyRequest++;
       $("selection-options").open = false;
       stopPolling(); clearTimeout(elapsedTimer); clearTimeout(searchTimer); generation++; return;
     }
     D.hideAllViews(); D.setPage("imports-favorites"); D.setNav("imports-nav"); view.classList.remove("hidden");
     document.title = "导入抖音收藏 · Dou-wiki"; D.warnIfWorkerDown("imports-favorites-view");
     const requested = new URLSearchParams(location.search).get("job");
+    // Do not discard pending selections or let an old response repaint a different route.
+    generation++;
+    if (requested !== jobId) {
+      $("items").replaceChildren();
+      current = null;
+      controls();
+    }
+    if (busy) await activeRun;
+    if (route !== routeVersion) return;
     await run(async () => {
-      if (requested !== jobId) { jobId = requested; resetView(); }
+      if (requested !== jobId) { jobId = requested; resetView(jobId ? "正在读取批次…" : undefined); }
       await history(); if (jobId) await load();
     });
+    if (route !== routeVersion || !active()) return;
+    if ($("daily").open) readDaily();
     request("/api/auth/status").then((data) => {
       const channel = data.channels?.douyin;
-      if (!channel || !active()) return;
+      if (!channel || !active() || route !== routeVersion) return;
       const link = node("a", "检查抖音账号授权"); link.href = "/settings/auth?channel=douyin";
       const authLabel = channel.user_state_label || "授权状态需在设置页检查";
       $("auth-state").replaceChildren(node("span", authLabel + " · "), link);
@@ -479,10 +527,23 @@
   });
   $("history").addEventListener("change", () => {
     const next = $("history").value;
-    if (!next || busy) return;
-    run(async () => { jobId = next; clearFilters(); await load(); });
+    if (busy || next === jobId) return;
+    const route = routeVersion;
+    run(async () => {
+      jobId = next || null;
+      resetView(jobId ? "正在读取批次…" : undefined);
+      if (jobId) {
+        try { await load({switching: true}); }
+        catch (error) {
+          if (routeVersion === route && jobId === next && active()) updateJobAddress();
+          throw error;
+        }
+      } else updateJobAddress();
+    });
   });
-  $("refresh").addEventListener("click", () => run(async () => { await history(); await load(); }));
+  for (const id of ["reload-batch", "refresh"]) {
+    $(id).addEventListener("click", () => run(async () => { await history(); await load(); }));
+  }
   $("search").addEventListener("click", search);
   ["filter", "only-new", "only-unimported", "limit"].forEach((id) => $(id).addEventListener("change", search));
   $("query").addEventListener("input", scheduleSearch);
@@ -533,25 +594,50 @@
     await request(base + "/" + encodeURIComponent(jobId) + "/retry", {}); await load();
   }));
   $("stop").addEventListener("click", () => run(async () => {
+    const target = jobId;
+    if (!isDisplayed(target)) return;
     const ok = await D.confirmDanger({title: current.confirmed ? "取消剩余任务" : canSelect() ? "取消本批" : "停止本批读取",
-      confirmLabel: "确认停止", description: "保留已读清单、选择和已入库资料。其他批次也在使用的任务会继续。需要新批次时，请让 Agent 发起导入。"});
-    if (ok) { await request("/api/jobs/" + encodeURIComponent(jobId) + "/cancel", {}); await load(); await history(); }
+      confirmLabel: "确认停止", description: batchLabel() + "。保留已读清单、选择和已入库资料。其他批次也在使用的任务会继续。需要新批次时，请让 Agent 发起导入。"});
+    if (ok && isDisplayed(target)) { await request("/api/jobs/" + encodeURIComponent(target) + "/cancel", {}); await load(); await history(); }
   }));
   $("clear-cache").addEventListener("click", () => run(async () => {
+    const route = routeVersion;
     const preview = await request("/api/favorites/cache/clear", {confirmed: false});
+    if (route !== routeVersion || !active()) return;
+    const ids = preview.run_ids || [];
+    const kept = preview.preserved_selections || [];
+    const summary = ids.slice(0, 6).map((id) => "#" + id.slice(-8)).join("、");
+    const note = kept.length ? "保留 " + kept.length + " 个已保存选择的批次，共勾选 " +
+      kept.reduce((n, row) => n + row.selected, 0) + " 件。" : "";
     if (!await D.confirmDanger({title: "清理收藏缓存", confirmLabel: "确认清理",
-      description: preview.will_delete.join("；") + "。保留：" + preview.will_keep.join("；") + "。共 " + preview.run_count + " 份缓存。"})) return;
-    const result = await request("/api/favorites/cache/clear", {confirmed: true});
+      description: preview.will_delete.join("、") + "，共 " + preview.run_count + " 份。" +
+        (summary ? "将移除批次 " + summary + (ids.length > 6 ? " 等。" : "。") : "") + note +
+        "保留" + preview.will_keep.join("、") + "。"})) return;
+    if (route !== routeVersion || !active()) return;
+    const result = await request("/api/favorites/cache/clear", {confirmed: true, run_ids: preview.run_ids});
+    if (result.run_ids?.includes(jobId)) {
+      jobId = null;
+      if (route === routeVersion) updateJobAddress();
+      resetView("本批缓存已清除，请选择其他导入记录");
+    }
+    await history();
     D.toast("已清除 " + result.run_count + " 份本地收藏缓存");
   }));
   $("delete-history").addEventListener("click", () => run(async () => {
-    if (!jobId) throw new Error("请先选择一条导入记录");
+    const target = jobId;
+    if (!isDisplayed(target)) throw new Error("请先选择一条导入记录");
     const path = "/api/imports/" + encodeURIComponent(jobId);
     const preview = await D.api(path, {method: "DELETE", body: JSON.stringify({confirmed: false})});
+    if (!isDisplayed(target)) return;
     if (!await D.confirmDanger({title: "删除这条导入记录", confirmLabel: "确认删除",
-      description: preview.will_delete.join("；") + "。保留：" + preview.will_keep.join("；")})) return;
+      description: batchLabel() + "。" + preview.will_delete.join("；") + "。保留：" + preview.will_keep.join("；")})) return;
+    if (!isDisplayed(target)) return;
     await D.api(path, {method: "DELETE", body: JSON.stringify({confirmed: true})});
-    jobId = null; updateJobAddress(); resetView("已删除该导入记录，已入库资料仍保留。"); await history();
+    const stillHere = isDisplayed(target);
+    jobId = null;
+    if (stillHere) updateJobAddress();
+    resetView("已删除该导入记录，已入库资料仍保留。");
+    await history();
   }));
   $("library").addEventListener("click", (event) => { event.preventDefault(); D.navigate($("library").getAttribute("href")); });
   controls();

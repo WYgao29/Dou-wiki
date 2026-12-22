@@ -1080,6 +1080,17 @@ class Database:
             archive_daily_source(conn, job_id)
             conn.execute("DELETE FROM jobs_v17 WHERE id=?", (job_id,))
 
+    @staticmethod
+    def saved_favorite_choices(conn, job_id: str):
+        """Read in the cleanup transaction as well as during preview."""
+        return conn.execute(
+            """SELECT COUNT(*) AS decisions, COALESCE(SUM(i.selected), 0) AS selected
+               FROM favorites_items_v17 i JOIN jobs_v17 j ON j.id=i.parent_id
+               WHERE i.parent_id=? AND (i.selection_explicit=1 OR
+                     (j.status='needs_selection' AND i.selected=1)) HAVING COUNT(*) > 0""",
+            (job_id,),
+        ).fetchone()
+
     def delete_idle_jobs(
         self,
         jobs: Collection[tuple[str, datetime]],
@@ -1107,7 +1118,7 @@ class Database:
                     run = conn.execute(
                         "SELECT confirmed FROM favorites_runs_v17 WHERE parent_id=?", (job_id,)
                     ).fetchone()
-                    if run is None or run["confirmed"]:
+                    if run is None or run["confirmed"] or self.saved_favorite_choices(conn, job_id):
                         raise JobStateError("任务状态已改变，请重新读取后再操作")
                 conn.execute("DELETE FROM favorites_items_v17 WHERE parent_id=?", (job_id,))
                 conn.execute("DELETE FROM favorites_runs_v17 WHERE parent_id=?", (job_id,))
@@ -2296,6 +2307,7 @@ class Database:
         *,
         ordinals: list[int] | None = None,
         work_ids: list[str] | None = None,
+        pending_only: bool = False,
     ) -> int:
         """Mark works and merge the selection summary while the job is still waiting.
 
@@ -2305,6 +2317,8 @@ class Database:
         """
         if decision not in {CreatorWorkDecision.SELECTED, CreatorWorkDecision.SKIPPED}:
             raise JobStateError("作品只能标记为“已选入库”或“未入库”")
+        if pending_only and decision != CreatorWorkDecision.SKIPPED:
+            raise JobStateError("只可跳过尚未决定的作品")
         selective = ordinals is not None or work_ids is not None
         empty_selector = selective and not (ordinals or work_ids)
         with self.connect() as conn:
@@ -2332,13 +2346,17 @@ class Database:
                     f"WHERE {' AND '.join(clauses)}",
                     params,
                 ).fetchall()
-                changed = len(rows)
                 for row in rows:
                     current = conn.execute(
                         """SELECT decision FROM creator_works
                            WHERE creator_id=? AND work_id=?""",
                         (row["creator_id"], row["work_id"]),
                     ).fetchone()
+                    if pending_only and (
+                        not current or current["decision"] != CreatorWorkDecision.PENDING.value
+                    ):
+                        continue
+                    changed += 1
                     if current and current["decision"] != CreatorWorkDecision.IMPORTED.value:
                         conn.execute(
                             """UPDATE creator_works SET decision=?

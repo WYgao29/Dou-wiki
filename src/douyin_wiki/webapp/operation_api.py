@@ -43,6 +43,10 @@ class ConfirmBody(BaseModel):
     confirmed: bool = False
 
 
+class CacheClearBody(ConfirmBody):
+    run_ids: list[str] | None = None
+
+
 class ReviewBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     resolutions: dict[str, str] | None = None
@@ -68,6 +72,7 @@ class CreatorSelectionBody(BaseModel):
     decision: CreatorWorkDecision
     work_ids: list[str] | None = None
     ordinals: list[int] | None = None
+    pending_only: bool = False
 
 
 class CreatorConfirmBody(BaseModel):
@@ -369,7 +374,12 @@ def register_operation_routes(
 
     @app.post("/api/system/rebuild")
     async def run_rebuild(body: ConfirmBody):
-        result = await asyncio.to_thread(operations.rebuild, confirmed=body.confirmed)
+        try:
+            result = await asyncio.to_thread(operations.rebuild, confirmed=body.confirmed)
+        except JobStateError as exc:
+            raise HTTPException(
+                status_code=409, detail="本次无法重建，请重新预览并检查资料文件。"
+            ) from exc
         if body.confirmed:
             await notifier.publish("health")
         return result
@@ -525,6 +535,7 @@ def register_operation_routes(
                 body.decision,
                 ordinals=body.ordinals,
                 work_ids=body.work_ids,
+                pending_only=body.pending_only,
             )
         except JobStateError as exc:
             raise _http_error(exc) from exc
@@ -563,10 +574,10 @@ def register_operation_routes(
         return result
 
     @app.post("/api/favorites/cache/clear")
-    async def clear_favorites_cache(body: ConfirmBody):
+    async def clear_favorites_cache(body: CacheClearBody):
         try:
             result = await asyncio.to_thread(
-                operations.clear_favorites_cache, confirmed=body.confirmed
+                operations.clear_favorites_cache, confirmed=body.confirmed, run_ids=body.run_ids
             )
         except JobStateError as exc:
             raise _http_error(exc) from exc

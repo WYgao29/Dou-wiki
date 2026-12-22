@@ -114,6 +114,26 @@ async def test_collection_ui_existing_batch_all_pages_confirm_and_reload(collect
     assert ui.errors == []
 
 
+async def test_collection_cancel_can_be_aborted_and_then_shows_a_readonly_result(collection_ui):
+    ui, page = collection_ui, collection_ui.page
+    job = ui.service.capture_douyin_collection(f"https://www.douyin.com/collection/{MIX}")
+    await page.goto(ui.url + f"/imports/collections?job={job.id}")
+    await expect(page.locator("#collection-select-all")).to_be_enabled(timeout=12000)
+    await page.click("#collection-select-all")
+    await expect(page.locator("#collection-confirm")).to_be_enabled()
+    await page.click("#collection-stop")
+    await expect(page.locator("#destructive-description")).to_contain_text(job.id[-8:])
+    await page.keyboard.press("Escape")
+    assert ui.service.get_job(job.id).status == JobStatus.NEEDS_SELECTION
+    await page.click("#collection-stop")
+    await page.click("#confirm-destructive")
+    await expect(page.locator("#collection-status")).to_contain_text("已取消")
+    await expect(page.locator("#collection-result")).not_to_contain_text("预计新建")
+    await expect(page.locator("#collection-summary")).not_to_contain_text("待选择")
+    await expect(page.locator("#collection-confirm")).to_be_hidden()
+    await expect(page.locator("#collection-items input").first).to_be_disabled()
+
+
 async def test_collection_ui_preview_counts_and_partial_retry(collection_ui, tmp_path):
     from douyin_wiki.collection_models import CollectionWork
     from tests.test_collection_vault import import_entry

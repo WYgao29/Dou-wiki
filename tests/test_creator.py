@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import threading
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -85,7 +85,7 @@ def inventory_result(*work_ids: str, complete: bool = True) -> CreatorInventoryR
                 canonical_url=f"https://www.douyin.com/video/{work_id}",
                 original_url=f"https://www.douyin.com/video/{work_id}",
                 title=f"作品 {index}",
-                published_at=datetime(2026, 8, 23 - index, tzinfo=UTC),
+                published_at=datetime(2026, 8, 23, tzinfo=UTC) - timedelta(days=index),
                 duration_seconds=60,
             )
             for index, work_id in enumerate(work_ids, start=1)

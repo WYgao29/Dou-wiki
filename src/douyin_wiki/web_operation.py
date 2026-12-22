@@ -13,7 +13,6 @@ from .errors import EntryNotFoundError, FeatureDisabledError, JobStateError
 from .models import CaptureOptions, InspirationInput, JobRecord, JobStatus, RetentionPolicy
 from .operation import (
     RUNNING_STATUSES,
-    TERMINAL_STATUSES,
     USER_ACTION_STATUSES,
     analysis_presentation,
     child_job_ids,
@@ -813,7 +812,7 @@ class WebOperationService:
                 "preview": not confirmed,
                 "executed": confirmed,
                 "will_delete": ["过期且未永久保留的媒体文件"],
-                "will_keep": ["知识资料正文", "任务历史", "聊天记录", *kept_frames],
+                "will_keep": ["知识资料正文", "任务历史", *kept_frames],
                 "report": report,
             }
         )
@@ -824,8 +823,8 @@ class WebOperationService:
             {
                 "preview": not confirmed,
                 "executed": confirmed,
-                "will_delete": ["可重建的 SQLite 知识缓存"] if confirmed else [],
-                "will_keep": ["资料库文件夹中的知识资料", "任务队列", "收藏导入历史", "聊天记录"],
+                "will_delete": ["可重建的 SQLite 知识缓存"],
+                "will_keep": ["资料库文件夹中的知识资料", "任务队列", "收藏导入历史"],
                 "report": report,
             }
         )
@@ -879,7 +878,10 @@ class WebOperationService:
         )
         return {"preview": False, "executed": True, **preview}
 
-    def clear_favorites_cache(self, *, confirmed: bool) -> dict[str, Any]:
+    def clear_favorites_cache(
+        self, *, confirmed: bool, run_ids: list[str] | None = None
+    ) -> dict[str, Any]:
+        preserved = []
         removable: list[tuple[str, Any]] = []
         for job_id in self.core.favorites.store.parent_ids(limit=200, manual_only=True):
             job = self.core.database.get_job(job_id)
@@ -888,16 +890,23 @@ class WebOperationService:
                 continue
             if job.status in RUNNING_STATUSES:
                 continue
-            keep_confirmed = TERMINAL_STATUSES | {JobStatus.NEEDS_SELECTION}
-            if run["confirmed"] and job.status not in keep_confirmed:
-                continue
             if run["confirmed"]:
                 continue
+            with self.core.database.connect() as conn:
+                choices = self.core.database.saved_favorite_choices(conn, job_id)
+            if choices:
+                preserved.append({"job_id": job_id, "selected": choices["selected"]})
+                continue
             removable.append((job_id, job.updated_at))
+        targets = [job_id for job_id, _ in removable]
+        if confirmed and run_ids is not None and set(run_ids) != set(targets):
+            raise JobStateError("缓存清单已改变，请重新预览后再清理")
         preview = {
-            "will_delete": ["未确认的本地收藏目录和作品清单缓存"],
-            "will_keep": ["已入库知识资料", "抖音平台收藏", "已确认并仍在执行的导入批次"],
+            "will_delete": ["未确认且没有保存选择的本地收藏记录和清单缓存"],
+            "will_keep": ["已入库知识资料", "抖音平台收藏", "已保存选择或已确认的批次"],
             "run_count": len(removable),
+            "run_ids": targets,
+            "preserved_selections": preserved,
         }
         if not confirmed:
             return {"preview": True, "executed": False, **preview}

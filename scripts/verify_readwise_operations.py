@@ -11,7 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
-from playwright.async_api import async_playwright
+from playwright.async_api import async_playwright, expect
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -269,7 +269,10 @@ async def verify(*, output_dir: Path | None = None):
                 assert json.loads(last["body"])["work_ids"] == work_ids[:3], last
                 assert await page.locator("#creator-confirm").is_disabled()
                 await page.check("#creator-partial")
-                assert await page.locator("#creator-confirm").is_enabled()
+                assert await page.locator("#creator-confirm").is_disabled()
+                await page.locator("#creator-skip-pending").click()
+                await expect(page.locator("#creator-confirm")).to_be_enabled()
+                assert await page.locator("#creator-items input:checked").count() == 3
                 await checks.nth(2).focus()
                 await page.keyboard.press("j")
                 assert await page.evaluate("document.activeElement.dataset.work") == work_ids[3]
@@ -348,17 +351,18 @@ async def verify(*, output_dir: Path | None = None):
                 track = page.locator(f".job-row[data-job-id='{running.id}'] .job-row-progress")
                 assert await track.evaluate("e=>e.getBoundingClientRect().height") > 0
                 assert await track.locator("span").evaluate("e => e.style.width") == "62%"
-                await page.locator(f".job-row[data-job-id='{running.id}']").focus()
+                focused_job = "document.activeElement.closest('.job-row')?.dataset.jobId"
+                await page.locator(f".job-row[data-job-id='{running.id}'] .job-title-link").focus()
                 await page.keyboard.press("k")
-                assert await page.evaluate("document.activeElement.dataset.jobId") != running.id
+                assert await page.evaluate(focused_job) != running.id
                 await page.keyboard.press("j")
-                assert await page.evaluate("document.activeElement.dataset.jobId") == running.id
+                assert await page.evaluate(focused_job) == running.id
                 await page.evaluate(
                     "window.fixtureEventSources.filter(e=>!e.closed).forEach(e=>"
                     "e.dispatchEvent(new MessageEvent('jobs',{data:'{}'})))"
                 )
                 await page.wait_for_timeout(150)
-                assert await page.evaluate("document.activeElement.dataset.jobId") == running.id
+                assert await page.evaluate(focused_job) == running.id
                 await shot("jobs-light")
                 await page.locator(f".job-row[data-job-id='{running.id}']").focus()
                 await page.keyboard.press("Enter")

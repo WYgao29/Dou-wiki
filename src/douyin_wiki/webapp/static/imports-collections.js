@@ -58,16 +58,27 @@
     if (historyOption?.value === jobId) {
       historyOption.textContent = `${profile.name || "读取中"} · ${data.status_label || data.status} · ${s.discovered || 0} 件`;
     }
-    const summaryText = `已读 ${s.discovered || 0} 件 · 待选择 ${s.undecided || 0} 件 · 已选 ${s.selected || 0} 件 · 已在资料库 ${s.in_library || 0} 件`;
+    const summaryText = [
+      `已读 ${s.discovered || 0} 件`,
+      selectable() ? `待选择 ${s.undecided || 0} 件` : "",
+      `已选 ${s.selected || 0} 件`,
+      `已在资料库 ${s.in_library || 0} 件`,
+    ].filter(Boolean).join(" · ");
     $("summary").textContent = summaryText;
     $("summary").title = summaryText;
-    $("result").textContent = data.confirmed
+    const cancelled = data.status === "cancelled";
+    $("inventory-hint").textContent = selectable()
+      ? "按合集顺序展示。全选作用于全部页，已有资料会直接关联。" : "本批清单仅供查看。";
+    $("select-all").hidden = $("skip-all").hidden = !selectable();
+    $("result").textContent = cancelled ? "已停止本批导入，已入库的资料会保留。"
+      : data.confirmed
       ? `新任务 ${s.new_tasks || 0} 件 · 复用任务 ${s.reused_tasks || 0} 件 · 失败 ${s.failed || 0} 件 · 已取消 ${s.cancelled || 0} 件`
+      : !selectable() ? ""
       : `预计新建 ${s.new_tasks || 0} 件 · 复用任务 ${s.reused_tasks || 0} 件 · 不可导入 ${(s.unsupported || 0) + (s.unavailable || 0)} 件。请为每件可导入作品选择或跳过。`;
     $("gateway").hidden = !(data.confirmed && data.analysis_mode === "gateway" && ongoing.has(data.status));
     $("auth").hidden = !(data.status === "needs_auth" || s.child_status_counts?.needs_auth);
     $("warnings").replaceChildren(...(data.warnings || []).map((text) => node("li", text)));
-    $("error").textContent = data.error_message || "";
+    $("error").textContent = cancelled ? "" : data.error_message || "";
     const focused = document.activeElement?.dataset?.work;
     $("items").replaceChildren();
     for (const item of data.works || []) {
@@ -87,9 +98,11 @@
       title.href = item.canonical_url; title.target = "_blank"; title.rel = "noopener noreferrer";
       const duration = durationText(item.duration_seconds);
       content.append(title, node("small", `${item.episode_label ? "第 " + item.episode_label + " 集 · " : "清单第 " + item.ordinal + " 件 · "}${item.author || "未提供作者"} · ${item.source_kind_label || item.source_kind}`));
-      if (item.error_message) content.append(node("small", item.error_message, "dialog-error"));
+      const cancelledOnly = item.disposition === "cancelled" && ["已取消", "任务已取消"].includes(item.error_message);
+      if (item.error_message && !cancelledOnly) content.append(node("small", item.error_message, "dialog-error"));
       const side = node("div", null, "favorites-item-side");
-      const badge = node("span", labels[item.disposition] || item.disposition, "favorites-item-state");
+      const label = !selectable() && item.disposition === "pending" ? "未选择" : labels[item.disposition];
+      const badge = node("span", label || item.disposition, "favorites-item-state");
       badge.dataset.state = item.disposition; side.append(badge);
       if (duration) {
         const time = node("span", duration);
@@ -186,7 +199,17 @@
   }));
   $("retry").addEventListener("click", () => run(async () => { await request(jobPath() + "/retry", {}); await load(); }));
   $("stop").addEventListener("click", () => run(async () => {
-    await request("/api/jobs/" + encodeURIComponent(jobId) + "/cancel", {}); await load(); await history();
+    const target = jobId, token = epoch;
+    if (!current || current.job_id !== target) return;
+    const name = current.profile?.name || "本合集";
+    const count = current.summary?.selected || 0;
+    const confirmed = await D.confirmDanger({
+      title: "取消本批剩余任务？", confirmLabel: "确认停止",
+      description: name + " · 批次 " + target.slice(-8) + " · 已选 " + count +
+        " 件。将停止尚未完成的导入，保留已入库资料和本批记录。",
+    });
+    if (!confirmed || !active() || token !== epoch || target !== jobId) return;
+    await request("/api/jobs/" + encodeURIComponent(target) + "/cancel", {}); await load(); await history();
   }));
   $("refresh").addEventListener("click", () => run(async () => { await history(); await load(); }));
   $("previous").addEventListener("click", () => run(async () => { page--; await load(); }));

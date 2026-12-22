@@ -102,6 +102,28 @@ async def test_system_settings_shows_web_and_actual_worker_builds_at_minimum_wid
     await expect(rows.filter(has_text="后台构建编号")).to_contain_text("other-worker")
 
 
+async def test_rebuild_preview_blocks_invalid_sources_until_rechecked(ui, tmp_path):
+    page, service, _client, calls = ui
+    # The common browser fixture has a plain-text placeholder without frontmatter.
+    broken = service.config.vault_path / "wiki" / ".data" / "sources" / "123.md"
+    await page.goto("http://testserver/settings/system")
+    preview = page.locator("#system-rebuild-preview")
+    apply = page.locator("#system-rebuild-apply")
+    await preview.click()
+    result = page.locator("#system-rebuild-result")
+    await expect(result).to_contain_text(broken.name)
+    await expect(result).to_contain_text("暂不能重建")
+    await expect(apply).to_be_disabled()
+    assert calls.count(("POST", "/api/system/rebuild")) == 1
+    broken.rename(tmp_path / "invalid-sample.md")
+    await preview.click()
+    await expect(apply).to_be_enabled()
+    await expect(result).not_to_contain_text(broken.name)
+    await apply.click()
+    await page.click("#confirm-destructive")
+    await expect(result).to_contain_text("已执行")
+
+
 async def test_agent_command_copy_failure_does_not_show_success(ui):
     page, _service, _client, _calls = ui
     await page.goto("http://testserver/imports")
@@ -355,6 +377,37 @@ async def test_pointer_dialog_enters_and_exits_without_delaying_native_close(ui)
         )
     assert len(service.database.list_jobs()) == before
     assert not any(method == "POST" and path.endswith("/reanalyze") for method, path in calls)
+
+
+async def test_library_renders_in_batches_and_keeps_selection_across_views(ui):
+    page, _service, client, _calls = ui
+    data = client.get("/api/library").json()
+    base = next(item for item in data["items"] if item["entry_id"] == "dy-123")
+    items = [
+        {**base, "entry_id": f"dy-{2000 + i}", "title": f"资料 {i:03}", "cover_url": None}
+        for i in range(150)
+    ]
+    await page.route(
+        re.compile(r"/api/library(?:\?.*)?$"),
+        lambda route: route.fulfill(json={**data, "items": items, "total": len(items)}),
+    )
+    await page.goto("http://testserver/?view=list&sort=title_asc")
+    links = page.locator(".library-item-link")
+    await expect(links.first).to_be_visible()
+    assert await links.count() < len(items)
+    await page.click("#topic-select-toggle")
+    await page.locator('[data-entry-id="dy-2000"] input').check()
+    await links.first.focus()
+    await page.keyboard.press("End")
+    await expect(links).to_have_count(len(items))
+    await expect(links.last).to_be_focused()
+    await page.locator('[data-entry-id="dy-2149"] input').check()
+    await page.click("#view-gallery")
+    await expect(page.locator("#library-selection-count")).to_have_text("已选 2 篇")
+    await expect(page.locator('.gallery-card[data-entry-id="dy-2000"] input')).to_be_checked()
+    await page.locator(".gallery-card-link").first.focus()
+    await page.keyboard.press("End")
+    await expect(page.locator('.gallery-card[data-entry-id="dy-2149"] input')).to_be_checked()
 
 
 async def test_keyboard_reader_and_command_palette_skip_motion(ui):
@@ -1415,6 +1468,168 @@ async def test_paused_job_can_be_cancelled_from_detail(ui, status):
     response = await asyncio.to_thread(client.get, f"/api/jobs/{job.id}")
     assert response.json()["can_cancel"] is False
     await cancel.wait_for(state="hidden")
+
+
+async def test_unavailable_job_never_exposes_previous_cancel_action(ui):
+    page, service, _, calls = ui
+    first, second = [
+        service.database.create_job(CaptureRequest(share_text=f"任务 {i}"), status=JobStatus.QUEUED)
+        for i in range(2)
+    ]
+    await page.goto(f"http://testserver/jobs/{first.id}")
+    detail = page.locator("#job-detail-content")
+    await expect(detail.get_by_role("button", name="取消", exact=True)).to_be_visible()
+    await page.click("#jobs-nav")
+    await page.route(
+        f"**/api/jobs/{second.id}",
+        lambda route: route.fulfill(status=503, json={"detail": "读取失败"}),
+        times=1,
+    )
+    await page.locator(f'[data-job-id="{second.id}"] .job-title-link').click()
+    await expect(detail).to_contain_text("读取失败")
+    await expect(detail.get_by_role("button", name="取消", exact=True)).to_have_count(0)
+    await detail.get_by_text("重新加载任务").click()
+    await expect(detail).to_have_attribute("data-loaded-job", second.id)
+    await detail.get_by_role("button", name="取消", exact=True).click()
+    await expect(page.locator("#destructive-description")).to_contain_text(second.id[-8:])
+    await page.click("#confirm-destructive")
+    await expect(detail).to_contain_text("此任务已取消")
+    assert ("POST", f"/api/jobs/{first.id}/cancel") not in calls
+    assert service.database.get_job(first.id).status == JobStatus.QUEUED
+
+
+async def test_jobs_pagination_preserves_filter_and_back_navigation(ui):
+    page, service, _, _ = ui
+    for i in range(51):
+        service.database.create_job(
+            CaptureRequest(share_text=f"任务 {i}"), status=JobStatus.COMPLETED
+        )
+    await page.goto("http://testserver/jobs?status=completed")
+    await expect(page.locator(".job-row")).to_have_count(50)
+    await expect(page.locator("#jobs-previous")).to_be_disabled()
+    await page.click("#jobs-next")
+    await expect(page.locator(".job-row")).to_have_count(1)
+    await expect(page.locator("#jobs-next")).to_be_disabled()
+    url = page.url
+    await page.locator(".job-title-link").click()
+    await expect(page.locator(".job-detail-summary")).to_be_visible()
+    detail = page.url
+    await page.click("#back-jobs")
+    await expect(page).to_have_url(url)
+    await expect(page.locator(".job-title-link")).to_be_focused()
+    await page.go_back()
+    await expect(page).to_have_url(detail)
+
+
+async def test_favorite_cache_keeps_saved_choices_and_resets_removed_batch(ui):
+    page, service, _, _ = ui
+    keep = await scan(service, snapshot(kinds=[(A, "video")]))
+    inherited = await scan(service, snapshot(kinds=[(A, "video")]), select=False)
+    remove = await scan(
+        service, snapshot(kinds=[("7111222233334400000", "video")]), select=False,
+        update_mode="full",
+    )
+    await page.goto(f"http://testserver/imports/favorites?job={remove.id}")
+    await expect(page.locator("#favorites-items input")).to_have_count(1)
+    await page.click(".fav-advanced summary")
+    await page.click("#favorites-clear-cache")
+    await expect(page.locator("#destructive-description")).to_contain_text(remove.id[-8:])
+    await page.click("#confirm-destructive")
+    await expect(page).to_have_url("http://testserver/imports/favorites")
+    await expect(page.locator("#favorites-items input")).to_have_count(0)
+    await expect(page.locator("#favorites-select-all")).to_be_disabled()
+    await expect(page.locator("#favorites-history option")).to_have_count(3)
+    assert service.favorites.get(keep.id)["summary"]["selected"] == 1
+    assert service.favorites.get(inherited.id)["summary"]["selected"] == 1
+    assert remove.id not in service.favorites.store.parent_ids()
+
+
+async def test_creator_saved_selection_needs_current_inventory_before_confirm(ui):
+    from tests.test_creator import FakeCreatorAdapter, inventory_result
+
+    page, service, _, _ = ui
+    inventory = inventory_result(*[str(7111222233334400000 + i) for i in range(52)])
+    service.creator_adapter = FakeCreatorAdapter(inventory)
+    job = await service.process_claimed_job(
+        service.capture_douyin_creator(inventory.profile.canonical_url)
+    )
+    await page.goto(f"http://testserver/imports/creators?job={job.id}")
+    checkboxes = page.locator("#creator-items input")
+    await expect(checkboxes).to_have_count(50)
+    await expect(page.locator("#creator-previous")).to_be_disabled()
+    await checkboxes.first.check()
+    await expect(page.locator("#creator-selected-count")).to_contain_text("待决定 51")
+    await page.click("#creator-next")
+    await expect(checkboxes).to_have_count(2)
+    await expect(page.locator("#creator-next")).to_be_disabled()
+    await checkboxes.last.check()
+    await expect(page.locator("#creator-selected-count")).to_contain_text("已选 2")
+    await page.route(
+        f"**/api/creator-imports/{job.id}?*",
+        lambda route: route.fulfill(status=503, json={"detail": "加载失败"}),
+        times=1,
+    )
+    await page.click("#creator-skip-pending")
+    await expect(page.locator("#creator-read-error")).to_contain_text("选择已保存")
+    await expect(page.locator("#creator-confirm")).to_be_disabled()
+    await page.click("#creator-reload")
+    await expect(page.locator("#creator-confirm")).to_be_enabled()
+    await expect(checkboxes.last).to_be_checked()
+    await page.click("#creator-previous")
+    await expect(checkboxes).to_have_count(50)
+    await expect(checkboxes.first).to_be_checked()
+    summary = service.get_creator_inventory(job.id)["summary"]
+    assert (summary["selected"], summary["skipped"], summary["pending"]) == (2, 50, 0)
+    await page.click("#creator-confirm")
+    await expect(page).to_have_url(f"http://testserver/jobs/{job.id}")
+    child_ids = service.database.get_job(job.id).result["child_job_ids"]
+    assert len(child_ids) == 2
+    service.database.update_job(child_ids[0], status=JobStatus.AWAITING_AGENT_ANALYSIS)
+    service.refresh_creator_parent(job.id)
+    await page.goto(f"http://testserver/imports/creators?job={job.id}")
+    await expect(page.locator("#creator-status")).to_contain_text("正在处理所选作品")
+    await expect(page.locator("#creator-summary")).to_contain_text("待 Agent 接续 1")
+    await expect(page.locator("#creator-focus-copy")).not_to_contain_text("正在清点")
+    await expect(page.locator("#creator-confirm")).to_be_hidden()
+
+
+async def test_creator_search_ignores_out_of_order_responses_and_resets_on_clear(ui):
+    from tests.test_creator import FakeCreatorAdapter, inventory_result
+
+    page, service, _, _ = ui
+    inventory = inventory_result(*[str(7111222233334400000 + i) for i in range(20)])
+    service.creator_adapter = FakeCreatorAdapter(inventory)
+    job = await service.process_claimed_job(
+        service.capture_douyin_creator(inventory.profile.canonical_url)
+    )
+    await page.goto(f"http://testserver/imports/creators?job={job.id}")
+    rows = page.locator("#creator-items input")
+    await expect(rows).to_have_count(20)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def hold_first(route):
+        started.set()
+        await release.wait()
+        await route.fallback()
+
+    await page.route(f"**/api/creator-imports/{job.id}?*", hold_first, times=1)
+    query = page.locator("#creator-query")
+    try:
+        await query.fill("作品 1")
+        await query.press("Enter")
+        await asyncio.wait_for(started.wait(), 3)
+        await query.fill("作品 20")
+        await query.press("Enter")
+        await expect(rows).to_have_count(1)
+    finally:
+        async with page.expect_request_finished(
+            lambda request: urlsplit(request.url).path == f"/api/creator-imports/{job.id}"
+        ):
+            release.set()
+    await expect(rows).to_have_count(1)
+    await expect(page.locator("#creator-items")).to_contain_text("作品 20")
+    await query.clear()
+    await expect(rows).to_have_count(20)
 
 
 async def test_switching_creator_batch_blocks_old_selection_until_new_list_loads(ui):

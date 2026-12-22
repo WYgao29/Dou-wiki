@@ -482,6 +482,28 @@ async def test_switching_history_flushes_the_previous_jobs_pending_choices(ux_ui
     assert ux_ui.states["bulk"]["summary"]["selected"] == 35
 
 
+async def test_failed_history_switch_cannot_change_the_old_or_new_batch(ux_ui):
+    await ux_ui.open()
+    page = ux_ui.page
+    await page.route(
+        "**/api/favorites/imports/bulk?*",
+        lambda route: route.fulfill(status=503, json={"detail": "新批次读取失败"}),
+        times=1,
+    )
+    await page.locator(".fav-advanced > summary").click()
+    await page.locator("#favorites-history").select_option("bulk")
+    await expect(page.locator("#favorites-error")).to_contain_text("新批次读取失败")
+    await expect(page.locator("#favorites-items input")).to_have_count(0)
+    for name in ("stop", "delete-history", "confirm"):
+        await expect(page.locator("#favorites-" + name)).to_be_disabled()
+    await page.locator("#favorites-reload-batch").click()
+    await expect(page.locator("#favorites-items input:checked")).to_have_count(35)
+    await page.locator("#favorites-stop").click()
+    await expect(page.locator("#destructive-description")).to_contain_text("批次 bulk")
+    await page.keyboard.press("Escape")
+    assert not [call for call in ux_ui.calls if call["path"].endswith("/cancel")]
+
+
 async def test_cancelled_elsewhere_does_not_trap_unsaved_choices(ux_ui):
     await ux_ui.open()
     await ux_ui.page.locator("#favorites-items input[data-work]").nth(1).check()

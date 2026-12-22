@@ -95,6 +95,18 @@
     return parts.join(" · ");
   }
 
+  function rebuildErrors(report) {
+    const labels = {entry: "资料", creator: "博主", collection: "合集", topic: "专题", artifact: "专题成果"};
+    return Object.entries(labels).flatMap(([key, label]) =>
+      (report?.[key + "_errors"] || []).map((item) => {
+        const file = String(item.path || "").split("/").pop() || "未命名文件";
+        const reason = /不存在|未找到|FileNotFound/.test(item.error) ? "请检查引用的资料是否存在"
+          : /重复|冲突/.test(item.error) ? "请检查重复记录或冲突"
+          : "请检查文件格式和必填字段";
+        return label + " · " + file + " — " + reason;
+      }));
+  }
+
   function renderPreview(target, result) {
     const box = D.node("div", null, "system-preview");
     box.append(D.node("p", result.executed ? "已执行" : "预览，尚未改动文件", "system-preview-kicker"));
@@ -106,7 +118,18 @@
     box.append(lists);
     const extra = reportCopy(result.report);
     if (extra) box.append(D.node("p", extra, "hint-copy"));
+    const issues = rebuildErrors(result.report);
+    if (issues.length) {
+      const warning = D.node("div", null, "callout-error dialog-error");
+      warning.setAttribute("role", "alert");
+      warning.append(D.node("strong", "发现 " + issues.length + " 处错误，暂不能重建。修复后请重新预览。"));
+      const list = D.node("ul");
+      for (const issue of issues) list.append(D.node("li", issue));
+      warning.append(list);
+      box.prepend(warning);
+    }
     target.replaceChildren(box);
+    return issues.length === 0;
   }
 
   function renderHealth(health, storage) {
@@ -248,32 +271,37 @@
       await load();
     },
   ));
-  D.$("system-rebuild-preview")?.addEventListener("click", () => withButton(
-    D.$("system-rebuild-preview"),
-    async () => {
-      renderPreview(
-        D.$("system-rebuild-result"),
-        await D.api("/api/system/rebuild", {method: "POST", body: JSON.stringify({confirmed: false})}),
-      );
-    },
-  ));
-  D.$("system-rebuild-apply")?.addEventListener("click", () => withButton(
-    D.$("system-rebuild-apply"),
-    async () => {
+  const previewButton = D.$("system-rebuild-preview");
+  const rebuildButton = D.$("system-rebuild-apply");
+  const rebuildTarget = D.$("system-rebuild-result");
+  async function rebuild(ask) {
+    if (previewButton.disabled) return;
+    previewButton.disabled = rebuildButton.disabled = true;
+    let blocked = true;
+    try {
       const preview = await D.api("/api/system/rebuild", {method: "POST", body: JSON.stringify({confirmed: false})});
+      blocked = !renderPreview(rebuildTarget, preview);
+      if (blocked || !ask || location.pathname !== "/settings/system") return;
       const ok = await D.confirmDanger({
         title: "确认重建数据库？",
-        description: `将删除：${(preview.will_delete || []).join("；") || "无"}。保留：${(preview.will_keep || []).join("；") || "无"}。`,
+        description: "将替换" + preview.will_delete.join("、") + "，保留" + preview.will_keep.join("、") + "。",
         confirmLabel: "重建数据库",
       });
-      if (!ok) return;
-      renderPreview(
-        D.$("system-rebuild-result"),
-        await D.api("/api/system/rebuild", {method: "POST", body: JSON.stringify({confirmed: true})}),
-      );
+      if (!ok || location.pathname !== "/settings/system") return;
+      renderPreview(rebuildTarget, await D.api("/api/system/rebuild", {
+        method: "POST", body: JSON.stringify({confirmed: true}),
+      }));
       D.toast("重建已执行");
-    },
-  ));
+    } catch (error) {
+      blocked = true;
+      rebuildTarget.replaceChildren(D.node("p", error.message + " 请重新预览后再试。", "dialog-error"));
+    } finally {
+      previewButton.disabled = false;
+      rebuildButton.disabled = blocked;
+    }
+  }
+  previewButton?.addEventListener("click", () => rebuild(false));
+  rebuildButton?.addEventListener("click", () => rebuild(true));
   D.$("system-reload-worker")?.addEventListener("click", () => withButton(
     D.$("system-reload-worker"),
     async () => {
