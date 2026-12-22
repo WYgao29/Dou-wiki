@@ -142,7 +142,7 @@ uv pip install --python /absolute/path/douyin-runtime/bin/python --no-deps /abso
 
 Playwright 浏览器单独执行 `python -m playwright install chromium` 安装（自定义来源设置 `PLAYWRIGHT_DOWNLOAD_HOST`）。详见 [`docs/agents/quickstart.md`](docs/agents/quickstart.md)。
 
-升级后重启 Web 和 Worker，重新连接 MCP。在「设置 → 系统设置 → 运行状态」核对网页和后台构建编号，
+升级时重启 Web 和 Worker。已使用[本机 MCP 连接管理程序](docs/local-mcp-upgrades.md)的客户端保留连接，程序会自动切换并验收兼容版本。直接连接的客户端仍需重连。在「设置 → 系统设置 → 运行状态」核对网页和后台构建编号，
 再与 MCP `doctor` 的 `build.build_id` 比较。`-dirty` 表示构建时有未提交改动或安装文件发生了变化。
 未收到新版 Worker 心跳时，后台编号显示「未记录」。
 

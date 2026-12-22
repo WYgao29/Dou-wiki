@@ -145,7 +145,9 @@ uv pip install --python /absolute/path/douyin-runtime/bin/python --no-deps /abso
 
 Install the Playwright browser separately with `python -m playwright install chromium` (`PLAYWRIGHT_DOWNLOAD_HOST` for a custom source). See [`docs/agents/quickstart.md`](docs/agents/quickstart.md).
 
-After an upgrade, restart the Web UI and worker and reconnect MCP. Compare the Web and worker
+After an upgrade, restart the Web UI and worker. For the [managed local MCP launcher](docs/local-mcp-upgrades.md),
+keep the client connection open and let the launcher switch and verify compatible builds.
+Direct STDIO clients still need to reconnect. Compare the Web and worker
 build IDs in System Settings with `build.build_id` from the MCP `doctor` tool. A `-dirty` suffix
 indicates uncommitted changes at build time or modified files in the installed package.
 A worker that has not yet reported a build ID is shown as unknown.

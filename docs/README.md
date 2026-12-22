@@ -8,6 +8,7 @@
 | [项目结构与处理流程](architecture.md) | 入口、分析模式、模块职责、数据落点与开发验证 |
 | [检索评测](retrieval-evaluation.md) | 30 个固定问题、原文定位、误引检查及性能复测 |
 | [MCP 自助接入入口](agents/README.md) | 与客户端无关的配置步骤、参数契约和仓库外验收记录 |
+| [本机 MCP 升级流程](local-mcp-upgrades.md) | 保留客户端连接、核对运行版本、处理升级中断和接口变化 |
 | [Gateway Agent 接入指南](gateway-agents.md) | MCP 接入、校正分析、批量选择与事件接续 |
 | [收藏批量导入](favorites-import.md) | MCP 新建、Web 已有批次管理与历史验证边界 |
 | [按日收藏核验与启用条件](design/2026-12-21-favorites-daily-sync-verification.md) | 版本 17 的只读证据、离线验收与待实测项 |

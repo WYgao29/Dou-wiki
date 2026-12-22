@@ -38,3 +38,5 @@
 正式验证入口见 [README](README.md)与[开发验证](docs/architecture.md#开发验证)：`uv run ruff check src tests`、`uv run pytest -q -m 'not live'`；浏览器脚本和发行包验收见[Web 验证](docs/web-ui-design-system.md#验证)与 README。按改动范围选择检查，不为文档改动扩大完整功能回归；真实网络和账号验证需显式选择。
 
 本机 Web、Worker、维护服务和当前 Codex MCP 连接均使用仓库外的独立 runtime，实际路径以安装配置和运行探针为准。升级后需重新连接旧客户端会话并核对实际解释器。原仓库 `.venv` 继续保留；维护时先核对实际安装配置，不删除或移动已安装环境，不在现用环境盲目同步依赖。打包安装验收使用独立临时环境。用户未提交内容及 Git 暂存状态按全局规则保留。
+
+本机升级先检查 MCP 启动参数。已使用 `local_mcp.py serve` 时，按[本机 MCP 升级流程](docs/local-mcp-upgrades.md)用 `upgrade` 包住原有安装和服务重启步骤。保留管理进程及其子进程，由管理程序完成重连。升级后核对原会话的验证结果，从当前对话实际调用 `doctor`。不要运行历史部署记录中按进程号停止 MCP 的脚本。

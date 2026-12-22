@@ -52,7 +52,7 @@ flowchart LR
 
 0.2.0 不迁移旧版状态库，旧 provider/local 分析配置也不会自动切换。安装与新库由维护流程准备，接入 Agent 不自行删除旧库或同步现用环境。Web 只管理已有批次、任务与知识，不能代替 Agent 分析或唤醒已结束的对话；业务 CLI、Web 新建、聊天、模型设置及专题自动生成均已停用，详见[README](../README.md)。
 
-服务提供 54 个工具，其中三个用于设置博主日报、查询订阅和读取日报。升级后退出旧 STDIO 进程并重新连接，读取最新 `tools/list`、instructions 和规则。四个运行入口应使用同一独立 runtime，启动模板见[接入契约](agents/integration-contract.md#stdio-启动契约)。
+以当前 `tools/list` 为准。直接连接的客户端升级后重新连接并读取最新工具、instructions 和规则。使用[本机连接管理程序](local-mcp-upgrades.md)时保留客户端连接，由程序重新初始化服务、校验工具和说明，并在兼容时切换子进程。四个运行入口应使用同一独立 runtime，启动模板见[接入契约](agents/integration-contract.md#stdio-启动契约)。
 
 ## Agent 必须执行的工具顺序
 
