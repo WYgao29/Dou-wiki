@@ -139,7 +139,7 @@ def render_daily_report(conn, report) -> tuple[str, JobStatus]:
                       CASE WHEN e.id IS NULL THEN j.artifacts_json END AS materials
                FROM creator_daily_work_refs w
                LEFT JOIN entries e ON e.video_id=w.work_id
-               LEFT JOIN jobs j ON j.id=w.child_job_id
+               LEFT JOIN jobs_v17 j ON j.id=w.child_job_id
                WHERE w.job_id=? ORDER BY julianday(w.published_at) DESC,w.work_id DESC""",
             (scan["job_id"],),
         )

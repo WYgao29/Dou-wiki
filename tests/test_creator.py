@@ -390,7 +390,7 @@ async def test_creator_completion_event_failure_rolls_back_confirmation(creator_
     pending = service.list_job_events()
     with service.database.connect() as conn:
         conn.execute(
-            """CREATE TRIGGER fail_completion_event BEFORE INSERT ON job_events
+            """CREATE TRIGGER fail_completion_event BEFORE INSERT ON job_events_v17
                WHEN NEW.status='completed' BEGIN
                  SELECT RAISE(ABORT, 'event insert failed');
                END"""

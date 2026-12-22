@@ -1160,7 +1160,7 @@ async def test_upgrade_recovers_reused_entries_and_unnotified_ready_report(daily
         # Reproduce the older schema, which had no per-report delivery or per-item reuse receipt.
         conn.execute("DROP TABLE creator_daily_deliveries")
         conn.execute("DROP TABLE creator_daily_reused_entries")
-        conn.execute("DELETE FROM jobs WHERE kind='creator_daily_report'")
+        conn.execute("DELETE FROM jobs_v17 WHERE kind='creator_daily_report'")
     service.database.initialize()
     assert reports.get() == original
     with service.database.connect() as conn:
@@ -2358,7 +2358,7 @@ asyncio.run(Worker(s).run_once())
     assert child.returncode == 73, child.stderr
     # Advance the dead worker's lease to its expiry so the usual recovery runs immediately.
     with service.database.connect() as conn:
-        conn.execute("UPDATE jobs SET lease_expires_at='2000-01-01' WHERE id=?", (source_id,))
+        conn.execute("UPDATE jobs_v17 SET lease_expires_at='2000-01-01' WHERE id=?", (source_id,))
     profile = None if numeric else {"user": {"sec_uid": "creator-alice", "aweme_count": 0}}
     empty = ReportProfilePage([(0, {"has_more": 0, "aweme_list": []})], profile=profile)
     serve_pages(service, iter([empty]))

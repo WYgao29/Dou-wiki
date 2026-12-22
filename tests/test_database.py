@@ -31,7 +31,7 @@ def test_empty_schema_has_no_chat_tables(tmp_path):
     database.initialize()
     database.initialize()
     with database.connect() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 16
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 17
         tables = {
             row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
         }
@@ -42,7 +42,7 @@ def test_empty_schema_has_no_chat_tables(tmp_path):
         )
 
 
-@pytest.mark.parametrize("version", [0, 1, 15, 17])
+@pytest.mark.parametrize("version", [0, 1, 15, 16, 18])
 def test_legacy_state_is_rejected_without_migration(tmp_path, version):
     from douyin_wiki.errors import JobStateError
 
@@ -67,7 +67,7 @@ def _initialize_fresh_gateway_database(path, start, results, share_text):
     results.put(job.id)
 
 
-def test_concurrent_fresh_initialization_keeps_schema_16(tmp_path):
+def test_concurrent_fresh_initialization_keeps_schema_17(tmp_path):
     import multiprocessing
 
     context = multiprocessing.get_context("spawn")
@@ -92,7 +92,7 @@ def test_concurrent_fresh_initialization_keeps_schema_16(tmp_path):
         database = Database(path)
         assert {job.id for job in database.list_jobs()} == job_ids
         with database.connect() as conn:
-            assert conn.execute("PRAGMA user_version").fetchone()[0] == 16
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == 17
     finally:
         for process in processes:
             if process.is_alive():
@@ -172,7 +172,7 @@ def test_immediate_cancel_event_failure_rolls_back_transition(tmp_path):
     pending = database.list_job_events()
     with database.connect() as conn:
         conn.execute(
-            """CREATE TRIGGER fail_cancel_event BEFORE INSERT ON job_events
+            """CREATE TRIGGER fail_cancel_event BEFORE INSERT ON job_events_v17
                WHEN NEW.status='cancelled' BEGIN
                  SELECT RAISE(ABORT, 'event insert failed');
                END"""
@@ -299,8 +299,8 @@ def test_replace_knowledge_cache_rolls_back_every_projection_on_restore_failure(
                 "topic_sources",
                 "topic_artifacts",
                 "index_metadata",
-                "jobs",
-                "job_events",
+                "jobs_v17",
+                "job_events_v17",
                 "creator_run_items",
                 "maintenance_runs",
             )
@@ -365,8 +365,8 @@ def test_replace_knowledge_cache_rolls_back_every_projection_on_restore_failure(
         preserved_after_success = {
             table: [dict(row) for row in conn.execute(f"SELECT * FROM {table}")]
             for table in (
-                "jobs",
-                "job_events",
+                "jobs_v17",
+                "job_events_v17",
                 "creator_run_items",
                 "maintenance_runs",
             )
@@ -557,7 +557,9 @@ def test_stale_worker_cannot_update_or_unlock_new_owner(tmp_path: Path) -> None:
     current = database.get_job(job.id)
     assert current.status == JobStatus.QUEUED
     with database.connect() as connection:
-        owner = connection.execute("SELECT lock_owner FROM jobs WHERE id=?", (job.id,)).fetchone()
+        owner = connection.execute(
+            "SELECT lock_owner FROM jobs_v17 WHERE id=?", (job.id,)
+        ).fetchone()
     assert owner["lock_owner"] == "worker-b"
 
 

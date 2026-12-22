@@ -148,7 +148,7 @@ class CollectionService:
             children = {
                 r["id"]: self.database._job_from_row(r)
                 for r in conn.execute(
-                    "SELECT j.* FROM jobs j JOIN collection_run_items c ON "
+                    "SELECT j.* FROM jobs_v17 j JOIN collection_run_items c ON "
                     "c.child_id=j.id WHERE c.parent_id=?",
                     (job_id,),
                 )
@@ -433,7 +433,7 @@ class CollectionService:
             ids = [
                 r[0]
                 for r in conn.execute(
-                    "SELECT c.parent_id FROM collection_runs c JOIN jobs j "
+                    "SELECT c.parent_id FROM collection_runs c JOIN jobs_v17 j "
                     "ON j.id=c.parent_id WHERE NOT json_extract(j.artifacts_json,'$.user_deleted') "
                     "OR json_extract(j.artifacts_json,'$.user_deleted') IS NULL "
                     "ORDER BY j.created_at DESC LIMIT ?",

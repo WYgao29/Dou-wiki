@@ -46,7 +46,7 @@ def test_delayed_retry_does_not_clear_active_claim(service, monkeypatch):
     assert db.get_job(job.id) == before
     with db.connect() as conn:
         owner = conn.execute(
-            "SELECT lock_owner FROM jobs WHERE id=?", (job.id,)
+            "SELECT lock_owner FROM jobs_v17 WHERE id=?", (job.id,)
         ).fetchone()[0]
         assert owner == "active-worker"
 

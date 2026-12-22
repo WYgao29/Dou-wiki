@@ -115,6 +115,9 @@ class DouyinWikiService(
             self,
             favorites_adapter or DouyinFavoritesAdapter(config.media, config.browser_profile_dir),
         )
+        from .favorites_daily import FavoritesDaily
+
+        self.favorites_daily = FavoritesDaily(self)
         from .adapters.collection import DouyinCollectionAdapter
         from .collections import CollectionService
 
@@ -213,11 +216,13 @@ class DouyinWikiService(
 
     async def authenticate_douyin(self, *, timeout_seconds: int = 600) -> dict[str, Any]:
         await self.image_note_downloader.authenticate(timeout_seconds=timeout_seconds)
+        self.favorites_daily.access.login_changed()
         check = await self.image_note_downloader.check_auth()
         return check.model_dump(mode="json")
 
     async def authenticate_video(self) -> dict[str, Any]:
         check = await self.downloader.authenticate()
+        self.favorites_daily.access.login_changed()
         return check.model_dump(mode="json")
 
     async def check_auth_scope(
@@ -393,6 +398,11 @@ class DouyinWikiService(
         job = self.database.get_job(job_id)
         if job.artifacts.get("user_deleted"):
             raise JobStateError("任务已删除")
+        if (
+            job.kind == "favorites_import"
+            and job.artifacts.get("favorites_options", {}).get("source") in {"daily", "backfill"}
+        ):
+            return self.favorites_daily.retry(job)
         if job.error_code == "live_photo_unsupported":
             raise JobStateError("当前版本不支持 Live Photo，重试不会得到动态内容。")
         if error_blocks_retry(job):

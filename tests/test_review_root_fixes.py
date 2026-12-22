@@ -59,7 +59,7 @@ async def test_stale_creator_worker_cannot_publish_profile_inventory_or_media(se
         updated = original_update(job_id, **kwargs)
         if kwargs.get("status") == JobStatus.INVENTORYING:
             with service.database.connect() as conn:
-                conn.execute("UPDATE jobs SET lock_owner=? WHERE id=?", ("new-worker", job_id))
+                conn.execute("UPDATE jobs_v17 SET lock_owner=? WHERE id=?", ("new-worker", job_id))
         return updated
 
     monkeypatch.setattr(service.database, "update_job", update_then_transfer)
@@ -73,7 +73,7 @@ async def test_stale_creator_worker_cannot_publish_profile_inventory_or_media(se
     assert not list((service.config.vault_path / "creators").rglob("*.jpg"))
     assert not list((service.config.vault_path / "creators").rglob("*.md"))
     with service.database.connect() as conn:
-        row = conn.execute("SELECT lock_owner FROM jobs WHERE id=?", (claimed.id,)).fetchone()
+        row = conn.execute("SELECT lock_owner FROM jobs_v17 WHERE id=?", (claimed.id,)).fetchone()
         assert row[0] == "new-worker"
 
 

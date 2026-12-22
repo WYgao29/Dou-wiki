@@ -1,5 +1,15 @@
 # 项目结构与处理流程
 
+## 按日收藏与版本隔离
+
+本地构建仅创建空的版本 17 状态库或打开通过校验的 17 库。下文版本 16 指原有发行版。禁止两个版本共用运行中的知识库。普通启动不会迁移旧库。专用离线转换接口要求独占维护、静止进程清单和成套恢复点。首次开放写入后禁止退回 16，只能保持 17 只读维护并由兼容版本恢复。
+
+`state_guard.py` 校验实体表、触发器、库标识和运行代次。`state_upgrade.py` 负责停服后的离线转换与回退。SQLite 无法阻止旧进程独立改写文件，因此进程停用检查、知识库文件锁和配套备份均不可省略。双版本离线验证入口为 `uv run --no-sync python scripts/verify_favorites_state_versions.py`，使用本机缓存构建原版和工作树候选版，只操作临时目录。
+
+`favorites_verification.py` 核对本机两个午夜的只读报告。`favorites_access.py` 在配置明确允许且报告合格后，按需通过 `adapters/favorites_time_browser.py` 打开临时会话副本，核对原账号。查询、停用和空闲轮询不打开浏览器。默认配置禁止按日读取，实际收藏日和可见性仍待[只读核验](design/2026-12-21-favorites-daily-sync-verification.md)。
+
+`favorites_time.py` 配对请求游标和作品，核验跨日样本并保存两遍进度。`favorites_daily.py` 处理调度和补录。`favorites_daily_store.py` 在同一事务内核对租约、证据、时段、进度版本并写入关联、采集任务及回执。日期历史保存在状态库，单独恢复笔记无法还原。锁的顺序为专用浏览器、资料操作、状态库写事务。重试日期清点时先释放资料操作锁，再核对账号和任务版本。验收条件见[按日收藏设计](design/2026-12-21-favorites-daily-sync.md)。
+
 ## 入口与分析模式
 
 0.2.0 通过 MCP 创建业务请求，由 `DouyinWikiService` 写入持久任务。Web 管理已有批次和任务、阅读资料、灵感和专题笔记；CLI 保留安装、授权、运行和维护。业务 CLI 及 Web 新建请求已停用。

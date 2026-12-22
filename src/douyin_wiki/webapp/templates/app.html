@@ -128,6 +128,16 @@
 
         <header class="view-header"><div class="view-header-left"></div><nav class="page-crumb" aria-label="页面位置"><a class="text-button" href="/imports" data-route="/imports">导入内容</a><span class="page-crumb-sep" aria-hidden="true">/</span><h1 id="favorites-title">导入抖音收藏</h1></nav><div class="view-header-right"></div></header>
         <section class="operation-section"><p class="hint-copy" title="已有收藏记录可以继续管理。新建导入请交给外部 Agent。">已有收藏记录可以继续管理。新建导入请交给外部 Agent。</p><p id="favorites-auth-state" class="hint-copy"></p></section>
+        <details id="favorites-daily" class="favorites-daily">
+          <summary>按收藏日期查看视频</summary>
+          <div class="fav-toolbar">
+            <label class="fav-field">收藏日期<input type="date" id="favorites-daily-day"></label>
+            <button type="button" id="favorites-daily-refresh" class="secondary-button is-sm">刷新进度</button>
+            <span class="hint-copy" id="favorites-daily-subscription"></span>
+          </div>
+          <div aria-live="polite" id="favorites-daily-status"></div>
+          <div id="favorites-daily-items"></div>
+        </details>
         <section class="operation-section fav-status" aria-live="polite"><svg class="import-idle-icon" aria-hidden="true"><use href="/static/icons.svg?v={{ web_version }}#inbox"></use></svg>
           <h2 id="favorites-status">尚未开始更新</h2>
           <p id="favorites-waits"></p>

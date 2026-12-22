@@ -51,6 +51,12 @@ class Worker:
             await asyncio.to_thread(self.service.daily_reports.tick, blocking=False)
         except Exception as exc:
             sys.stderr.write(f"博主日报更新失败，后台将重试。{type(exc).__name__}: {exc}\n")
+        sync = getattr(self.service, "favorites_daily", None)
+        if sync is not None and (sync.reader is not None or sync.access.enabled):
+            try:
+                await asyncio.to_thread(sync.tick)
+            except Exception as exc:
+                sys.stderr.write(f"收藏日期检查失败。{type(exc).__name__}\n")
 
     def _recover_jobs(self, *, startup: bool = False) -> None:
         recovered = self.service.database.recover_expired_jobs()

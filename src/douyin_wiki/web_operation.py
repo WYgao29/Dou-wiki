@@ -142,7 +142,7 @@ class WebOperationService:
                 chunk = unique_ids[start : start + 400]
                 placeholders = ",".join("?" for _ in chunk)
                 rows = conn.execute(
-                    f"SELECT id, result_json FROM jobs WHERE id IN ({placeholders})",
+                    f"SELECT id, result_json FROM jobs_v17 WHERE id IN ({placeholders})",
                     chunk,
                 ).fetchall()
                 raw_results.update({row["id"]: row["result_json"] for row in rows})
@@ -277,13 +277,14 @@ class WebOperationService:
             favorite_ids = [
                 row[0]
                 for row in conn.execute(
-                    "SELECT id FROM jobs WHERE kind='favorites_import' ORDER BY created_at DESC"
+                    "SELECT id FROM jobs_v17 WHERE kind='favorites_import' ORDER BY created_at DESC"
                 )
             ]
             collection_ids = [
                 row[0]
                 for row in conn.execute(
-                    "SELECT id FROM jobs WHERE kind='collection_import' ORDER BY created_at DESC"
+                    "SELECT id FROM jobs_v17 WHERE kind='collection_import'"
+                    " ORDER BY created_at DESC"
                 )
             ]
         for job_id in favorite_ids:
@@ -880,9 +881,11 @@ class WebOperationService:
 
     def clear_favorites_cache(self, *, confirmed: bool) -> dict[str, Any]:
         removable: list[tuple[str, Any]] = []
-        for job_id in self.core.favorites.store.parent_ids(limit=200):
+        for job_id in self.core.favorites.store.parent_ids(limit=200, manual_only=True):
             job = self.core.database.get_job(job_id)
             run = self.core.favorites.store.load(job_id)
+            if run["options"].get("source", "manual") != "manual":
+                continue
             if job.status in RUNNING_STATUSES:
                 continue
             keep_confirmed = TERMINAL_STATUSES | {JobStatus.NEEDS_SELECTION}

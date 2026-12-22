@@ -30,7 +30,7 @@ pytestmark = pytest.mark.usefixtures("isolated_home")
 runner = CliRunner()
 
 
-@pytest.mark.parametrize("version", [0, 15, 17])
+@pytest.mark.parametrize("version", [0, 15, 16, 18])
 @pytest.mark.parametrize(
     "entrypoint", ["initialize", "initialize_without_git", "initialize_runtime"]
 )
@@ -85,7 +85,7 @@ def test_service_rejects_unsupported_state_before_touching_vault(
         }
 
     before = snapshot()
-    with pytest.raises(JobStateError, match="只接受空库或版本 16"):
+    with pytest.raises(JobStateError, match="只接受空库或版本 17"):
         if entrypoint == "initialize_without_git":
             service.initialize(initialize_git=False)
         else:

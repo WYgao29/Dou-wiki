@@ -37,7 +37,7 @@ class CaptureSharing:
             conn.execute("BEGIN IMMEDIATE")
             self.database.assert_job_claim(conn, job_id)
             current = self.database._job_from_row(
-                conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+                conn.execute("SELECT * FROM jobs_v17 WHERE id=?", (job_id,)).fetchone()
             )
             if not live(current):
                 raise JobCancelledError("任务已请求取消")
@@ -46,7 +46,7 @@ class CaptureSharing:
                 return None
             matching = [
                 job for row in conn.execute(
-                    "SELECT * FROM jobs WHERE kind='capture' ORDER BY created_at,id"
+                    "SELECT * FROM jobs_v17 WHERE kind='capture' ORDER BY created_at,id"
                 )
                 if live(job := self.database._job_from_row(row))
                 and not job.artifacts.get("shared_capture_job_id")
@@ -67,7 +67,8 @@ class CaptureSharing:
                 "message": "等待正在处理的同一作品",
             }
             conn.execute(
-                "UPDATE jobs SET status=?,progress=?,artifacts_json=?,result_json=?,updated_at=?,"
+                "UPDATE jobs_v17 SET status=?,progress=?,artifacts_json=?,"
+                "result_json=?,updated_at=?,"
                 "locked_at=NULL,lock_owner=NULL,lease_expires_at=NULL WHERE id=?",
                 (
                     JobStatus.MONITORING.value, owner.progress,
@@ -77,7 +78,7 @@ class CaptureSharing:
             )
             # Flatten existing waiters if a queued executor itself joins a paused job.
             for row in conn.execute(
-                "SELECT * FROM jobs WHERE kind='capture' "
+                "SELECT * FROM jobs_v17 WHERE kind='capture' "
                 "AND json_extract(artifacts_json,'$.shared_capture_job_id')=?", (job_id,),
             ).fetchall():
                 follower = self.database._job_from_row(row)
@@ -86,7 +87,7 @@ class CaptureSharing:
                 follower.artifacts["shared_capture_job_id"] = owner.id
                 follower.result.update(result)
                 conn.execute(
-                    "UPDATE jobs SET artifacts_json=?,result_json=?,updated_at=? WHERE id=?",
+                    "UPDATE jobs_v17 SET artifacts_json=?,result_json=?,updated_at=? WHERE id=?",
                     (json.dumps(follower.artifacts, ensure_ascii=False),
                      json.dumps(follower.result, ensure_ascii=False), iso_now(), follower.id),
                 )
@@ -96,13 +97,13 @@ class CaptureSharing:
     @staticmethod
     def _repoint_batches(conn, old_id, owner_id):
         for table, column in (
-            ("collection_run_items", "child_id"), ("favorites_items", "child_id"),
+            ("collection_run_items", "child_id"), ("favorites_items_v17", "child_id"),
             ("creator_run_items", "child_job_id"), ("creator_works", "last_job_id"),
         ):
             conn.execute(f"UPDATE {table} SET {column}=? WHERE {column}=?", (owner_id, old_id))
         # Creator aggregation also supports historical result-only associations.
         for row in conn.execute(
-            "SELECT id,result_json FROM jobs "
+            "SELECT id,result_json FROM jobs_v17 "
             "WHERE kind IN ('creator_import','favorites_import','collection_import')"
         ).fetchall():
             result = json.loads(row["result_json"])
@@ -113,7 +114,7 @@ class CaptureSharing:
                 owner_id if child == old_id else child for child in ids
             ))
             conn.execute(
-                "UPDATE jobs SET result_json=?,updated_at=? WHERE id=?",
+                "UPDATE jobs_v17 SET result_json=?,updated_at=? WHERE id=?",
                 (json.dumps(result, ensure_ascii=False), iso_now(), row["id"]),
             )
 
@@ -121,7 +122,7 @@ class CaptureSharing:
         with self.database.connect() as conn:
             return [
                 self.database._job_from_row(row) for row in conn.execute(
-                    "SELECT * FROM jobs WHERE kind='capture' "
+                    "SELECT * FROM jobs_v17 WHERE kind='capture' "
                     "AND json_extract(artifacts_json,'$.shared_capture_job_id')=?", (owner_id,),
                 )
             ]
@@ -136,7 +137,7 @@ class CaptureSharing:
         """
         with self.database.connect() as conn:
             followers = [self.database._job_from_row(row) for row in conn.execute(
-                "SELECT * FROM jobs WHERE kind='capture' "
+                "SELECT * FROM jobs_v17 WHERE kind='capture' "
                 "AND json_extract(artifacts_json,'$.shared_capture_job_id') IS NOT NULL "
                 "AND (json_extract(artifacts_json,'$.creator_context.parent_job_id')=? "
                 "OR json_extract(artifacts_json,'$.favorites_context.parent_job_id')=? "
@@ -225,7 +226,7 @@ class CaptureSharing:
     def refresh_all(self):
         with self.database.connect() as conn:
             ids = [row[0] for row in conn.execute(
-                "SELECT id FROM jobs WHERE kind='capture' AND status=? "
+                "SELECT id FROM jobs_v17 WHERE kind='capture' AND status=? "
                 "AND json_extract(artifacts_json,'$.shared_capture_job_id') IS NOT NULL",
                 (JobStatus.MONITORING.value,),
             )]

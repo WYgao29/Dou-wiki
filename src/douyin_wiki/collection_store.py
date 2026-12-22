@@ -28,7 +28,7 @@ CREATE TABLE IF NOT EXISTS collection_works (
     PRIMARY KEY(mix_id,work_id)
 );
 CREATE TABLE IF NOT EXISTS collection_runs (
-    parent_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+    parent_id TEXT PRIMARY KEY REFERENCES jobs_v17(id) ON DELETE CASCADE,
     mix_id TEXT,
     generation INTEGER NOT NULL DEFAULT 0,
     snapshot_json TEXT NOT NULL DEFAULT '{}',
@@ -42,7 +42,7 @@ CREATE TABLE IF NOT EXISTS collection_run_items (
     position INTEGER NOT NULL,
     data_json TEXT NOT NULL,
     decision TEXT NOT NULL DEFAULT 'pending' CHECK(decision IN ('pending','selected','skipped')),
-    child_id TEXT REFERENCES jobs(id) ON DELETE SET NULL,
+    child_id TEXT REFERENCES jobs_v17(id) ON DELETE SET NULL,
     entry_id TEXT REFERENCES entries(id) ON DELETE SET NULL,
     PRIMARY KEY(parent_id,work_id)
 );
@@ -65,11 +65,12 @@ class CollectionStore:
     def _run(conn, job_id):
         row = conn.execute(
             "SELECT c.*,j.status,j.request_json,j.artifacts_json FROM collection_runs c "
-            "JOIN jobs j ON j.id=c.parent_id WHERE c.parent_id=? AND j.kind='collection_import'",
+            "JOIN jobs_v17 j ON j.id=c.parent_id"
+            " WHERE c.parent_id=? AND j.kind='collection_import'",
             (job_id,),
         ).fetchone()
         if row is None:
-            if conn.execute("SELECT 1 FROM jobs WHERE id=?", (job_id,)).fetchone() is None:
+            if conn.execute("SELECT 1 FROM jobs_v17 WHERE id=?", (job_id,)).fetchone() is None:
                 raise JobStateError("job not found")
             raise JobStateError("该任务不是合集导入任务")
         return {
@@ -284,7 +285,7 @@ class CollectionStore:
                 (int(accept_partial), job_id),
             )
             conn.execute(
-                "UPDATE jobs SET status=?,result_json=?,updated_at=? WHERE id=?",
+                "UPDATE jobs_v17 SET status=?,result_json=?,updated_at=? WHERE id=?",
                 (
                     JobStatus.MONITORING.value,
                     json.dumps(
@@ -310,9 +311,9 @@ class CollectionStore:
                 # Same rule as favorites: a finished batch is refreshed again only
                 # when a child is still running or changed after the parent.
                 sql += (
-                    " JOIN jobs j ON j.id=c.parent_id WHERE c.confirmed=1 AND (j.status NOT IN "
+                    " JOIN jobs_v17 j ON j.id=c.parent_id WHERE c.confirmed=1 AND (j.status NOT IN "
                     f"({_TERMINAL_SQL}) OR EXISTS ("
-                    "SELECT 1 FROM collection_run_items i JOIN jobs k ON k.id=i.child_id "
+                    "SELECT 1 FROM collection_run_items i JOIN jobs_v17 k ON k.id=i.child_id "
                     "WHERE i.parent_id=c.parent_id AND (k.updated_at>j.updated_at "
                     f"OR k.status NOT IN ({_TERMINAL_SQL}))))"
                 )
@@ -437,7 +438,8 @@ class CollectionStore:
             intact = entry is not None and entry_intact(entry)
             child = conn.execute(
                 "SELECT j.status,j.artifacts_json FROM collection_run_items i "
-                "JOIN collection_runs c ON c.parent_id=i.parent_id JOIN jobs j ON j.id=i.child_id "
+                "JOIN collection_runs c ON c.parent_id=i.parent_id"
+                " JOIN jobs_v17 j ON j.id=i.child_id "
                 "WHERE c.mix_id=? AND i.work_id=? AND c.confirmed=1 "
                 "ORDER BY j.created_at DESC LIMIT 1",
                 (mix_id, work.work_id),

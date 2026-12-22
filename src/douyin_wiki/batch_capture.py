@@ -39,7 +39,7 @@ def capture_keys(request: CaptureRequest, artifacts: dict) -> list[str]:
 
 def active_capture_jobs(conn) -> dict:
     active = {}
-    for row in conn.execute("SELECT * FROM jobs WHERE kind='capture' ORDER BY created_at"):
+    for row in conn.execute("SELECT * FROM jobs_v17 WHERE kind='capture' ORDER BY created_at"):
         if JobStatus(row["status"]) in TERMINAL:
             continue
         artifacts = json.loads(row["artifacts_json"])

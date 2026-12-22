@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -151,35 +150,27 @@ async def test_mixed_selection_changes_commit_in_one_transaction(service, monkey
     service.favorites.select(parent.id, selected=True, work_ids=[B])
     snapshots: list[dict[str, int]] = []
 
+    original_connect = service.database.connect
+
     @contextmanager
     def connect():
-        conn = sqlite3.connect(service.database.path, timeout=30)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys=ON")
         wrote = False
 
         def trace(sql: str) -> None:
             nonlocal wrote
             folded = " ".join(sql.split()).lower()
-            if "update favorites_items set selected" in folded:
+            if "update favorites_items_v17 set selected" in folded:
                 wrote = True
 
-        conn.set_trace_callback(trace)
-        try:
+        with original_connect() as conn:
+            conn.set_trace_callback(trace)
             yield conn
             if wrote:
                 rows = conn.execute(
-                    "SELECT work_id, selected FROM favorites_items WHERE parent_id=?",
+                    "SELECT work_id, selected FROM favorites_items_v17 WHERE parent_id=?",
                     (parent.id,),
                 ).fetchall()
                 snapshots.append({row["work_id"]: row["selected"] for row in rows})
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.set_trace_callback(None)
-            conn.close()
 
     monkeypatch.setattr(service.database, "connect", connect)
     service.favorites.select(parent.id, changes=[(A, True), (B, False)])
@@ -206,13 +197,13 @@ async def test_filtered_selection_reads_titles_inside_the_write_transaction(serv
         with service.database.connect() as conn:
             for work_id, title in ((A, "不再匹配"), (B, f"改成包含 {A}")):
                 row = conn.execute(
-                    "SELECT data_json FROM favorites_items WHERE parent_id=? AND work_id=?",
+                    "SELECT data_json FROM favorites_items_v17 WHERE parent_id=? AND work_id=?",
                     (parent.id, work_id),
                 ).fetchone()
                 payload = json.loads(row["data_json"])
                 payload["title"] = title
                 conn.execute(
-                    "UPDATE favorites_items SET data_json=? WHERE parent_id=? AND work_id=?",
+                    "UPDATE favorites_items_v17 SET data_json=? WHERE parent_id=? AND work_id=?",
                     (json.dumps(payload, ensure_ascii=False), parent.id, work_id),
                 )
         release.set()
@@ -387,7 +378,7 @@ async def test_dispatch_failure_rolls_back_all_children_and_can_be_resubmitted(s
     parent = await scan(service, snapshot(kinds=[(A, "video"), (B, "video")]))
     with service.database.connect() as conn:
         conn.execute(f"""CREATE TRIGGER simulate_disk_failure BEFORE UPDATE OF child_id
-            ON favorites_items WHEN NEW.work_id='{B}'
+            ON favorites_items_v17 WHEN NEW.work_id='{B}'
             BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END""")
     with pytest.raises(sqlite3.IntegrityError, match="simulated write failure"):
         service.favorites.confirm(parent.id)
@@ -415,7 +406,7 @@ def test_expired_worker_cannot_write_favorites_checkpoint(service):
     parent = service.favorites.start()
     service.database.claim_next_job(worker_id="old-worker")
     with service.database.connect() as conn:
-        conn.execute("UPDATE jobs SET lease_expires_at='2000-01-01' WHERE id=?", (parent.id,))
+        conn.execute("UPDATE jobs_v17 SET lease_expires_at='2000-01-01' WHERE id=?", (parent.id,))
     with (
         service.database.claimed_job_updates(parent.id, "old-worker"),
         pytest.raises(JobLeaseLostError),
@@ -430,7 +421,7 @@ async def test_more_than_5000_selected_works_are_not_silently_truncated(service)
     )
     service.favorites.confirm(parent.id)
     with service.database.connect() as conn:
-        count = conn.execute("SELECT COUNT(*) FROM jobs WHERE kind='capture'").fetchone()[0]
+        count = conn.execute("SELECT COUNT(*) FROM jobs_v17 WHERE kind='capture'").fetchone()[0]
     assert count == 5001
     assert service.favorites.get(parent.id, page=101)["total"] == 5001
 

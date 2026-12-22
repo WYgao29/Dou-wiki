@@ -455,7 +455,7 @@ def test_web_job_list_pages_in_sql_without_loading_every_row(tmp_path, monkeypat
         job = service.database.create_job(CaptureRequest(share_text=share_text), **kwargs)
         with service.database.connect() as conn:
             conn.execute(
-                "UPDATE jobs SET created_at=?, updated_at=? WHERE id=?",
+                "UPDATE jobs_v17 SET created_at=?, updated_at=? WHERE id=?",
                 (stamp, stamp, job.id),
             )
         return job.id
@@ -492,7 +492,7 @@ def test_web_job_list_pages_in_sql_without_loading_every_row(tmp_path, monkeypat
     )
     with service.database.connect() as conn:
         conn.execute(
-            "UPDATE jobs SET created_at=?, updated_at=? WHERE id=?",
+            "UPDATE jobs_v17 SET created_at=?, updated_at=? WHERE id=?",
             ("2026-03-01T00:00:07+00:00", "2026-03-01T00:00:07+00:00", follower),
         )
     active = make(
@@ -765,7 +765,7 @@ def test_delete_import_history_keeps_entries(tmp_path) -> None:
     )
     with service.database.connect() as conn:
         conn.execute(
-            "INSERT INTO favorites_runs(parent_id, options_json, confirmed) VALUES (?,?,1)",
+            "INSERT INTO favorites_runs_v17(parent_id, options_json, confirmed) VALUES (?,?,1)",
             (parent.id, '{"folder_ids": null, "include_images": false}'),
         )
     entry_id = service.database.list_entries()[0].id
@@ -833,15 +833,15 @@ def test_idle_import_batch_rolls_back_when_a_later_row_conflicts(tmp_path, monke
         )
         with service.database.connect() as conn:
             conn.execute(
-                "UPDATE jobs SET created_at=?, updated_at=? WHERE id=?",
+                "UPDATE jobs_v17 SET created_at=?, updated_at=? WHERE id=?",
                 (stamps[name], stamps[name], job.id),
             )
             conn.execute(
-                "INSERT INTO favorites_runs(parent_id, options_json, confirmed) VALUES (?,?,0)",
+                "INSERT INTO favorites_runs_v17(parent_id, options_json, confirmed) VALUES (?,?,0)",
                 (job.id, "{}"),
             )
             conn.execute(
-                """INSERT INTO favorites_items
+                """INSERT INTO favorites_items_v17
                    (parent_id, work_id, position, data_json, selected)
                    VALUES (?,?,?,?,1)""",
                 (job.id, f"work-{name}", 0, "{}"),
@@ -866,7 +866,7 @@ def test_idle_import_batch_rolls_back_when_a_later_row_conflicts(tmp_path, monke
         if job_id == conflict:
             with original_connect() as conn:
                 conn.execute(
-                    "UPDATE jobs SET updated_at=? WHERE id=?",
+                    "UPDATE jobs_v17 SET updated_at=? WHERE id=?",
                     ("1999-01-01T00:00:00+00:00", job_id),
                 )
         return job
@@ -894,11 +894,12 @@ def test_idle_import_batch_rolls_back_when_a_later_row_conflicts(tmp_path, monke
     assert all(conflict not in item and tail not in item for item in job_deletes)
     with original_connect() as conn:
         rows = conn.execute(
-            "SELECT id, status, updated_at FROM jobs WHERE id IN (?,?,?) ORDER BY created_at DESC",
+            "SELECT id, status, updated_at FROM"
+            " jobs_v17 WHERE id IN (?,?,?) ORDER BY created_at DESC",
             (head, conflict, tail),
         ).fetchall()
         items = conn.execute(
-            "SELECT parent_id, work_id FROM favorites_items ORDER BY parent_id"
+            "SELECT parent_id, work_id FROM favorites_items_v17 ORDER BY parent_id"
         ).fetchall()
     assert [(row["id"], row["status"], row["updated_at"]) for row in rows] == [
         (head, "failed", stamps["head"]),
@@ -924,7 +925,7 @@ def test_clear_favorites_cache_rejects_confirmation_without_a_new_timestamp(
     )
     with service.database.connect() as conn:
         conn.execute(
-            "INSERT INTO favorites_runs(parent_id, options_json, confirmed) VALUES (?,?,0)",
+            "INSERT INTO favorites_runs_v17(parent_id, options_json, confirmed) VALUES (?,?,0)",
             (parent.id, "{}"),
         )
     original = service.favorites.store.load
@@ -934,7 +935,7 @@ def test_clear_favorites_cache_rejects_confirmation_without_a_new_timestamp(
         if job_id == parent.id and not run["confirmed"]:
             with service.database.connect() as conn:
                 conn.execute(
-                    "UPDATE favorites_runs SET confirmed=1 WHERE parent_id=?", (job_id,)
+                    "UPDATE favorites_runs_v17 SET confirmed=1 WHERE parent_id=?", (job_id,)
                 )
         return run
 
@@ -946,7 +947,7 @@ def test_clear_favorites_cache_rejects_confirmation_without_a_new_timestamp(
     assert service.database.get_job(parent.id).id == parent.id
     with service.database.connect() as conn:
         confirmed = conn.execute(
-            "SELECT confirmed FROM favorites_runs WHERE parent_id=?", (parent.id,)
+            "SELECT confirmed FROM favorites_runs_v17 WHERE parent_id=?", (parent.id,)
         ).fetchone()["confirmed"]
     assert confirmed == 1
 

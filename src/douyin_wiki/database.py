@@ -15,6 +15,7 @@ from typing import Any
 
 import numpy as np
 
+from . import state_guard
 from .errors import (
     CreatorNotFoundError,
     EntryNotFoundError,
@@ -50,10 +51,10 @@ from .models import (
 from .runtime import LOADED_BUILD
 from .time_utils import iso_now, parse_datetime, utc_now
 
-STATE_SCHEMA_VERSION = 16
+STATE_SCHEMA_VERSION = 17
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS jobs (
+CREATE TABLE IF NOT EXISTS jobs_v17 (
     id TEXT PRIMARY KEY,
     kind TEXT NOT NULL DEFAULT 'capture',
     status TEXT NOT NULL,
@@ -69,11 +70,11 @@ CREATE TABLE IF NOT EXISTS jobs (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs_v17(status, created_at);
 
-CREATE TABLE IF NOT EXISTS job_events (
+CREATE TABLE IF NOT EXISTS job_events_v17 (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    job_id TEXT NOT NULL REFERENCES jobs_v17(id) ON DELETE CASCADE,
     status TEXT NOT NULL,
     result_json TEXT NOT NULL DEFAULT '{}',
     acknowledged_at TEXT,
@@ -81,7 +82,7 @@ CREATE TABLE IF NOT EXISTS job_events (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_job_events_delivery
-ON job_events(acknowledged_at, superseded_at, id);
+ON job_events_v17(acknowledged_at, superseded_at, id);
 
 CREATE TABLE IF NOT EXISTS trashed_entry_videos (
     trash_id TEXT PRIMARY KEY, entry_id TEXT NOT NULL, video_id TEXT NOT NULL
@@ -164,7 +165,7 @@ CREATE INDEX IF NOT EXISTS idx_purposes_entry ON purposes(entry_id);
 
 CREATE TABLE IF NOT EXISTS review_issues (
     id TEXT PRIMARY KEY,
-    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    job_id TEXT NOT NULL REFERENCES jobs_v17(id) ON DELETE CASCADE,
     data_json TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'open',
     created_at TEXT NOT NULL,
@@ -270,7 +271,7 @@ CREATE TABLE IF NOT EXISTS creator_works (
     availability TEXT NOT NULL DEFAULT 'available',
     missing_sync_count INTEGER NOT NULL DEFAULT 0,
     entry_id TEXT REFERENCES entries(id) ON DELETE SET NULL,
-    last_job_id TEXT REFERENCES jobs(id) ON DELETE SET NULL,
+    last_job_id TEXT REFERENCES jobs_v17(id) ON DELETE SET NULL,
     first_seen_at TEXT NOT NULL,
     last_seen_at TEXT NOT NULL,
     PRIMARY KEY(creator_id, work_id)
@@ -279,11 +280,11 @@ CREATE INDEX IF NOT EXISTS idx_creator_works_decision
 ON creator_works(creator_id, decision, availability);
 
 CREATE TABLE IF NOT EXISTS creator_run_items (
-    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    job_id TEXT NOT NULL REFERENCES jobs_v17(id) ON DELETE CASCADE,
     creator_id TEXT NOT NULL REFERENCES creators(id) ON DELETE CASCADE,
     work_id TEXT NOT NULL,
     ordinal INTEGER NOT NULL,
-    child_job_id TEXT REFERENCES jobs(id) ON DELETE SET NULL,
+    child_job_id TEXT REFERENCES jobs_v17(id) ON DELETE SET NULL,
     is_new INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY(job_id, work_id),
     UNIQUE(job_id, ordinal),
@@ -353,9 +354,12 @@ def identifier_tokens(value: str) -> set[str]:
 class Database:
     def __init__(self, path: Path) -> None:
         self.path = path
+        self._epoch = None
+        self._release_lock = None
+        self._schema_cookie = None
 
     @contextmanager
-    def connect(self) -> Iterable[sqlite3.Connection]:
+    def _open(self) -> Iterable[sqlite3.Connection]:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(self.path, timeout=30)
         conn.row_factory = sqlite3.Row
@@ -370,6 +374,20 @@ class Database:
             conn.close()
 
     @contextmanager
+    def connect(self) -> Iterable[sqlite3.Connection]:
+        if self._release_lock is None:
+            self._release_lock = state_guard.hold_shared(self, self.path.parent)
+        with self._open() as conn:
+            if conn.execute("PRAGMA user_version").fetchone()[0] != STATE_SCHEMA_VERSION:
+                raise JobStateError("不支持此状态库，请先完成初始化")
+            cookie = conn.execute("PRAGMA schema_version").fetchone()[0]
+            if cookie != self._schema_cookie:
+                state_guard.verify(conn)
+                self._schema_cookie = cookie
+            self._epoch = state_guard.bind(conn, self._epoch)
+            yield conn
+
+    @contextmanager
     def claimed_job_updates(self, job_id: str, worker_id: str) -> Iterable[None]:
         """Fence updates made while one worker owns a claimed job."""
         token = _ACTIVE_CLAIM.set((job_id, worker_id))
@@ -378,11 +396,15 @@ class Database:
         finally:
             _ACTIVE_CLAIM.reset(token)
 
-    def assert_job_claim(self, conn: sqlite3.Connection, job_id: str) -> None:
+    def assert_job_claim(
+        self, conn: sqlite3.Connection, job_id: str, *, required: bool = False
+    ) -> None:
         active = _ACTIVE_CLAIM.get()
+        if required and (not active or active[0] != job_id):
+            raise JobLeaseLostError("任务没有有效的 Worker 租约")
         if active and active[0] == job_id:
             row = conn.execute(
-                "SELECT 1 FROM jobs WHERE id=? AND lock_owner=? AND locked_at IS NOT NULL "
+                "SELECT 1 FROM jobs_v17 WHERE id=? AND lock_owner=? AND locked_at IS NOT NULL "
                 "AND lease_expires_at>?",
                 (job_id, active[1], utc_now().isoformat()),
             ).fetchone()
@@ -390,13 +412,27 @@ class Database:
                 raise JobLeaseLostError("任务的 Worker 租约已失效")
 
     def initialize(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self._release_lock is None:
+            self._release_lock = state_guard.hold_shared(self, self.path.parent)
+        try:
+            self._initialize()
+        except BaseException:
+            if self._epoch is None:
+                self._release_lock()
+                self._release_lock = None
+            raise
+
+    def _initialize(self) -> None:
         from .collection_store import COLLECTION_SCHEMA
         from .daily_report_store import DAILY_REPORT_SCHEMA, migrate_existing_reports
         from .favorites_store import FAVORITES_SCHEMA
         from .tags import TAG_SCHEMA
 
-        with self.connect() as conn:
+        with self._open() as conn:
+            conn.execute("BEGIN")
             self._check_state_schema(conn)
+            conn.rollback()
             deadline = time.monotonic() + 30
             while True:
                 try:
@@ -414,9 +450,13 @@ class Database:
             conn.execute("BEGIN IMMEDIATE")
             # Recheck after acquiring the write lock: Web and Worker can start together.
             self._check_state_schema(conn)
+            fresh = conn.execute("PRAGMA user_version").fetchone()[0] == 0
+            if not fresh:
+                state_guard.verify(conn)
+                state_guard.bind(conn, self._epoch)
             schemas = (
                 SCHEMA, TAG_SCHEMA, FAVORITES_SCHEMA, COLLECTION_SCHEMA, AUTH_SESSIONS_SCHEMA,
-                DAILY_REPORT_SCHEMA,
+                DAILY_REPORT_SCHEMA, state_guard.SCHEMA,
             )
             previous_daily_schema = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE name='creator_daily_reports' AND NOT EXISTS "
@@ -427,14 +467,11 @@ class Database:
                 "(SELECT 1 FROM sqlite_master WHERE name='creator_daily_profile_pending')"
             ).fetchone()
             for schema in schemas:
-                statement = ""
-                for line in schema.splitlines(keepends=True):
-                    statement += line
-                    if sqlite3.complete_statement(statement):
-                        conn.execute(statement)
-                        statement = ""
-                if statement.strip():
-                    raise JobStateError("状态库建表语句不完整")
+                state_guard.statements(conn, schema)
+            if fresh:
+                state_guard.install(conn)
+            else:
+                state_guard.guard_rebuilt_tables(conn)
             # Only the full-text projection needs new word boundaries. Existing
             # embeddings and chunk IDs stay valid, including in a v3 index.
             if not conn.execute(
@@ -479,7 +516,7 @@ class Database:
                 # Older Workers could save the profile, fail writing its documents, and stop.
                 conn.execute(
                     """INSERT OR IGNORE INTO creator_daily_profile_pending
-                       SELECT c.id FROM jobs j JOIN creators c
+                       SELECT c.id FROM jobs_v17 j JOIN creators c
                        ON c.id=json_extract(j.artifacts_json,'$.creator_id')
                        WHERE j.kind='creator_import' AND j.status='failed'
                        AND j.error_code='internal_error'
@@ -495,6 +532,9 @@ class Database:
                 self._remember_tags_conn(conn, json.loads(row["tags_json"]), row["created_at"])
             self._retire_undeliverable_events_conn(conn)
             conn.execute(f"PRAGMA user_version={STATE_SCHEMA_VERSION}")
+            state_guard.verify(conn)
+            epoch = state_guard.bind(conn, self._epoch)
+        self._epoch = epoch
 
     @staticmethod
     def _check_state_schema(conn: sqlite3.Connection) -> None:
@@ -514,7 +554,7 @@ class Database:
             ids = {
                 r[0]
                 for r in conn.execute(
-                    "SELECT i.parent_id FROM favorites_items i JOIN favorites_runs f ON "
+                    "SELECT i.parent_id FROM favorites_items_v17 i JOIN favorites_runs_v17 f ON "
                     "f.parent_id=i.parent_id "
                     "WHERE i.child_id=? AND f.confirmed=1 UNION "
                     "SELECT i.parent_id FROM collection_run_items i JOIN collection_runs "
@@ -525,7 +565,8 @@ class Database:
                 )
             }
             # Older creator runs may lack an unambiguous per-work child link; retain protection.
-            for row in conn.execute("SELECT id,result_json FROM jobs WHERE kind='creator_import'"):
+            for row in conn.execute(
+                "SELECT id,result_json FROM jobs_v17 WHERE kind='creator_import'"):
                 if child_id in json.loads(row["result_json"]).get("child_job_ids", []):
                     ids.add(row["id"])
         return sorted(ids)
@@ -536,7 +577,7 @@ class Database:
             ids = {
                 r[0]
                 for r in conn.execute(
-                    "SELECT child_id FROM favorites_items WHERE parent_id=? "
+                    "SELECT child_id FROM favorites_items_v17 WHERE parent_id=? "
                     "AND child_id IS NOT NULL "
                     "UNION SELECT child_id FROM collection_run_items WHERE parent_id=? "
                     "AND child_id IS NOT NULL "
@@ -605,7 +646,7 @@ class Database:
         now = iso_now()
         rows = conn.execute(
             """SELECT e.id, e.job_id, j.request_json
-               FROM job_events e JOIN jobs j ON j.id=e.job_id
+               FROM job_events_v17 e JOIN jobs_v17 j ON j.id=e.job_id
                WHERE e.acknowledged_at IS NULL AND e.superseded_at IS NULL
                ORDER BY e.id DESC"""
         ).fetchall()
@@ -619,7 +660,7 @@ class Database:
                 latest_routed_job.add(row["job_id"])
         if retire:
             conn.executemany(
-                "UPDATE job_events SET superseded_at=? WHERE id=?",
+                "UPDATE job_events_v17 SET superseded_at=? WHERE id=?",
                 [(now, event_id) for event_id in retire],
             )
 
@@ -650,7 +691,7 @@ class Database:
     ) -> str:
         job_id, now = uuid.uuid4().hex, iso_now()
         conn.execute(
-            """INSERT INTO jobs
+            """INSERT INTO jobs_v17
                    (id, kind, status, progress, request_json, artifacts_json, result_json,
                     created_at, updated_at)
                    VALUES (?, ?, ?, ?, ?, ?, '{}', ?, ?)""",
@@ -687,7 +728,7 @@ class Database:
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             rows = conn.execute(
-                """SELECT * FROM jobs
+                """SELECT * FROM jobs_v17
                    WHERE kind=? AND status NOT IN (?, ?, ?)
                    ORDER BY created_at DESC""",
                 (kind, *terminal_statuses),
@@ -711,7 +752,7 @@ class Database:
                 if existing_artifacts.get(match_artifact) == expected:
                     return self._job_from_row(row)
             conn.execute(
-                """INSERT INTO jobs
+                """INSERT INTO jobs_v17
                    (id, kind, status, progress, request_json, artifacts_json, result_json,
                     created_at, updated_at)
                    VALUES (?, ?, ?, 0, ?, ?, '{}', ?, ?)""",
@@ -755,7 +796,7 @@ class Database:
         now = iso_now()
         with self.connect() as conn:
             conn.execute(
-                """INSERT INTO jobs
+                """INSERT INTO jobs_v17
                    (id, kind, status, progress, request_json, artifacts_json, result_json,
                     created_at, updated_at)
                    VALUES (?, 'reanalyze', ?, 0, ?, ?, '{}', ?, ?)""",
@@ -772,7 +813,7 @@ class Database:
 
     def get_job(self, job_id: str) -> JobRecord:
         with self.connect() as conn:
-            row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            row = conn.execute("SELECT * FROM jobs_v17 WHERE id=?", (job_id,)).fetchone()
         if row is None:
             raise JobStateError(f"job not found: {job_id}")
         return self._job_from_row(row)
@@ -806,7 +847,7 @@ class Database:
         statuses: Collection[str | JobStatus] | None = None,
     ) -> int:
         query, params = self._job_filter_sql(status=status, kinds=kinds, statuses=statuses)
-        query = query.replace("SELECT * FROM jobs", "SELECT COUNT(*) AS total FROM jobs", 1)
+        query = query.replace("SELECT * FROM jobs_v17", "SELECT COUNT(*) AS total FROM jobs_v17", 1)
         with self.connect() as conn:
             row = conn.execute(query, params).fetchone()
         return int(row["total"] if row else 0)
@@ -868,22 +909,23 @@ class Database:
         )
         placeholders = ",".join("?" * len(live_owner))
         source = f"""
-            SELECT jobs.*,
+            SELECT jobs_v17.*,
                    CASE
-                     WHEN jobs.kind = 'capture'
-                      AND jobs.status = ?
-                      AND COALESCE(json_extract(jobs.artifacts_json, '$.user_deleted'), 0) = 0
-                      AND COALESCE(json_extract(jobs.artifacts_json, '$.cancel_requested'), 0) = 0
+                     WHEN jobs_v17.kind = 'capture'
+                      AND jobs_v17.status = ?
+                      AND COALESCE(json_extract(jobs_v17.artifacts_json, '$.user_deleted'), 0) = 0
+                      AND COALESCE(json_extract(jobs_v17.artifacts_json, '$.cancel_requested'), 0)
+                          = 0
                       AND NULLIF(
-                            json_extract(jobs.artifacts_json, '$.shared_capture_job_id'), ''
+                            json_extract(jobs_v17.artifacts_json, '$.shared_capture_job_id'), ''
                           ) IS NOT NULL
                       AND owner.status IN ({placeholders})
                      THEN owner.status
-                     ELSE jobs.status
+                     ELSE jobs_v17.status
                    END AS effective_status
-            FROM jobs
-            LEFT JOIN jobs AS owner
-              ON owner.id = json_extract(jobs.artifacts_json, '$.shared_capture_job_id')
+            FROM jobs_v17
+            LEFT JOIN jobs_v17 AS owner
+              ON owner.id = json_extract(jobs_v17.artifacts_json, '$.shared_capture_job_id')
         """
         return source, [JobStatus.MONITORING.value, *live_owner]
 
@@ -964,7 +1006,7 @@ class Database:
         kinds: Collection[str] | None = None,
         statuses: Collection[str | JobStatus] | None = None,
     ) -> tuple[str, list[Any]]:
-        query = "SELECT * FROM jobs"
+        query = "SELECT * FROM jobs_v17"
         clauses: list[str] = []
         params: list[Any] = []
         wanted_statuses = [status] if status else []
@@ -989,7 +1031,7 @@ class Database:
     def job_status_counts(self) -> dict[str, int]:
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT status, COUNT(*) AS total FROM jobs "
+                "SELECT status, COUNT(*) AS total FROM jobs_v17 "
                 "WHERE COALESCE(json_extract(artifacts_json, '$.user_deleted'), 0)=0 "
                 "GROUP BY status"
             ).fetchall()
@@ -999,7 +1041,7 @@ class Database:
         job = self.get_job(job_id)
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM job_events WHERE job_id=? ORDER BY id",
+                "SELECT * FROM job_events_v17 WHERE job_id=? ORDER BY id",
                 (job_id,),
             ).fetchall()
         return [
@@ -1024,15 +1066,19 @@ class Database:
         self, job_id: str, *, expected_updated_at: datetime | None = None
     ) -> None:
         from .daily_report_store import archive_daily_source
+        from .favorites_daily_store import archive
 
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             if expected_updated_at is not None:
-                row = conn.execute("SELECT updated_at FROM jobs WHERE id=?", (job_id,)).fetchone()
+                row = conn.execute(
+                    "SELECT updated_at FROM jobs_v17 WHERE id=?", (job_id,)
+                ).fetchone()
                 if row is None or parse_datetime(row["updated_at"]) != expected_updated_at:
                     raise JobStateError("任务状态已改变，请重新读取后再操作")
+            archive(conn, job_id)
             archive_daily_source(conn, job_id)
-            conn.execute("DELETE FROM jobs WHERE id=?", (job_id,))
+            conn.execute("DELETE FROM jobs_v17 WHERE id=?", (job_id,))
 
     def delete_idle_jobs(
         self,
@@ -1043,35 +1089,37 @@ class Database:
     ) -> None:
         """Delete idle import rows after re-checking status in one write transaction."""
         from .daily_report_store import archive_daily_source
+        from .favorites_daily_store import archive
 
         blocked = set(blocked_statuses)
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             for job_id, expected_updated_at in jobs:
                 row = conn.execute(
-                    "SELECT status, updated_at FROM jobs WHERE id=?", (job_id,)
+                    "SELECT status, updated_at FROM jobs_v17 WHERE id=?", (job_id,)
                 ).fetchone()
                 if row is None or parse_datetime(row["updated_at"]) != expected_updated_at:
                     raise JobStateError("任务状态已改变，请重新读取后再操作")
                 if row["status"] in blocked:
                     raise JobStateError("进行中的导入批次不能删除")
+                archive(conn, job_id, cache=require_unconfirmed_favorites)
                 if require_unconfirmed_favorites:
                     run = conn.execute(
-                        "SELECT confirmed FROM favorites_runs WHERE parent_id=?", (job_id,)
+                        "SELECT confirmed FROM favorites_runs_v17 WHERE parent_id=?", (job_id,)
                     ).fetchone()
                     if run is None or run["confirmed"]:
                         raise JobStateError("任务状态已改变，请重新读取后再操作")
-                conn.execute("DELETE FROM favorites_items WHERE parent_id=?", (job_id,))
-                conn.execute("DELETE FROM favorites_runs WHERE parent_id=?", (job_id,))
+                conn.execute("DELETE FROM favorites_items_v17 WHERE parent_id=?", (job_id,))
+                conn.execute("DELETE FROM favorites_runs_v17 WHERE parent_id=?", (job_id,))
                 archive_daily_source(conn, job_id)
-                conn.execute("DELETE FROM jobs WHERE id=?", (job_id,))
+                conn.execute("DELETE FROM jobs_v17 WHERE id=?", (job_id,))
 
     def request_cancel(self, job_id: str) -> JobRecord:
         """Cancel a queued job immediately, or ask a running job to stop at a safe point."""
         active = CANCELLABLE_JOB_STATUSES
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            row = conn.execute("SELECT * FROM jobs_v17 WHERE id=?", (job_id,)).fetchone()
             if row is None:
                 raise JobStateError(f"job not found: {job_id}")
             if row["status"] == JobStatus.CANCELLED.value:
@@ -1081,35 +1129,37 @@ class Database:
             now = iso_now()
             if row["locked_at"] is None:
                 changed = conn.execute(
-                    """UPDATE jobs
+                    """UPDATE jobs_v17
                        SET status=?, error_message=?, updated_at=?,
                            locked_at=NULL, lock_owner=NULL, lease_expires_at=NULL
                        WHERE id=? AND status=? AND locked_at IS NULL""",
                     (JobStatus.CANCELLED.value, "已取消", now, job_id, row["status"]),
                 ).rowcount
                 if changed:
-                    updated = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+                    updated = conn.execute(
+                        "SELECT * FROM jobs_v17 WHERE id=?", (job_id,)
+                    ).fetchone()
                     cancelled = self._job_from_row(updated)
                     self._emit_job_event_conn(
                         conn, cancelled, JobStatus.CANCELLED, cancelled.result
                     )
                     return cancelled
-                row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+                row = conn.execute("SELECT * FROM jobs_v17 WHERE id=?", (job_id,)).fetchone()
                 if row["status"] not in active:
                     raise JobStateError("这个任务不能取消")
             artifacts = json.loads(row["artifacts_json"] or "{}")
             artifacts["cancel_requested"] = True
             conn.execute(
-                "UPDATE jobs SET artifacts_json=?, updated_at=? WHERE id=?",
+                "UPDATE jobs_v17 SET artifacts_json=?, updated_at=? WHERE id=?",
                 (json.dumps(artifacts, ensure_ascii=False), now, job_id),
             )
-            updated = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            updated = conn.execute("SELECT * FROM jobs_v17 WHERE id=?", (job_id,)).fetchone()
         return self._job_from_row(updated)
 
     def delete_finished_job(self, job_id: str) -> None:
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            row = conn.execute("SELECT * FROM jobs_v17 WHERE id=?", (job_id,)).fetchone()
             if row is None:
                 raise JobStateError("任务不存在")
             if row["status"] not in {JobStatus.FAILED.value, JobStatus.CANCELLED.value}:
@@ -1118,7 +1168,7 @@ class Database:
             artifacts = json.loads(row["artifacts_json"])
             artifacts["user_deleted"] = True
             conn.execute(
-                "UPDATE jobs SET artifacts_json=?, updated_at=? WHERE id=?",
+                "UPDATE jobs_v17 SET artifacts_json=?, updated_at=? WHERE id=?",
                 (
                     json.dumps(artifacts, ensure_ascii=False),
                     iso_now(),
@@ -1334,7 +1384,7 @@ class Database:
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                """SELECT * FROM jobs WHERE status=? AND locked_at IS NULL
+                """SELECT * FROM jobs_v17 WHERE status=? AND locked_at IS NULL
                    ORDER BY created_at LIMIT 1""",
                 (JobStatus.QUEUED.value,),
             ).fetchone()
@@ -1344,7 +1394,7 @@ class Database:
             now = now_value.isoformat()
             lease_expires_at = (now_value + timedelta(seconds=max(30, lease_seconds))).isoformat()
             changed = conn.execute(
-                """UPDATE jobs SET locked_at=?, lock_owner=?, lease_expires_at=?, updated_at=?
+                """UPDATE jobs_v17 SET locked_at=?, lock_owner=?, lease_expires_at=?, updated_at=?
                    WHERE id=? AND locked_at IS NULL AND status=?""",
                 (
                     now,
@@ -1357,7 +1407,7 @@ class Database:
             ).rowcount
             if not changed:
                 return None
-            row = conn.execute("SELECT * FROM jobs WHERE id=?", (row["id"],)).fetchone()
+            row = conn.execute("SELECT * FROM jobs_v17 WHERE id=?", (row["id"],)).fetchone()
         return self._job_from_row(row)
 
     def renew_job_lease(self, job_id: str, worker_id: str, *, lease_seconds: int = 180) -> bool:
@@ -1365,7 +1415,7 @@ class Database:
         expires = (current + timedelta(seconds=max(30, lease_seconds))).isoformat()
         with self.connect() as conn:
             changed = conn.execute(
-                """UPDATE jobs SET lease_expires_at=?, updated_at=?
+                """UPDATE jobs_v17 SET lease_expires_at=?, updated_at=?
                    WHERE id=? AND lock_owner=? AND locked_at IS NOT NULL
                      AND lease_expires_at>?""",
                 (expires, current.isoformat(), job_id, worker_id, current.isoformat()),
@@ -1389,7 +1439,7 @@ class Database:
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             cancelled = conn.execute(
-                f"""SELECT * FROM jobs
+                f"""SELECT * FROM jobs_v17
                     WHERE status IN ({placeholders})
                       AND json_extract(artifacts_json, '$.cancel_requested') = 1
                       AND (
@@ -1402,13 +1452,13 @@ class Database:
             for row in cancelled:
                 job = self._job_from_row(row)
                 conn.execute(
-                    """UPDATE jobs SET status=?, locked_at=NULL, lock_owner=NULL,
+                    """UPDATE jobs_v17 SET status=?, locked_at=NULL, lock_owner=NULL,
                            lease_expires_at=NULL, error_message=?, updated_at=? WHERE id=?""",
                     (JobStatus.CANCELLED.value, "已取消", iso_now(), job.id),
                 )
                 self._emit_job_event_conn(conn, job, JobStatus.CANCELLED, job.result)
             result = conn.execute(
-                f"""UPDATE jobs
+                f"""UPDATE jobs_v17
                     SET status=?, locked_at=NULL, lock_owner=NULL, lease_expires_at=NULL,
                         updated_at=?
                     WHERE status IN ({placeholders})
@@ -1420,7 +1470,7 @@ class Database:
             # Older confirmations committed dispatching without a Worker lease.
             # Their linked children can be reused by a fresh atomic confirmation.
             dispatches = conn.execute(
-                """SELECT id FROM jobs WHERE kind='creator_import'
+                """SELECT id FROM jobs_v17 WHERE kind='creator_import'
                    AND status=? AND locked_at IS NULL""",
                 (JobStatus.DISPATCHING.value,),
             ).fetchall()
@@ -1432,7 +1482,7 @@ class Database:
         """Compatibility escape hatch. Runtime recovery must use recover_expired_jobs()."""
         with self.connect() as conn:
             result = conn.execute(
-                """UPDATE jobs SET locked_at=NULL, lock_owner=NULL, lease_expires_at=NULL
+                """UPDATE jobs_v17 SET locked_at=NULL, lock_owner=NULL, lease_expires_at=NULL
                    WHERE locked_at IS NOT NULL"""
             )
         return result.rowcount
@@ -1463,7 +1513,7 @@ class Database:
         with transaction as conn:
             if connection is None:
                 conn.execute("BEGIN IMMEDIATE")
-            current_row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            current_row = conn.execute("SELECT * FROM jobs_v17 WHERE id=?", (job_id,)).fetchone()
             if current_row is None:
                 raise JobStateError(f"job not found: {job_id}")
             current = self._job_from_row(current_row)
@@ -1489,7 +1539,7 @@ class Database:
                 # Check the aggregation snapshot under the same write lock as publication.
                 for child_id, observed_at in expected_child_updates.items():
                     child = conn.execute(
-                        "SELECT updated_at FROM jobs WHERE id=?", (child_id,)
+                        "SELECT updated_at FROM jobs_v17 WHERE id=?", (child_id,)
                     ).fetchone()
                     if child is None or child["updated_at"] != observed_at:
                         return current
@@ -1525,7 +1575,7 @@ class Database:
                 where += " AND lock_owner=? AND locked_at IS NOT NULL AND lease_expires_at>?"
                 values.extend([expected_owner, utc_now().isoformat()])
             changed = conn.execute(
-                f"UPDATE jobs SET {', '.join(assignments)} WHERE {where}", values
+                f"UPDATE jobs_v17 SET {', '.join(assignments)} WHERE {where}", values
             ).rowcount
             if expected_owner is not None and not changed:
                 raise JobLeaseLostError(f"任务 {job_id} 的 Worker 租约已失效")
@@ -1555,7 +1605,7 @@ class Database:
                     result if result is not None else current.result,
                     artifacts=merged_artifacts,
                 )
-            updated_row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            updated_row = conn.execute("SELECT * FROM jobs_v17 WHERE id=?", (job_id,)).fetchone()
         return self._job_from_row(updated_row)
 
     def requeue_job(
@@ -1602,7 +1652,7 @@ class Database:
         retryable_statuses = {JobStatus.FAILED, JobStatus.NEEDS_AUTH}
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            current_row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            current_row = conn.execute("SELECT * FROM jobs_v17 WHERE id=?", (job_id,)).fetchone()
             if current_row is None:
                 raise JobStateError(f"job not found: {job_id}")
             current = self._job_from_row(current_row)
@@ -1614,7 +1664,7 @@ class Database:
                 raise JobStateError(f"任务 {job_id} 当前状态不允许重新排队")
             expected = current.artifacts.get(match_artifact)
             rows = conn.execute(
-                """SELECT * FROM jobs
+                """SELECT * FROM jobs_v17
                    WHERE id<>? AND kind=? AND status NOT IN (?, ?, ?)
                    ORDER BY created_at DESC""",
                 (
@@ -1631,14 +1681,14 @@ class Database:
                 if json.loads(row["artifacts_json"]).get(match_artifact) == expected:
                     return self._job_from_row(row)
             conn.execute(
-                """UPDATE jobs
+                """UPDATE jobs_v17
                    SET status=?, error_code='', error_message='', locked_at=NULL,
                        lock_owner=NULL, lease_expires_at=NULL, updated_at=?,
                        artifacts_json=json_remove(artifacts_json, '$.cancel_requested')
                    WHERE id=?""",
                 (JobStatus.QUEUED.value, iso_now(), job_id),
             )
-            updated = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            updated = conn.execute("SELECT * FROM jobs_v17 WHERE id=?", (job_id,)).fetchone()
         return self._job_from_row(updated)
 
     def list_job_events(
@@ -1648,7 +1698,7 @@ class Database:
         unacknowledged_only: bool = True,
         limit: int = 50,
     ) -> list[JobEvent]:
-        query = "SELECT * FROM job_events WHERE id>?"
+        query = "SELECT * FROM job_events_v17 WHERE id>?"
         params: list[Any] = [after_event_id]
         if unacknowledged_only:
             query += " AND acknowledged_at IS NULL AND superseded_at IS NULL"
@@ -1658,7 +1708,7 @@ class Database:
             rows = conn.execute(query, params).fetchall()
             jobs = {
                 row["id"]: row
-                for row in conn.execute("SELECT id, request_json FROM jobs").fetchall()
+                for row in conn.execute("SELECT id, request_json FROM jobs_v17").fetchall()
             }
         events: list[JobEvent] = []
         for row in rows:
@@ -1683,11 +1733,11 @@ class Database:
 
     def acknowledge_job_event(self, event_id: int) -> JobEvent:
         with self.connect() as conn:
-            exists = conn.execute("SELECT 1 FROM job_events WHERE id=?", (event_id,)).fetchone()
+            exists = conn.execute("SELECT 1 FROM job_events_v17 WHERE id=?", (event_id,)).fetchone()
             if exists is None:
                 raise JobStateError(f"job event not found: {event_id}")
             conn.execute(
-                """UPDATE job_events SET acknowledged_at=?
+                """UPDATE job_events_v17 SET acknowledged_at=?
                    WHERE id=? AND acknowledged_at IS NULL""",
                 (iso_now(), event_id),
             )
@@ -1695,11 +1745,11 @@ class Database:
 
     def get_job_event(self, event_id: int) -> JobEvent:
         with self.connect() as conn:
-            row = conn.execute("SELECT * FROM job_events WHERE id=?", (event_id,)).fetchone()
+            row = conn.execute("SELECT * FROM job_events_v17 WHERE id=?", (event_id,)).fetchone()
             if row is None:
                 raise JobStateError(f"job event not found: {event_id}")
             request_row = conn.execute(
-                "SELECT request_json FROM jobs WHERE id=?", (row["job_id"],)
+                "SELECT request_json FROM jobs_v17 WHERE id=?", (row["job_id"],)
             ).fetchone()
         request = CaptureRequest.model_validate_json(request_row["request_json"])
         return JobEvent(
@@ -1737,12 +1787,12 @@ class Database:
                 event_result[key] = context
         event_time = iso_now()
         conn.execute(
-            """UPDATE job_events SET superseded_at=?
+            """UPDATE job_events_v17 SET superseded_at=?
                WHERE job_id=? AND acknowledged_at IS NULL AND superseded_at IS NULL""",
             (event_time, job.id),
         )
         cursor = conn.execute(
-            """INSERT INTO job_events(job_id, status, result_json, created_at)
+            """INSERT INTO job_events_v17(job_id, status, result_json, created_at)
                VALUES (?, ?, ?, ?)""",
             (job.id, status.value, json.dumps(event_result, ensure_ascii=False), event_time),
         )
@@ -1755,7 +1805,7 @@ class Database:
     ) -> JobEvent | None:
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            row = conn.execute("SELECT * FROM jobs_v17 WHERE id=?", (job_id,)).fetchone()
             if row is None:
                 raise JobStateError(f"job not found: {job_id}")
             event_id = self._emit_job_event_conn(conn, self._job_from_row(row), status, result)
@@ -1885,7 +1935,7 @@ class Database:
         )
         with self.connect() as conn:
             row = conn.execute(
-                """SELECT 1 FROM jobs
+                """SELECT 1 FROM jobs_v17
                    WHERE kind='creator_import' AND status NOT IN (?, ?, ?, ?) LIMIT 1""",
                 terminal,
             ).fetchone()
@@ -2259,7 +2309,7 @@ class Database:
         empty_selector = selective and not (ordinals or work_ids)
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            parent_row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            parent_row = conn.execute("SELECT * FROM jobs_v17 WHERE id=?", (job_id,)).fetchone()
             if parent_row is None:
                 raise JobStateError(f"job not found: {job_id}")
             parent = self._job_from_row(parent_row)
@@ -2298,7 +2348,7 @@ class Database:
             summary = self._creator_inventory_summary_conn(conn, job_id)
             result = {**parent.result, "selection": summary}
             wrote = conn.execute(
-                """UPDATE jobs SET result_json=?, updated_at=?
+                """UPDATE jobs_v17 SET result_json=?, updated_at=?
                    WHERE id=? AND status=? AND updated_at=?""",
                 (
                     json.dumps(result, ensure_ascii=False),
@@ -2383,7 +2433,7 @@ class Database:
             if connection is None:
                 conn.execute("BEGIN IMMEDIATE")
             self.assert_job_claim(conn, job_id)
-            parent_row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            parent_row = conn.execute("SELECT * FROM jobs_v17 WHERE id=?", (job_id,)).fetchone()
             if parent_row is None:
                 raise JobStateError(f"job not found: {job_id}")
             parent = self._job_from_row(parent_row)
@@ -2437,12 +2487,12 @@ class Database:
                     plans.append((work, None))
                     continue
                 child_row = conn.execute(
-                    "SELECT * FROM jobs WHERE id=?", (work.last_job_id,)
+                    "SELECT * FROM jobs_v17 WHERE id=?", (work.last_job_id,)
                 ).fetchone()
                 if child_row is None:
                     # Recover children created before the old dispatch attached its work link.
                     child_row = conn.execute(
-                        """SELECT * FROM jobs WHERE kind='capture'
+                        """SELECT * FROM jobs_v17 WHERE kind='capture'
                            AND json_extract(artifacts_json, '$.creator_context.parent_job_id')=?
                            AND json_extract(artifacts_json, '$.creator_context.work_id')=?
                            ORDER BY created_at DESC LIMIT 1""",
@@ -2520,7 +2570,7 @@ class Database:
             finished = JobStatus.COMPLETED_WITH_WARNINGS if warnings else JobStatus.COMPLETED
             self.assert_job_claim(conn, job_id)
             conn.execute(
-                """UPDATE jobs SET status=?, progress=?, result_json=?, updated_at=?,
+                """UPDATE jobs_v17 SET status=?, progress=?, result_json=?, updated_at=?,
                    locked_at=NULL, lock_owner=NULL, lease_expires_at=NULL WHERE id=?""",
                 (
                     JobStatus.MONITORING.value if child_ids else finished.value,
@@ -2533,7 +2583,7 @@ class Database:
             if not child_ids:
                 self._emit_job_event_conn(conn, parent, finished, result)
             return self._job_from_row(
-                conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+                conn.execute("SELECT * FROM jobs_v17 WHERE id=?", (job_id,)).fetchone()
             )
 
     def creator_inventory_summary(self, job_id: str) -> dict[str, int]:
@@ -3132,7 +3182,7 @@ class Database:
 
             for item in run_items:
                 valid = (
-                    conn.execute("SELECT 1 FROM jobs WHERE id=?", (item["job_id"],)).fetchone()
+                    conn.execute("SELECT 1 FROM jobs_v17 WHERE id=?", (item["job_id"],)).fetchone()
                     and conn.execute(
                         "SELECT 1 FROM creator_works WHERE creator_id=? AND work_id=?",
                         (item["creator_id"], item["work_id"]),
@@ -3155,7 +3205,9 @@ class Database:
                 )
             for item in last_job_links:
                 if (
-                    conn.execute("SELECT 1 FROM jobs WHERE id=?", (item["last_job_id"],)).fetchone()
+                    conn.execute(
+                        "SELECT 1 FROM jobs_v17 WHERE id=?", (item["last_job_id"],)
+                    ).fetchone()
                     is None
                 ):
                     continue
@@ -3314,7 +3366,7 @@ class Database:
                 removed_checks = conn.execute("DELETE FROM fact_checks").rowcount
                 conn.execute("DROP TABLE fact_checks")
             jobs = conn.execute(
-                "SELECT id, status, artifacts_json, result_json FROM jobs"
+                "SELECT id, status, artifacts_json, result_json FROM jobs_v17"
             ).fetchall()
             for job in jobs:
                 artifacts = json.loads(job["artifacts_json"])
@@ -3336,7 +3388,7 @@ class Database:
                     changed = True
                 if changed:
                     conn.execute(
-                        """UPDATE jobs SET status=?, artifacts_json=?, result_json=?,
+                        """UPDATE jobs_v17 SET status=?, artifacts_json=?, result_json=?,
                            updated_at=? WHERE id=?""",
                         (
                             status,

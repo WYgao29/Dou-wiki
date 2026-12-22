@@ -1,5 +1,7 @@
 # 接入参数与验收契约
 
+版本 17 的本地构建提供 57 个 MCP 工具，按日读取默认关闭。新增 `configure_favorites_daily_sync`、`get_favorites_daily_sync` 和 `sync_favorites_day`。查询只读本地记录。真实日期未经验证时，启用和补录均拒绝。没有完成跨对话实测的客户端只能报告「待 AI 处理」。以下运行配置针对原版。
+
 本文定义通用接入参数，不是任何客户端可直接导入的原生配置格式。配置文件名称、字段和加载机制由接入 Agent 按当前客户端版本转换；业务规则只在 [Gateway 指南](../gateway-agents.md)维护。
 
 ## 参数

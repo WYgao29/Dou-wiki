@@ -533,11 +533,12 @@ class ImportMixin:
         self.collections.refresh_all()
         with self.database.connect() as conn:
             parents = conn.execute(
-                """SELECT j.id FROM jobs j WHERE j.kind='creator_import' AND j.status='monitoring'
+                """SELECT j.id FROM jobs_v17 j WHERE j.kind='creator_import'
+                    AND j.status='monitoring'
                    AND (json_extract(j.artifacts_json,'$.creator_action') IS NOT 'daily_report'
                         OR json_type(j.result_json,'$.child_status_counts') IS NULL
                         OR EXISTS (SELECT 1 FROM creator_run_items r
-                                   JOIN jobs c ON c.id=r.child_job_id
+                                   JOIN jobs_v17 c ON c.id=r.child_job_id
                                    WHERE r.job_id=j.id AND c.updated_at>=j.updated_at))"""
             ).fetchall()
         for parent in parents:

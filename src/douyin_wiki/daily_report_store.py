@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS creator_daily_sources (
     day TEXT NOT NULL REFERENCES creator_daily_reports(day),
     position INTEGER NOT NULL,
     source TEXT NOT NULL,
-    job_id TEXT NOT NULL UNIQUE REFERENCES jobs(id),
+    job_id TEXT NOT NULL UNIQUE REFERENCES jobs_v17(id),
     PRIMARY KEY(day, position)
 );
 CREATE INDEX IF NOT EXISTS idx_daily_sources_url ON creator_daily_sources(source,day);
@@ -41,11 +41,11 @@ CREATE TABLE IF NOT EXISTS creator_daily_reused_entries (
 CREATE TABLE IF NOT EXISTS creator_daily_deliveries (
     day TEXT PRIMARY KEY REFERENCES creator_daily_reports(day),
     gateway_context TEXT NOT NULL,
-    job_id TEXT UNIQUE REFERENCES jobs(id)
+    job_id TEXT UNIQUE REFERENCES jobs_v17(id)
 );
 CREATE INDEX IF NOT EXISTS idx_creator_run_child ON creator_run_items(child_job_id);
 CREATE INDEX IF NOT EXISTS idx_creator_run_work ON creator_run_items(work_id,job_id);
-CREATE INDEX IF NOT EXISTS idx_daily_retryable_job ON jobs(status)
+CREATE INDEX IF NOT EXISTS idx_daily_retryable_job ON jobs_v17(status)
 WHERE kind='creator_import' AND json_extract(artifacts_json,'$.creator_action')='daily_report'
   AND json_extract(artifacts_json,'$.inventory_partial')=1;
 CREATE VIEW IF NOT EXISTS creator_daily_pending_retries AS
@@ -54,7 +54,7 @@ CREATE VIEW IF NOT EXISTS creator_daily_pending_retries AS
                 THEN strftime('%Y-%m-%dT%H:%M:%S+00:00',
                               json_extract(j.artifacts_json,'$.window_end'),'+15 minutes')
                 ELSE json_extract(j.artifacts_json,'$.daily_retry_at') END AS retry_at
-    FROM jobs j JOIN creator_daily_sources s ON s.job_id=j.id
+    FROM jobs_v17 j JOIN creator_daily_sources s ON s.job_id=j.id
     WHERE j.kind='creator_import'
       AND json_extract(j.artifacts_json,'$.creator_action')='daily_report'
       AND json_extract(j.artifacts_json,'$.inventory_partial')=1
@@ -88,7 +88,7 @@ CREATE INDEX IF NOT EXISTS idx_daily_history_child ON creator_daily_history_work
 CREATE VIEW IF NOT EXISTS creator_daily_scans AS
     SELECT s.job_id,s.day,s.position,s.source,j.status,j.error_message,j.result_json,
            c.id AS creator_id,c.nickname,c.canonical_url,0 AS archived
-    FROM creator_daily_sources s JOIN jobs j ON j.id=s.job_id
+    FROM creator_daily_sources s JOIN jobs_v17 j ON j.id=s.job_id
     LEFT JOIN creators c ON c.id=json_extract(j.artifacts_json,'$.creator_id')
     UNION ALL
     SELECT job_id,day,position,source,status,error_message,result_json,
@@ -107,7 +107,7 @@ CREATE VIEW IF NOT EXISTS creator_run_inventory AS
     FROM creator_run_items r JOIN creator_works w
       ON w.creator_id=r.creator_id AND w.work_id=r.work_id
     LEFT JOIN creator_daily_sources s ON s.job_id=r.job_id;
-CREATE TRIGGER IF NOT EXISTS refresh_creator_daily_report AFTER UPDATE OF status ON jobs
+CREATE TRIGGER IF NOT EXISTS refresh_creator_daily_report AFTER UPDATE OF status ON jobs_v17
 WHEN NEW.status != OLD.status
 BEGIN
     UPDATE creator_daily_reports SET dirty=1 WHERE day IN (
@@ -117,7 +117,7 @@ BEGIN
         WHERE r.child_job_id=NEW.id
     );
 END;
-CREATE TRIGGER IF NOT EXISTS refresh_archived_daily_child AFTER UPDATE OF status ON jobs
+CREATE TRIGGER IF NOT EXISTS refresh_archived_daily_child AFTER UPDATE OF status ON jobs_v17
 WHEN NEW.status != OLD.status
 BEGIN
     UPDATE creator_daily_reports SET dirty=1 WHERE day IN (
@@ -137,7 +137,7 @@ BEGIN
         SELECT day FROM creator_daily_work_refs WHERE work_id=NEW.video_id
     );
 END;
-CREATE TRIGGER IF NOT EXISTS refresh_daily_scan_flags AFTER UPDATE OF artifacts_json ON jobs
+CREATE TRIGGER IF NOT EXISTS refresh_daily_scan_flags AFTER UPDATE OF artifacts_json ON jobs_v17
 WHEN json_extract(NEW.artifacts_json,'$.user_deleted') IS NOT
      json_extract(OLD.artifacts_json,'$.user_deleted')
   OR json_extract(NEW.artifacts_json,'$.cancel_requested') IS NOT
@@ -148,7 +148,7 @@ BEGIN
     );
 END;
 CREATE TRIGGER IF NOT EXISTS refresh_daily_corrected_transcript
-AFTER UPDATE OF artifacts_json ON jobs
+AFTER UPDATE OF artifacts_json ON jobs_v17
 WHEN NEW.status='awaiting_agent_analysis' AND
      json_extract(NEW.artifacts_json,'$.transcript_corrected') IS NOT
      json_extract(OLD.artifacts_json,'$.transcript_corrected')
@@ -175,7 +175,7 @@ def migrate_existing_reports(conn) -> None:
     # either satisfied by an existing entry or explicitly listed as an option conflict.
     conn.execute(
         """INSERT OR IGNORE INTO creator_daily_reused_entries(job_id,work_id)
-           SELECT r.job_id,r.work_id FROM creator_daily_sources s JOIN jobs j ON j.id=s.job_id
+           SELECT r.job_id,r.work_id FROM creator_daily_sources s JOIN jobs_v17 j ON j.id=s.job_id
            JOIN creator_run_items r ON r.job_id=j.id
            WHERE r.child_job_id IS NULL AND json_type(j.result_json,'$.child_job_ids')='array'
              AND NOT EXISTS (SELECT 1 FROM json_each(j.result_json,'$.capture_conflicts') c
@@ -184,7 +184,7 @@ def migrate_existing_reports(conn) -> None:
     conn.execute(
         """INSERT OR IGNORE INTO creator_daily_deliveries(day,gateway_context)
            SELECT s.day,json_extract(j.request_json,'$.gateway_context')
-           FROM creator_daily_sources s JOIN jobs j ON j.id=s.job_id
+           FROM creator_daily_sources s JOIN jobs_v17 j ON j.id=s.job_id
            JOIN creator_daily_reports d ON d.day=s.day
            WHERE (d.status IN ('queued','monitoring') OR j.status='monitoring')
              AND json_type(j.request_json,'$.gateway_context')='object' ORDER BY s.position"""

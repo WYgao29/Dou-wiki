@@ -156,7 +156,8 @@ class CreatorDailyReports:
             if bool(sources) != bool(old and old["next_run_at"]):
                 conn.execute(
                     """UPDATE creator_daily_reports SET dirty=1 WHERE day IN (
-                           SELECT s.day FROM creator_daily_sources s JOIN jobs j ON j.id=s.job_id
+                           SELECT s.day FROM creator_daily_sources s
+                               JOIN jobs_v17 j ON j.id=s.job_id
                            WHERE json_extract(j.artifacts_json,'$.inventory_partial')=1
                        )"""
                 )
@@ -166,7 +167,7 @@ class CreatorDailyReports:
     def _withdraw_auto_retries(conn) -> None:
         # Revoking the lease also fences a scanner already waiting on a browser response.
         conn.execute(
-            """UPDATE jobs SET
+            """UPDATE jobs_v17 SET
                status=coalesce(json_extract(artifacts_json,'$.daily_auto_retry.status'),
                                'completed_with_warnings'),
                progress=coalesce(json_extract(artifacts_json,'$.daily_auto_retry.progress'),1),
@@ -283,7 +284,7 @@ class CreatorDailyReports:
         profiles = "SELECT creator_id FROM creator_daily_profile_pending ORDER BY creator_id"
         index_due = """SELECT 1 FROM creator_daily_index_pending
             WHERE NOT EXISTS (SELECT 1 FROM creator_daily_profile_pending) AND NOT EXISTS (
-                SELECT 1 FROM jobs j WHERE j.kind='creator_import'
+                SELECT 1 FROM jobs_v17 j WHERE j.kind='creator_import'
                 AND j.status IN ('queued','resolving','inventorying')
                 AND json_extract(j.artifacts_json,'$.creator_action')='daily_report')"""
         with self.db.connect() as conn:
@@ -329,14 +330,15 @@ class CreatorDailyReports:
         rows = conn.execute(
             """SELECT j.id,coalesce(json_extract(j.artifacts_json,'$.daily_retry_count'),0) AS n,
                       r.retry_at
-               FROM creator_daily_pending_retries r JOIN jobs j ON j.id=r.job_id
+               FROM creator_daily_pending_retries r JOIN jobs_v17 j ON j.id=r.job_id
                WHERE julianday(r.retry_at)<=julianday(?)""", (now.isoformat(),),
         ).fetchall()
         for row in rows:
             attempt = row["n"] + 1
             if attempt <= len(_RETRY_DELAYS):
                 conn.execute(
-                    """UPDATE jobs SET status='queued',progress=0,error_code='',error_message='',
+                    """UPDATE jobs_v17 SET status='queued',progress=0,error_code='',
+                        error_message='',
                               locked_at=NULL,lock_owner=NULL,lease_expires_at=NULL,updated_at=?,
                               artifacts_json=json_set(artifacts_json,'$.daily_auto_retry',
                                   json_object('status',status,'progress',progress,'retry_at',?,
@@ -483,11 +485,11 @@ class CreatorDailyReports:
     def _sync_delivery_path(conn, day: str, path: str | None) -> None:
         delivery = "(SELECT job_id FROM creator_daily_deliveries WHERE day=?)"
         conn.execute(
-            f"UPDATE jobs SET result_json=json_set(result_json,'$.path',?) WHERE id={delivery} "
+            f"UPDATE jobs_v17 SET result_json=json_set(result_json,'$.path',?) WHERE id={delivery} "
             "AND json_extract(result_json,'$.path') IS NOT ?", (path, day, path),
         )
         conn.execute(
-            f"UPDATE job_events SET result_json=json_set(result_json,'$.path',?) "
+            f"UPDATE job_events_v17 SET result_json=json_set(result_json,'$.path',?) "
             f"WHERE job_id={delivery} AND acknowledged_at IS NULL AND superseded_at IS NULL "
             "AND json_extract(result_json,'$.path') IS NOT ?", (path, day, path),
         )
@@ -511,10 +513,10 @@ class CreatorDailyReports:
             "next_tool": "get_creator_daily_report",
         }
         conn.execute(
-            "UPDATE jobs SET result_json=? WHERE id=?",
+            "UPDATE jobs_v17 SET result_json=? WHERE id=?",
             (json.dumps(result, ensure_ascii=False), job_id),
         )
-        row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+        row = conn.execute("SELECT * FROM jobs_v17 WHERE id=?", (job_id,)).fetchone()
         job = self.db._job_from_row(row)
         self.db._emit_job_event_conn(conn, job, status, result)
         conn.execute("UPDATE creator_daily_deliveries SET job_id=? WHERE day=?", (job_id, day))
@@ -619,7 +621,7 @@ class CreatorDailyReports:
             jobs.append(source)
         awaiting_analysis = [r[0] for r in conn.execute(
             "SELECT DISTINCT j.id FROM creator_daily_work_refs r "
-            "JOIN jobs j ON j.id=r.child_job_id "
+            "JOIN jobs_v17 j ON j.id=r.child_job_id "
             "WHERE r.day=? AND j.status='awaiting_agent_analysis' ORDER BY j.id", (day,),
         )]
         path = self._visible_path(date.fromisoformat(day), report["file_index"])

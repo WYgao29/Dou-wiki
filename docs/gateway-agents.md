@@ -308,6 +308,10 @@ Web 左侧「工作 → 博主日报」显示订阅状态、下一次检查时�
 
 ## 收藏与专题
 
+按日收藏需要版本 17 的状态库，默认关闭。用 `get_favorites_daily_sync(day?)` 查询本地进度。用户明确要求后，才用 `configure_favorites_daily_sync` 配置订阅或用 `sync_favorites_day` 补录一天。传递实际的 `gateway_context`。服务自行核对本机读取许可、[两个午夜的只读报告](design/2026-12-21-favorites-daily-sync-verification.md)和原账号。MCP 不接收报告、密钥或强制通过参数。首次登记前查询可能显示未验证。证据不足时报告「收藏日期未验证」，不要用手动批次模拟按日结果。原对话结束后能否自动接续尚未实测，转写完成后只能标为「待 AI 处理」。
+
+`inventory_complete` 只表示该次清点完成。遇到 `awaiting_analysis_job_ids` 时报告「待 AI 处理」，按原任务归属和协议 2 接续校正与分析。核对 `entry_id`、笔记和检索结果后再报告已入库。未在原对话结束后验证客户端自动接续前，不承诺无人值守。
+
 收藏通过 `scan_favorites` 开始清点，可传 `folder_ids`、`include_images`、`directory_only` 和原会话 `gateway_context`。用 `get_favorites_import` / `list_favorites_imports` 读取批次，`set_favorites_selection` 保存选择，`confirm_favorites_import` 按已有授权确认，`retry_favorites_import` 按状态重试。没有新建 Web 表单或额外扫描模式参数；Web 保留已有批次管理。收藏子任务的 `favorites_context.batch_silent=true` 只抑制逐条完成消息，校正和分析仍须完成。
 
 专题研究先用 `search_knowledge` / `get_entry` 读取资料，通过 `create_topic` / `set_topic_sources` 保存范围；专题内只用 `search_topic` / `get_topic` 的当前启用来源回答。没有证据时明确说明，不回退全库。用户要求保存或已有授权覆盖保存时，用 `save_topic_note(..., confirmed=true)` 逐字保存笔记。首次提交前生成一次 `request_id`，在回执丢失或其他需要重试的情况下复用该标识。专题没有自动成果生成，Web 也不提供 AI 聊天。

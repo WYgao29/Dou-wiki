@@ -746,6 +746,15 @@ display: flex; justify-content: flex-end; gap: var(--space-2); padding: var(--sp
 .fav-advanced { margin-top: var(--space-6); color: var(--text-2); font-size: var(--fs-13); }
 .fav-advanced summary { cursor: pointer; font-weight: var(--fw-semibold); }
 .fav-advanced .fav-toolbar { margin-top: var(--space-3); }
+.favorites-daily { color: var(--text-2); font-size: var(--fs-13); }
+.favorites-daily summary { cursor: pointer; font-weight: var(--fw-semibold); }
+.favorites-daily .fav-toolbar, #favorites-daily-status { margin-block: var(--space-3); }
+#favorites-daily-status p { margin-block: var(--space-2); }
+.favorites-daily-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center;
+  gap: var(--space-4); padding-block: var(--space-3); border-top: 1px solid var(--border);
+}
+.favorites-daily-row > a:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .jobs-list { border: 0; border-radius: 0; background: transparent; }
 .review-panel {
   margin-top: var(--space-8); padding: var(--space-6) 0 0; border: 0;

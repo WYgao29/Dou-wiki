@@ -64,6 +64,8 @@ class FavoritesService:
         run = self.store.load(job.id)
         if run["confirmed"]:
             return self.refresh(job.id)
+        if run["options"].get("source") in {"daily", "backfill"}:
+            return await self.core.favorites_daily.process(job)
         self.database.update_job(job.id, status=JobStatus.INVENTORYING, progress=0)
 
         async def checkpoint(snapshot):
@@ -105,7 +107,7 @@ class FavoritesService:
             entries = {
                 r["video_id"]: r
                 for r in conn.execute(
-                    "SELECT e.* FROM entries e JOIN favorites_items f ON e.video_id=f.work_id "
+                    "SELECT e.* FROM entries e JOIN favorites_items_v17 f ON e.video_id=f.work_id "
                     "WHERE f.parent_id=?",
                     (job_id,),
                 )
@@ -115,7 +117,7 @@ class FavoritesService:
             children = {
                 r["id"]: self.database._job_from_row(r)
                 for r in conn.execute(
-                    """SELECT j.* FROM jobs j JOIN favorites_items f ON f.child_id=j.id
+                    """SELECT j.* FROM jobs_v17 j JOIN favorites_items_v17 f ON f.child_id=j.id
                        WHERE f.parent_id=?""",
                     (job_id,),
                 )
@@ -139,8 +141,11 @@ class FavoritesService:
                 if child.status in {JobStatus.FAILED, JobStatus.CANCELLED}:
                     state = "failed"
                 elif child.status in TERMINAL:
-                    state = "completed"
-                    entry_id = child.result.get("entry_id") or entry_id
+                    if run["options"].get("source") in {"daily", "backfill"} and not entry_id:
+                        state = "failed"
+                    else:
+                        state = "completed"
+                        entry_id = child.result.get("entry_id") or entry_id
                 else:
                     state = "active"
             elif entry_id:
@@ -231,8 +236,9 @@ class FavoritesService:
         job = self.database.get_job(job_id)
         items = self._items(job_id, run)
         previous_ids = self.store.previous_work_ids(job_id)
+        manual = run["options"].get("source", "manual") == "manual"
         for item in items:
-            item["is_new"] = item["work_id"] not in previous_ids
+            item["is_new"] = manual and item["work_id"] not in previous_ids
         summary = self._summary(items, run["options"])
         summary["new"] = sum(1 for item in items if item.get("is_new"))
         chosen = [i for i in items if i["selected"] and not i["entry_id"]]
@@ -245,7 +251,7 @@ class FavoritesService:
                 saved_entries = {
                     row["work_id"]: row["entry_id"]
                     for row in conn.execute(
-                        "SELECT work_id,entry_id FROM favorites_items "
+                        "SELECT work_id,entry_id FROM favorites_items_v17 "
                         "WHERE parent_id=? AND selected=1 AND entry_id IS NOT NULL",
                         (job_id,),
                     )
@@ -334,11 +340,20 @@ class FavoritesService:
     def history(self, *, limit=50):
         if not 1 <= limit <= 1000:
             raise ValueError("limit 必须在 1 到 1000 之间")
-        return [
-            self.get(job_id, limit=1)
-            for job_id in self.store.parent_ids(limit=limit)
-            if not self.database.get_job(job_id).artifacts.get("user_deleted")
-        ]
+        records = []
+        for job_id in self.store.parent_ids(limit=limit):
+            try:
+                if not self.database.get_job(job_id).artifacts.get("user_deleted"):
+                    records.append(self.get(job_id, limit=1))
+            except JobStateError:
+                # A concurrent archive/cache cleanup can remove a row between
+                # listing IDs and loading it. Propagate every other conflict.
+                with self.database.connect() as conn:
+                    if conn.execute(
+                        "SELECT 1 FROM favorites_runs_v17 WHERE parent_id=?", (job_id,)
+                    ).fetchone():
+                        raise
+        return records
 
     def select(
         self,
@@ -386,7 +401,7 @@ class FavoritesService:
             intact = {
                 row["video_id"]: row["id"]
                 for row in conn.execute(
-                    "SELECT e.* FROM entries e JOIN favorites_items f ON e.video_id=f.work_id "
+                    "SELECT e.* FROM entries e JOIN favorites_items_v17 f ON e.video_id=f.work_id "
                     "WHERE f.parent_id=?",
                     (job_id,),
                 )
@@ -394,7 +409,7 @@ class FavoritesService:
             }
             items = []
             for row in conn.execute(
-                "SELECT work_id,data_json FROM favorites_items WHERE parent_id=?",
+                "SELECT work_id,data_json FROM favorites_items_v17 WHERE parent_id=?",
                 (job_id,),
             ):
                 work = json.loads(row["data_json"])
@@ -443,7 +458,8 @@ class FavoritesService:
         finished = sum(i["disposition"] in {"failed", "completed"} for i in children)
         warnings = (
             not run["snapshot"].get("complete")
-            or not run["snapshot"].get("folders_complete")
+            or (run["options"].get("source", "manual") == "manual"
+                and not run["snapshot"].get("folders_complete"))
             or bool(run["snapshot"].get("warnings"))
             or summary["failed"] > 0
             or any(i["job_status"] == JobStatus.COMPLETED_WITH_WARNINGS.value for i in children)
@@ -506,17 +522,24 @@ class FavoritesService:
             if parent.status == JobStatus.CANCELLED or parent.artifacts.get("cancel_requested"):
                 raise JobCancelledError("任务已取消或已请求取消，不能重试")
             run = self.store.load(job_id)
-            if not run["confirmed"]:
+            if run["confirmed"]:
+                return self._retry_children(job_id, run)
+            if run["options"].get("source") not in {"daily", "backfill"}:
                 return self.core.retry_job(job_id)
-            for item in self._items(job_id, run):
-                if not item["can_retry"]:
-                    continue
-                try:
-                    self.core.retry_job(item["job_id"])
-                except JobStateError:
-                    latest = self.database.get_job(item["job_id"])
-                    if latest.status == JobStatus.FAILED and not latest.artifacts.get(
-                        "user_deleted"
-                    ):
-                        raise
-            return self.refresh(job_id)
+        # The worker takes the profile lock before the entry lock. Release the
+        # latter before a retry opens the browser and checks the job again.
+        return self.core.retry_job(job_id)
+
+    def _retry_children(self, job_id: str, run):
+        for item in self._items(job_id, run):
+            if not item["can_retry"]:
+                continue
+            try:
+                self.core.retry_job(item["job_id"])
+            except JobStateError:
+                latest = self.database.get_job(item["job_id"])
+                if latest.status == JobStatus.FAILED and not latest.artifacts.get(
+                    "user_deleted"
+                ):
+                    raise
+        return self.refresh(job_id)

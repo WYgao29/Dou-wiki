@@ -10,6 +10,7 @@
 | [MCP 自助接入入口](agents/README.md) | 与客户端无关的配置步骤、参数契约和仓库外验收记录 |
 | [Gateway Agent 接入指南](gateway-agents.md) | MCP 接入、校正分析、批量选择与事件接续 |
 | [收藏批量导入](favorites-import.md) | MCP 新建、Web 已有批次管理与历史验证边界 |
+| [按日收藏核验与启用条件](design/2026-12-21-favorites-daily-sync-verification.md) | 版本 17 的只读证据、离线验收与待实测项 |
 | [合集批量导入](collections-import.md) | 合集链接、跨页选择、逐条处理、知识关系与验收范围 |
 | [授权与任务排障](troubleshooting.md) | 登录、作品类型、待处理任务和失败重试 |
 | [Service 协作 API](service-collaboration-api.md) | Service 与 mixin 的命名、锁和发布约定 |

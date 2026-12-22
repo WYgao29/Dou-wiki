@@ -81,7 +81,7 @@ async def test_media_restore_lost_lease_does_not_publish(service, monkeypatch) -
 
     def steal(*args, **kwargs):
         with service.database.connect() as conn:
-            conn.execute("UPDATE jobs SET lock_owner='replacement' WHERE id=?", (restore.id,))
+            conn.execute("UPDATE jobs_v17 SET lock_owner='replacement' WHERE id=?", (restore.id,))
         return publish(*args, **kwargs)
 
     monkeypatch.setattr(service, "persist_entry_documents_and_bundle_locked", steal)
@@ -132,7 +132,7 @@ async def test_retried_media_restore_cleans_only_its_legacy_download(
         (directory / "original.mp4.part").write_bytes(b"partial")
     with service.database.connect() as conn:
         conn.execute(
-            "UPDATE jobs SET lease_expires_at='2000-01-01T00:00:00+00:00' WHERE id=?",
+            "UPDATE jobs_v17 SET lease_expires_at='2000-01-01T00:00:00+00:00' WHERE id=?",
             (restore.id,),
         )
 
@@ -184,7 +184,7 @@ async def test_reclaimed_media_restore_keeps_the_new_workers_download(service, m
         await asyncio.wait_for(started.wait(), timeout=5)
         with service.database.connect() as conn:
             conn.execute(
-                "UPDATE jobs SET lease_expires_at='2000-01-01T00:00:00+00:00' WHERE id=?",
+                "UPDATE jobs_v17 SET lease_expires_at='2000-01-01T00:00:00+00:00' WHERE id=?",
                 (restore.id,),
             )
         new = asyncio.create_task(Worker(replacement).run_once())
@@ -357,7 +357,7 @@ async def test_media_restore_rolls_back_when_completion_cannot_be_saved(
     previous_source = source_path.read_bytes()
     with service.database.connect() as conn:
         conn.execute(
-            """CREATE TRIGGER fail_media_completion BEFORE UPDATE ON jobs
+            """CREATE TRIGGER fail_media_completion BEFORE UPDATE ON jobs_v17
                WHEN NEW.kind='media_restore' AND NEW.status='completed' BEGIN
                    SELECT RAISE(ABORT, 'media completion failed');
                END"""

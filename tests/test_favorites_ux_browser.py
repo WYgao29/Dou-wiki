@@ -101,6 +101,20 @@ async def ux_ui():
             await route.fulfill(json={"worker": {"running": True}})
         elif url.path == "/api/auth/status":
             await route.fulfill(json={"channels": {"douyin": {"user_state": "authorized"}}})
+        elif url.path == "/api/favorites/daily-sync":
+            selected = query.get("day", ["2026-12-21"])[0]
+            await route.fulfill(json={
+                "day": selected, "time_verified": True, "enabled": True,
+                "daily_time": "00:00", "timezone": "Asia/Shanghai",
+                "windows": [{"inventory_state": "complete", "job_id": "job1",
+                             "start": selected + "T00:00:00", "end": "2026-12-22T00:00:00",
+                             "as_of": "2026-12-22T02:05:00"}],
+                "items": [{"title": "收藏的测试视频", "entry_id": None, "job_id": "child",
+                           "original_url": "https://www.douyin.com/video/10001",
+                           "published_at": "2022-01-01T00:00:00", "author": "测试作者",
+                           "times": [selected + "T23:59:00"], "status": "awaiting_agent_analysis"}],
+                "summary": {"total": 1, "in_library": 0}, "warnings": [],
+            })
         elif url.path == "/api/favorites/imports":
             if req.method == "POST":
                 await route.fulfill(json={"job_id": "works", "status": "queued"})
@@ -240,6 +254,17 @@ async def ux_ui():
             gate=gate,
         )
         await browser.close()
+
+
+async def test_favorites_daily_readonly_date_and_pending_ai(ux_ui):
+    await ux_ui.open()
+    page = ux_ui.page
+    await page.locator("#favorites-daily summary").click()
+    await expect(page.locator("#favorites-daily-items")).to_contain_text("待 AI 处理")
+    await expect(page.locator("#favorites-daily-status")).to_contain_text("已入库 0 条")
+    await page.locator("#favorites-daily-day").fill("2026-12-20")
+    await expect(page.locator("#favorites-daily-items")).to_contain_text("2026-12-20 23:59")
+    assert all(call["method"] == "GET" for call in ux_ui.calls)
 
 
 async def test_new_directory_controls_are_absent_but_existing_records_are_selectable(ux_ui):

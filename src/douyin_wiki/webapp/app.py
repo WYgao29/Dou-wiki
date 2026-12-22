@@ -981,6 +981,10 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
 
+    @app.get("/api/favorites/daily-sync")
+    async def favorites_daily_sync(day: str | None = None):
+        return await favorites_call(core.favorites_daily.get, day)
+
     @app.post("/api/favorites/imports")
     async def favorites_scan():
         raise HTTPException(

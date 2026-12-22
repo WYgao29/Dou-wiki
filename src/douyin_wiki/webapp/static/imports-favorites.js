@@ -63,7 +63,7 @@
     const currentScope = filtersAreCurrent();
     $("confirm").disabled = busy || !canSelect() || !currentScope || !selectedCount() || pending.size > 0 ||
       Boolean(saving) || saveError || (!current.complete && !$("partial").checked);
-    $("confirm").hidden = Boolean(current?.confirmed || current?.directory_only || current?.status === "cancelled");
+    $("confirm").hidden = Boolean(current?.day || current?.confirmed || current?.directory_only || current?.status === "cancelled");
     if (jobId) $("history").value = jobId;
     $("bulk").hidden = !canSelect();
     ["select-all", "exclude-all", "select-page", "select-filtered", "exclude-filtered", "select-folder", "exclude-folder"].forEach((id) => {
@@ -202,7 +202,8 @@
     const rows = await request(base);
     $("history").replaceChildren(node("option", "选择已有任务")); $("history").firstChild.value = "";
     for (const item of rows) {
-      const scope = item.directory_only ? "仅目录" : item.folder_ids?.length ? item.folder_ids.length + " 个收藏夹" : "全部收藏";
+      const scope = item.day ? item.day + (item.source === "backfill" ? " 补录" : " 收藏") :
+        item.directory_only ? "仅目录" : item.folder_ids?.length ? item.folder_ids.length + " 个收藏夹" : "全部收藏";
       const count = item.directory_only ? (item.folders?.length || 0) + " 个夹" : (item.summary?.discovered || 0) + " 件";
       const option = node("option", [formatTime(item.created_at), item.nickname, scope, count,
         item.status_label || item.status, legacy(item) ? "旧版本" : ""].filter(Boolean).join(" · "));
@@ -387,6 +388,67 @@
     await request(base + "/" + encodeURIComponent(jobId) + "/confirm", {accept_partial: $("partial").checked});
     await load(); await history(); D.navigate("/jobs/" + encodeURIComponent(jobId));
   }
+  let dailyRequest = 0;
+  async function readDaily() {
+    const serial = ++dailyRequest, day = $("daily-day").value;
+    const status = $("daily-status"), items = $("daily-items");
+    const phases = {unread:"尚未清点", reading:"清点中", provisional:"暂定", waiting:"等待复查",
+      continue:"分轮读取中", retry:"待补查", review:"待核查", auth:"需要登录",
+      blocked:"日期未验证", complete:"已清点", cancelled:"已取消"};
+    const labels = {existing:"库中已有", completed:"已入库", awaiting_agent_analysis:"待 AI 处理",
+      needs_auth:"需要登录", needs_review:"待复核", failed:"处理失败", cancelled:"已取消",
+      trashed:"仍在废纸篓", conflict:"处理选项冲突", missing:"资料不可用"};
+    const local = (value) => value.slice(0,16).replace("T"," ");
+    status.textContent = "正在读取本地记录…";
+    items.replaceChildren();
+    try {
+      const data = await request("/api/favorites/daily-sync" + (day ? "?day=" + encodeURIComponent(day) : ""));
+      if (serial !== dailyRequest) return;
+      if (data.day) $("daily-day").value = data.day;
+      $("daily-subscription").textContent = !data.time_verified ? "收藏日期未验证，按日导入已关闭" :
+        data.auth_paused ? "每日导入已暂停，请恢复原账号授权" :
+        data.enabled ? "每天 " + data.daily_time + " 检查 · " + data.timezone : "每日导入已停用";
+      status.replaceChildren();
+      if (!data.windows.length) status.append(node("p","尚未清点"));
+      for (const w of data.windows) {
+        const next = w.next_check_at || w.next_retry_at;
+        const note = [phases[w.inventory_state] || "待核查", local(w.start) + " 至 " + local(w.end)];
+        if (w.as_of) note.push("截至 " + local(w.as_of));
+        else if (w.provisional) note.push("暂定 " + w.provisional + " 件");
+        if (w.skipped) note.push("跳过图文或不可用作品 " + w.skipped + " 件");
+        if (next) note.push("下次检查 " + local(next));
+        const line = node("p", note.join(" · "));
+        if (w.job_id) {
+          const link = node("a", "查看任务", "text-button");
+          link.href = "/jobs/" + encodeURIComponent(w.job_id); line.append("  ",link);
+        }
+        status.append(line);
+      }
+      for (const warning of data.warnings) status.append(node("p", warning, "hint-copy"));
+      if (data.items.length) {
+        status.append(node("p", "已核实 " + data.summary.total + " 条视频，已入库 " +
+          data.summary.in_library + " 条。收藏时间按抖音列表推算。"));
+      } else if (data.inventory_complete) status.append(node("p","截至本次清点无新增视频"));
+      for (const item of data.items) {
+        const row = node("div", null, "favorites-daily-row");
+        const title = node("a", item.title);
+        title.href = item.original_url; title.target = "_blank"; title.rel = "noopener noreferrer";
+        title.title = item.title + " · " + item.author + " · 发布于 " + local(item.published_at);
+        row.append(title, node("span", item.times.map(local).join("、")));
+        const label = labels[item.status] || "处理中";
+        const href = item.entry_id ? "/articles/" + encodeURIComponent(item.entry_id) :
+          item.job_id ? "/jobs/" + encodeURIComponent(item.job_id) : null;
+        const link = node(href ? "a" : "span", label);
+        if (href) link.href = href;
+        row.append(link); items.append(row);
+      }
+    } catch (error) {
+      if (serial === dailyRequest) status.textContent = error.message || "无法读取收藏进度";
+    }
+  }
+  $("daily").addEventListener("toggle", () => { if ($("daily").open) readDaily(); });
+  $("daily-day").addEventListener("change", readDaily);
+  $("daily-refresh").addEventListener("click", readDaily);
   function search() { return run(async () => { page = 1; await load(); }); }
   function scheduleSearch() {
     controls();

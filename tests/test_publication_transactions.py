@@ -411,7 +411,7 @@ async def test_worker_removes_orphaned_media_downloads_when_it_recovers_the_job(
         service.cancel_job(restore.id)
     with service.database.connect() as conn:
         conn.execute(
-            "UPDATE jobs SET lease_expires_at='2000-01-01T00:00:00+00:00' WHERE id=?",
+            "UPDATE jobs_v17 SET lease_expires_at='2000-01-01T00:00:00+00:00' WHERE id=?",
             (restore.id,),
         )
     await Worker(service).run_once()
@@ -458,7 +458,7 @@ async def test_recovery_keeps_a_detached_downloading_process_directory(service, 
         abandoned = Path(ready.read_text())
         with service.database.connect() as conn:
             conn.execute(
-                "UPDATE jobs SET lease_expires_at='2000-01-01T00:00:00+00:00' WHERE id=?",
+                "UPDATE jobs_v17 SET lease_expires_at='2000-01-01T00:00:00+00:00' WHERE id=?",
                 (restore.id,),
             )
         finished = await Worker(service).run_once()
@@ -485,7 +485,7 @@ async def test_lost_lease_cannot_publish_entry(service, monkeypatch):
 
     def steal(*args, **kwargs):
         with service.database.connect() as conn:
-            conn.execute("UPDATE jobs SET lock_owner='replacement' WHERE id=?", (job.id,))
+            conn.execute("UPDATE jobs_v17 SET lock_owner='replacement' WHERE id=?", (job.id,))
         return original(*args, **kwargs)
 
     monkeypatch.setattr(service, "persist_entry_documents_and_bundle", steal)

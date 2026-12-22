@@ -212,7 +212,7 @@ async def test_favorites_retry_rejects_inactive_parent_without_requeuing_childre
     service.database.update_job(children[0], status=JobStatus.FAILED, unlock=True)
     if blocked_by == "cancel_requested":
         with service.database.connect() as conn:
-            conn.execute("UPDATE jobs SET locked_at=updated_at WHERE id=?", (parent.id,))
+            conn.execute("UPDATE jobs_v17 SET locked_at=updated_at WHERE id=?", (parent.id,))
         service.cancel_job(parent.id)
     elif blocked_by == "cancelled":
         service.cancel_job(parent.id)
@@ -337,7 +337,9 @@ async def test_running_cancel_wins_late_error_and_retry_clears_stale_flag(servic
     assert cancelled.status == JobStatus.CANCELLED
     with service.database.connect() as conn:
         assert (
-            conn.execute("SELECT lock_owner FROM jobs WHERE id=?", (job.id,)).fetchone()[0] is None
+            conn.execute(
+                "SELECT lock_owner FROM jobs_v17 WHERE id=?", (job.id,)
+            ).fetchone()[0] is None
         )
     with pytest.raises(JobCancelledError):
         service.database.update_job(job.id, status=JobStatus.COMPLETED)
@@ -481,7 +483,7 @@ async def test_worker_recovery_finishes_creator_parent_of_cancelled_child(servic
     service.database.update_job(parent.id, result={"child_job_ids": [child.id]})
     expired = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
     with service.database.connect() as conn:
-        conn.execute("UPDATE jobs SET lease_expires_at=? WHERE id=?", (expired, child.id))
+        conn.execute("UPDATE jobs_v17 SET lease_expires_at=? WHERE id=?", (expired, child.id))
     assert await Worker(service).run_once() is None
     assert service.database.get_job(child.id).status == JobStatus.CANCELLED
     assert service.database.get_job(parent.id).status == JobStatus.COMPLETED_WITH_WARNINGS

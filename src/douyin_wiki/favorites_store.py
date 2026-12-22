@@ -15,25 +15,25 @@ from .models import CaptureRequest, JobStatus
 from .time_utils import iso_now
 
 FAVORITES_SCHEMA = """
-CREATE TABLE IF NOT EXISTS favorites_runs (
-    parent_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+CREATE TABLE IF NOT EXISTS favorites_runs_v17 (
+    parent_id TEXT PRIMARY KEY REFERENCES jobs_v17(id) ON DELETE CASCADE,
     options_json TEXT NOT NULL,
     snapshot_json TEXT NOT NULL DEFAULT '{}',
     confirmed INTEGER NOT NULL DEFAULT 0,
     accept_partial INTEGER NOT NULL DEFAULT 0
 );
-CREATE TABLE IF NOT EXISTS favorites_items (
-    parent_id TEXT NOT NULL REFERENCES favorites_runs(parent_id) ON DELETE CASCADE,
+CREATE TABLE IF NOT EXISTS favorites_items_v17 (
+    parent_id TEXT NOT NULL REFERENCES favorites_runs_v17(parent_id) ON DELETE CASCADE,
     work_id TEXT NOT NULL,
     position INTEGER NOT NULL,
     data_json TEXT NOT NULL,
     selected INTEGER NOT NULL,
     selection_explicit INTEGER NOT NULL DEFAULT 0,
-    child_id TEXT REFERENCES jobs(id),
+    child_id TEXT REFERENCES jobs_v17(id),
     entry_id TEXT,
     PRIMARY KEY(parent_id, work_id)
 );
-CREATE INDEX IF NOT EXISTS idx_favorites_items_child ON favorites_items(child_id);
+CREATE INDEX IF NOT EXISTS idx_favorites_items_child ON favorites_items_v17(child_id);
 """
 
 TERMINAL = {
@@ -61,8 +61,8 @@ class FavoritesStore:
     @staticmethod
     def _run(conn: sqlite3.Connection, job_id: str) -> dict:
         row = conn.execute(
-            """SELECT f.*, j.status, j.request_json FROM favorites_runs f
-               JOIN jobs j ON j.id=f.parent_id
+            """SELECT f.*, j.status, j.request_json FROM favorites_runs_v17 f
+               JOIN jobs_v17 j ON j.id=f.parent_id
                WHERE f.parent_id=? AND j.kind='favorites_import'""",
             (job_id,),
         ).fetchone()
@@ -82,27 +82,19 @@ class FavoritesStore:
             return self._run(conn, job_id)
 
     def create(self, request: CaptureRequest, options: dict) -> str:
-        job_id, now = uuid.uuid4().hex, iso_now()
         with self.database.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            conn.execute(
-                """INSERT INTO jobs(id,kind,status,progress,request_json,artifacts_json,
-                   result_json,created_at,updated_at)
-                   VALUES (?,'favorites_import',?,0,?,?,?, ?,?)""",
-                (
-                    job_id,
-                    JobStatus.QUEUED.value,
-                    request.model_dump_json(),
-                    json.dumps({"favorites_options": options}),
-                    "{}",
-                    now,
-                    now,
-                ),
-            )
-            conn.execute(
-                "INSERT INTO favorites_runs(parent_id,options_json) VALUES (?,?)",
-                (job_id, json.dumps(options)),
-            )
+            return self.create_conn(conn, request, options)
+
+    @staticmethod
+    def create_conn(conn, request, options):
+        job_id = Database._insert_job_conn(
+            conn, request, kind="favorites_import", artifacts={"favorites_options": options}
+        )
+        conn.execute(
+            "INSERT INTO favorites_runs_v17(parent_id,options_json) VALUES (?,?)",
+            (job_id, json.dumps(options)),
+        )
         return job_id
 
     def previous_work_ids(self, job_id: str) -> set[str]:
@@ -117,7 +109,8 @@ class FavoritesStore:
         return [
             row["work_id"]
             for row in conn.execute(
-                "SELECT work_id FROM favorites_items WHERE parent_id=? ORDER BY position,work_id",
+                "SELECT work_id FROM favorites_items_v17"
+                " WHERE parent_id=? ORDER BY position,work_id",
                 (source_id,),
             )
         ]
@@ -126,9 +119,11 @@ class FavoritesStore:
     def _previous_run_conn(
         conn: sqlite3.Connection, job_id: str, run: dict, account_id: str
     ) -> str | None:
-        current = conn.execute("SELECT created_at,rowid FROM jobs WHERE id=?", (job_id,)).fetchone()
+        current = conn.execute(
+            "SELECT created_at,rowid FROM jobs_v17 WHERE id=?", (job_id,)
+        ).fetchone()
         rows = conn.execute(
-            """SELECT f.* FROM favorites_runs f JOIN jobs j ON j.id=f.parent_id
+            """SELECT f.* FROM favorites_runs_v17 f JOIN jobs_v17 j ON j.id=f.parent_id
                WHERE j.created_at<? OR (j.created_at=? AND j.rowid<?)
                ORDER BY j.created_at DESC,j.rowid DESC""",
             (current["created_at"], current["created_at"], current["rowid"]),
@@ -137,6 +132,7 @@ class FavoritesStore:
             options, snapshot = json.loads(row["options_json"]), json.loads(row["snapshot_json"])
             if (
                 not options.get("directory_only")
+                and options.get("source", "manual") == "manual"
                 and set(options.get("folder_ids") or [])
                 == set(run["options"].get("folder_ids") or [])
                 and snapshot.get("account_id") == account_id
@@ -155,7 +151,7 @@ class FavoritesStore:
             "ignored_legacy_ids": [],
         }
         rows = conn.execute(
-            "SELECT * FROM favorites_items WHERE parent_id=? ORDER BY position,work_id",
+            "SELECT * FROM favorites_items_v17 WHERE parent_id=? ORDER BY position,work_id",
             (source_id,),
         ).fetchall()
         for index, row in enumerate(rows, start=1):
@@ -167,7 +163,7 @@ class FavoritesStore:
             elif row["selected"] and not explicit and allowed:
                 inheritance["ignored_legacy_ids"].append(row["work_id"])
             conn.execute(
-                """INSERT OR IGNORE INTO favorites_items
+                """INSERT OR IGNORE INTO favorites_items_v17
                    (parent_id,work_id,position,data_json,selected,selection_explicit)
                    VALUES (?,?,?,?,?,?)""",
                 (job_id, row["work_id"], index, row["data_json"], int(selected), int(explicit)),
@@ -220,20 +216,21 @@ class FavoritesStore:
                 for work in works:
                     if not wanted.intersection(work.get("folder_ids", [])):
                         conn.execute(
-                            "UPDATE favorites_items SET data_json=?,selected=0 "
+                            "UPDATE favorites_items_v17 SET data_json=?,selected=0 "
                             "WHERE parent_id=? AND work_id=?",
                             (json.dumps(work, ensure_ascii=False), job_id, work["work_id"]),
                         )
                 works = scoped
             # Keep checkpointed works: visibility on resume is not a deletion signal.
             position = conn.execute(
-                "SELECT COALESCE(MAX(position),0) FROM favorites_items WHERE parent_id=?", (job_id,)
+                "SELECT COALESCE(MAX(position),0) FROM favorites_items_v17 WHERE parent_id=?",
+                (job_id,)
             ).fetchone()[0]
             if not run["options"].get("directory_only"):
                 for work in works:
                     position += 1
                     conn.execute(
-                        """INSERT INTO favorites_items
+                        """INSERT INTO favorites_items_v17
                            (parent_id,work_id,position,data_json,selected)
                            VALUES (?,?,?,?,?) ON CONFLICT(parent_id,work_id) DO UPDATE
                            SET data_json=excluded.data_json""",
@@ -246,14 +243,14 @@ class FavoritesStore:
                         ),
                     )
             conn.execute(
-                "UPDATE favorites_runs SET snapshot_json=? WHERE parent_id=?",
+                "UPDATE favorites_runs_v17 SET snapshot_json=? WHERE parent_id=?",
                 (json.dumps(payload, ensure_ascii=False), job_id),
             )
 
     def rows(self, job_id: str) -> list[dict[str, Any]]:
         with self.database.connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM favorites_items WHERE parent_id=? ORDER BY position,work_id",
+                "SELECT * FROM favorites_items_v17 WHERE parent_id=? ORDER BY position,work_id",
                 (job_id,),
             ).fetchall()
         return [{**dict(r), "work": json.loads(r["data_json"])} for r in rows]
@@ -288,10 +285,12 @@ class FavoritesStore:
         with self.database.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             run = self._run(conn, job_id)
+            if run["options"].get("source", "manual") != "manual":
+                raise JobStateError("按日清点由系统核对，不能手动选择或确认")
             if run["confirmed"] or run["status"] != JobStatus.NEEDS_SELECTION.value:
                 raise JobStateError("只有待选择作品的收藏任务可以修改选择")
             rows = conn.execute(
-                "SELECT work_id,data_json FROM favorites_items WHERE parent_id=?", (job_id,)
+                "SELECT work_id,data_json FROM favorites_items_v17 WHERE parent_id=?", (job_id,)
             ).fetchall()
             if folder_id and folder_id not in {f["id"] for f in run["snapshot"].get("folders", [])}:
                 raise JobStateError("收藏夹不属于当前清单")
@@ -327,7 +326,7 @@ class FavoritesStore:
                         continue
                     targets.append((int(selected), job_id, row["work_id"]))
             conn.executemany(
-                "UPDATE favorites_items SET selected=?,selection_explicit=1 "
+                "UPDATE favorites_items_v17 SET selected=?,selection_explicit=1 "
                 "WHERE parent_id=? AND work_id=?",
                 targets,
             )
@@ -336,6 +335,8 @@ class FavoritesStore:
         with self.database.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             run = self._run(conn, job_id)
+            if run["options"].get("source", "manual") != "manual":
+                raise JobStateError("按日清点由系统核对，不能手动选择或确认")
             if run["options"].get("directory_only"):
                 raise JobStateError("收藏夹目录任务不能提交作品")
             if run["confirmed"]:
@@ -344,91 +345,118 @@ class FavoritesStore:
                 raise JobStateError("清点结束后才能提交收藏作品")
             if not run["snapshot"].get("complete") and not accept_partial:
                 raise JobStateError("清单未完整读取；仅导入已发现作品需显式 accept_partial=true")
-            request = run["request"]
-            active = active_capture_jobs(conn)
-            rows = conn.execute(
-                "SELECT * FROM favorites_items WHERE parent_id=? AND selected=1 ORDER BY position",
-                (job_id,),
-            ).fetchall()
-            plans = []
-            for row in rows:
-                work = json.loads(row["data_json"])
-                if not eligible(work, run["options"]):
+            self.dispatch_conn(conn, job_id, run, entry_intact, accept_partial=accept_partial)
+
+    @staticmethod
+    def dispatch_conn(conn, job_id, run, entry_intact, *, daily=False, accept_partial=False):
+        skipped = {}
+        request = run["request"]
+        active = active_capture_jobs(conn)
+        rows = conn.execute(
+            "SELECT * FROM favorites_items_v17 WHERE parent_id=? AND selected=1 ORDER BY position",
+            (job_id,),
+        ).fetchall()
+        plans = []
+        for row in rows:
+            work = json.loads(row["data_json"])
+            if not eligible(work, run["options"]):
+                continue
+            existing = conn.execute(
+                "SELECT * FROM entries WHERE video_id=?", (row["work_id"],)
+            ).fetchone()
+            if existing and entry_intact(existing):
+                plans.append((row, work, existing["id"], None))
+                continue
+            if daily and conn.execute(
+                "SELECT 1 FROM trashed_entry_videos WHERE video_id=?", (row["work_id"],)
+            ).fetchone():
+                skipped[row["work_id"]] = "trashed"
+                continue
+            child = active.get(row["work_id"]) or active.get(work["canonical_url"])
+            if (
+                child
+                and child.request.options.processing_key() != request.options.processing_key()
+            ):
+                if daily:
+                    skipped[row["work_id"]] = "conflict"
                     continue
-                existing = conn.execute(
-                    "SELECT * FROM entries WHERE video_id=?", (row["work_id"],)
-                ).fetchone()
-                if existing and entry_intact(existing):
-                    plans.append((row, work, existing["id"], None))
-                    continue
-                child = active.get(row["work_id"]) or active.get(work["canonical_url"])
-                if (
-                    child
-                    and child.request.options.processing_key() != request.options.processing_key()
-                ):
-                    raise JobStateError(f"作品 {row['work_id']} 已有不同处理选项的活动任务")
-                plans.append((row, work, None, child))
-            for row, work, entry_id, child in plans:
-                if entry_id:
-                    conn.execute(
-                        "UPDATE favorites_items SET entry_id=? WHERE parent_id=? AND work_id=?",
-                        (entry_id, job_id, row["work_id"]),
-                    )
-                    continue
-                child_id = child.id if child else None
-                if not child_id:
-                    child_id, now = uuid.uuid4().hex, iso_now()
-                    child_request = CaptureRequest(
-                        share_text=work["canonical_url"],
-                        options=request.options,
-                        gateway_context=request.gateway_context,
-                    )
-                    context = {
-                        "parent_job_id": job_id,
-                        "work_id": row["work_id"],
-                        "batch_silent": True,
-                    }
-                    conn.execute(
-                        """INSERT INTO jobs(id,kind,status,request_json,artifacts_json,
-                           result_json,created_at,updated_at)
-                   VALUES (?,'capture',?,?,?,'{}',?,?)""",
-                        (
-                            child_id,
-                            JobStatus.QUEUED.value,
-                            child_request.model_dump_json(),
-                            json.dumps({"favorites_context": context}),
-                            now,
-                            now,
-                        ),
-                    )
+                raise JobStateError(f"作品 {row['work_id']} 已有不同处理选项的活动任务")
+            plans.append((row, work, None, child))
+        for work_id in skipped:
+            conn.execute(
+                "UPDATE favorites_items_v17 SET selected=0 WHERE parent_id=? AND work_id=?",
+                (job_id, work_id),
+            )
+        for row, work, entry_id, child in plans:
+            if entry_id:
                 conn.execute(
-                    "UPDATE favorites_items SET child_id=? WHERE parent_id=? AND work_id=?",
-                    (child_id, job_id, row["work_id"]),
+                    "UPDATE favorites_items_v17 SET entry_id=? WHERE parent_id=? AND work_id=?",
+                    (entry_id, job_id, row["work_id"]),
+                )
+                continue
+            child_id = child.id if child else None
+            if not child_id:
+                child_id, now = uuid.uuid4().hex, iso_now()
+                child_request = CaptureRequest(
+                    share_text=work["canonical_url"],
+                    options=request.options,
+                    gateway_context=request.gateway_context,
+                )
+                context = {
+                    "parent_job_id": job_id,
+                    "work_id": row["work_id"],
+                    "batch_silent": True,
+                }
+                conn.execute(
+                    """INSERT INTO jobs_v17(id,kind,status,request_json,artifacts_json,
+                       result_json,created_at,updated_at)
+               VALUES (?,'capture',?,?,?,'{}',?,?)""",
+                    (
+                        child_id,
+                        JobStatus.QUEUED.value,
+                        child_request.model_dump_json(),
+                        json.dumps({"favorites_context": context}),
+                        now,
+                        now,
+                    ),
                 )
             conn.execute(
-                "UPDATE favorites_runs SET confirmed=1,accept_partial=? WHERE parent_id=?",
-                (int(accept_partial), job_id),
+                "UPDATE favorites_items_v17 SET child_id=? WHERE parent_id=? AND work_id=?",
+                (child_id, job_id, row["work_id"]),
             )
+        conn.execute(
+            "UPDATE favorites_runs_v17 SET confirmed=1,accept_partial=? WHERE parent_id=?",
+            (int(accept_partial), job_id),
+        )
+        return skipped
 
     def parent_ids(
-        self, *, child_id: str | None = None, limit: int | None = None, needs_refresh: bool = False
+        self, *, child_id: str | None = None, limit: int | None = None, needs_refresh: bool = False,
+        manual_only: bool = False,
     ) -> list[str]:
         with self.database.connect() as conn:
             if child_id:
                 rows = conn.execute(
-                    "SELECT DISTINCT parent_id FROM favorites_items WHERE child_id=?", (child_id,)
+                    "SELECT DISTINCT parent_id FROM favorites_items_v17 WHERE child_id=?",
+                    (child_id,)
                 ).fetchall()
             else:
-                sql = "SELECT f.parent_id FROM favorites_runs f JOIN jobs j ON j.id=f.parent_id"
+                sql = (
+                    "SELECT f.parent_id FROM favorites_runs_v17 f "
+                    "JOIN jobs_v17 j ON j.id=f.parent_id"
+                )
                 if needs_refresh:
                     sql += (
                         " WHERE f.confirmed=1 AND (j.status NOT IN "
                         "('completed','completed_with_warnings','failed','cancelled') OR EXISTS ("
-                        "SELECT 1 FROM favorites_items i JOIN jobs c ON c.id=i.child_id "
+                        "SELECT 1 FROM favorites_items_v17 i JOIN jobs_v17 c ON c.id=i.child_id "
                         "WHERE i.parent_id=f.parent_id AND (c.updated_at>j.updated_at "
                         "OR c.status NOT IN "
                         "('completed','completed_with_warnings','failed','cancelled'))))"
                     )
+                if manual_only:
+                    sql += " AND " if needs_refresh else " WHERE "
+                    sql += "COALESCE(json_extract(f.options_json,'$.source'),'manual')='manual'"
                 sql += " ORDER BY j.created_at DESC"
                 rows = conn.execute(
                     sql + (" LIMIT ?" if limit is not None else ""),

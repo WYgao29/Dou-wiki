@@ -161,6 +161,14 @@ class AuthGuidanceSettings(BaseModel):
     poll_seconds: float = Field(default=5, ge=2, le=30)
 
 
+class FavoritesDailySettings(BaseModel):
+    """Local opt-in only. No enabling flag in MCP or in a verification report."""
+
+    model_config = ConfigDict(extra="forbid")
+    allow_browser: bool = Field(default=False, strict=True)
+    reports_dir: Path | None = None
+
+
 class WebSettings(BaseModel):
     enabled: bool = True
     host: str = "127.0.0.1"
@@ -183,6 +191,7 @@ class AppConfig(BaseModel):
     media: MediaSettings = Field(default_factory=MediaSettings)
     worker: WorkerSettings = Field(default_factory=WorkerSettings)
     auth_guidance: AuthGuidanceSettings = Field(default_factory=AuthGuidanceSettings)
+    favorites_daily: FavoritesDailySettings = Field(default_factory=FavoritesDailySettings)
     web: WebSettings = Field(default_factory=WebSettings)
 
     @field_validator("analysis_mode", mode="before")
@@ -254,11 +263,18 @@ def render_default_config(config: AppConfig | None = None) -> str:
         if cfg.media.browser_profile
         else ""
     )
+    daily = cfg.favorites_daily
+    daily_block = ""
+    if daily.allow_browser or daily.reports_dir is not None:
+        daily_block = f"[favorites_daily]\nallow_browser = {str(daily.allow_browser).lower()}\n"
+        if daily.reports_dir is not None:
+            daily_block += f"reports_dir = {_toml_string(daily.reports_dir)}\n"
+        daily_block += "\n"
     return f"""vault_path = {_toml_string(cfg.vault_path)}
 timezone = {_toml_string(cfg.timezone)}
 analysis_mode = {_toml_string(cfg.analysis_mode.value)}
 
-[embeddings]
+{daily_block}[embeddings]
 provider = {_toml_string(cfg.embeddings.provider)}
 model = {_toml_string(cfg.embeddings.model)}
 fallback_dimensions = {cfg.embeddings.fallback_dimensions}

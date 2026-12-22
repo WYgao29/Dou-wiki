@@ -6,6 +6,7 @@ import json
 import os
 import plistlib
 import shutil
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -222,9 +223,10 @@ async def test_mcp_rejects_unsupported_state_until_initialization_succeeds(
     for _ in range(2):
         with pytest.raises(ToolError, match="不支持此状态库"):
             await mcp.call_tool("capture_douyin", request)
-    assert service.database.count_jobs() == 0
-
-    with service.database.connect() as conn:
+    with pytest.raises(JobStateError):
+        service.database.count_jobs()
+    with sqlite3.connect(service.database.path) as conn:
+        assert conn.execute("SELECT count(*) FROM jobs_v17").fetchone()[0] == 0
         conn.execute(f"PRAGMA user_version={STATE_SCHEMA_VERSION}")
     await mcp.call_tool("capture_douyin", request)
     assert service.database.count_jobs(status=JobStatus.QUEUED) == 1

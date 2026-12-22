@@ -943,7 +943,7 @@ async def test_auth_guidance_launch_failure_preserves_paused_job(service) -> Non
     assert launcher.calls == 1
     with service.database.connect() as connection:
         row = connection.execute(
-            "SELECT locked_at, lock_owner FROM jobs WHERE id=?", (job.id,)
+            "SELECT locked_at, lock_owner FROM jobs_v17 WHERE id=?", (job.id,)
         ).fetchone()
     assert row["locked_at"] is None
     assert row["lock_owner"] is None

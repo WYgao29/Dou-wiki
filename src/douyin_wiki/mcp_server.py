@@ -35,7 +35,7 @@ INSTRUCTIONS = f"""这是抖库 {__version__}，本地知识库只由当前 Gate
 使用 tools/list 返回的全部工具，按用户任务和已有授权执行，不逐项重复审批。
 源码仓库由 Codex 维护，外部 Agent 对仓库只读，不修改源码、项目配置、依赖或 Git 状态；
 所有客户端配置、技能、脚本、日志和临时文件放在仓库外。
-复用已确认的 0.2.0 配置、schema 16 新库和已登录浏览器 Profile；旧库不自动迁移。
+复用已确认的配置和已登录浏览器 Profile。此构建使用 schema 17，旧库不自动迁移。
 正式运行使用仓库外独立 runtime 的 wheel 安装；升级后退出旧 STDIO 进程并重建连接，
 重新读取 tools/list 和 instructions。
 Web 管理已有任务、灵感和专题笔记，不创建业务请求，不提供聊天、模型设置或自动成果；
@@ -95,6 +95,8 @@ Worker 定时清点，get_creator_daily_report 读取合并日报及 awaiting_an
 普通一次性同步不创建订阅。
 收藏由 scan_favorites 创建，get_favorites_import / list_favorites_imports 读取，
 set_favorites_selection 保存选择，confirm_favorites_import 按已有授权确认；没有 Web 新建入口。
+按日收藏用 get_favorites_daily_sync 查询。日期未经验证时，不能启用 configure_favorites_daily_sync
+或用 sync_favorites_day 补录。按日清点没有手动选择步骤。待 AI 处理的任务不能计入已入库。
 专题研究使用 search_knowledge / get_entry 找资料、create_topic / set_topic_sources 保存范围；
 从日报加入专题时只提交用户选定的 topic_candidates，并带 report_date 追加，禁止默认全选。
 新建专题时生成唯一的 request_id，同一次创建重试时沿用原编号和参数。
@@ -672,6 +674,28 @@ def doctor() -> dict[str, Any]:
     from .setup import doctor as run_doctor
 
     return _payload(run_doctor(load_config()))
+
+
+@mcp.tool()
+def configure_favorites_daily_sync(
+    enabled: bool, daily_time: str | None = None, gateway_context: dict[str, Any] | None = None
+) -> dict:
+    """按收藏日期同步全部视频，含未分组。时间验证未通过时不能启用。"""
+    return _payload(_service().favorites_daily.configure(enabled, daily_time, gateway_context))
+
+
+@mcp.tool()
+def get_favorites_daily_sync(day: str | None = None) -> dict:
+    """只读查询按日收藏范围、清点进度及待 AI 处理的任务，日期使用 YYYY-MM-DD。"""
+    return _payload(_service().favorites_daily.get(day))
+
+
+@mcp.tool()
+def sync_favorites_day(
+    day: str, request_id: str, gateway_context: dict[str, Any] | None = None
+) -> dict:
+    """补录已结束的收藏日。需要通过时间验证，重复请求沿用同一编号。"""
+    return _payload(_service().favorites_daily.backfill(day, request_id, gateway_context))
 
 
 @mcp.tool()

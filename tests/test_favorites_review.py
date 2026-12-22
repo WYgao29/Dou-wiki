@@ -9,7 +9,7 @@ from tests.test_favorites_ux import read_inventory
 def legacy_choices(service, job_id):
     """Emulate defaults persisted before explicit choice provenance was recorded."""
     with service.database.connect() as conn:
-        conn.execute("UPDATE favorites_items SET selected=1 WHERE parent_id=?", (job_id,))
+        conn.execute("UPDATE favorites_items_v17 SET selected=1 WHERE parent_id=?", (job_id,))
 
 
 async def test_incremental_does_not_inherit_unconfirmed_legacy_defaults(service):
