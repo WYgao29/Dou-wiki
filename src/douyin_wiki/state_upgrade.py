@@ -24,6 +24,23 @@ from .vault import VaultWriter
 DB = Path(".douyin-wiki/state.sqlite3")
 
 
+def _matches_v16_layout(table: str, actual: list[tuple], expected: list[tuple]) -> bool:
+    """Accept fresh tables and the exact ALTER TABLE layouts produced by v16."""
+    if actual == expected:
+        return True
+    appended = {
+        "research_topics": ("creation_digest",),
+        "topic_artifacts": ("note_type", "open_questions_json"),
+    }.get(table)
+    if not appended:
+        return False
+    # Only the column ordinal changes. Preserve the complete table_info
+    # definition, including defaults, nullability and primary key membership.
+    ordered = [col for col in expected if col[1] not in appended]
+    ordered.extend(col for name in appended for col in expected if col[1] == name)
+    return actual == [(i, *col[1:]) for i, col in enumerate(ordered)]
+
+
 def _check(conn, version):
     if conn.execute("PRAGMA user_version").fetchone()[0] != version:
         raise JobStateError("状态库版本不匹配")
@@ -121,7 +138,8 @@ def stage(root: Path, backup: Path, *, quiescent: Callable[[], bool]):
             for name in guard._tables(reference):
                 table = name.removesuffix("_v17")
                 expected = reference.execute(f"PRAGMA table_info({name})").fetchall()
-                if conn.execute(f"PRAGMA table_info({table})").fetchall() != expected:
+                actual = conn.execute(f"PRAGMA table_info({table})").fetchall()
+                if not _matches_v16_layout(table, actual, expected):
                     raise JobStateError(f"旧版表结构异常 {table}")
                 counts[table] = conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
         if conn.execute("SELECT 1 FROM jobs WHERE locked_at IS NOT NULL").fetchone():

@@ -4,8 +4,44 @@ from contextlib import closing
 import pytest
 
 from douyin_wiki import state_upgrade
-from douyin_wiki.database import Database
+from douyin_wiki.database import SCHEMA, Database
 from douyin_wiki.errors import JobStateError
+
+
+@pytest.mark.parametrize(
+    ("table", "additions"),
+    [
+        ("research_topics", ["creation_digest TEXT"]),
+        (
+            "topic_artifacts",
+            [
+                "note_type TEXT NOT NULL DEFAULT 'review' CHECK(note_type IN ('review','memo'))",
+                "open_questions_json TEXT NOT NULL DEFAULT '[]'",
+            ],
+        ),
+    ],
+)
+def test_only_known_v16_topic_column_orders_are_migratable(table, additions):
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript(SCHEMA)
+        query = f"PRAGMA table_info({table})"
+        fresh = db.execute(query).fetchall()
+        matches = state_upgrade._matches_v16_layout
+        assert matches(table, fresh, fresh)
+        for column in additions:
+            db.execute(f"ALTER TABLE {table} DROP COLUMN {column.split()[0]}")
+        assert not matches(table, db.execute(query).fetchall(), fresh)
+        for column in additions:
+            db.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
+        upgraded = db.execute(query).fetchall()
+        assert upgraded != fresh and matches(table, upgraded, fresh)
+        assert not matches("jobs", upgraded, fresh)
+        swapped = [upgraded[1], upgraded[0], *upgraded[2:]]
+        assert not matches(table, [(i, *row[1:]) for i, row in enumerate(swapped)], fresh)
+        invalid = [*upgraded[:-1], (*upgraded[-1][:2], "BLOB", *upgraded[-1][3:])]
+        assert not matches(table, invalid, fresh)
+        db.execute(f"ALTER TABLE {table} ADD COLUMN unexpected TEXT")
+        assert not matches(table, db.execute(query).fetchall(), fresh)
 
 
 def test_old_connection_and_wrong_epoch_cannot_write(config):
