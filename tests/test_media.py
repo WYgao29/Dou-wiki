@@ -5,10 +5,15 @@ import sqlite3
 import subprocess
 from contextlib import suppress
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
 
+from douyin_wiki.adapters.collection import DouyinCollectionAdapter
+from douyin_wiki.adapters.creator import DouyinCreatorAdapter
+from douyin_wiki.adapters.favorites import DouyinFavoritesAdapter
+from douyin_wiki.adapters.image_note import PlaywrightImageNoteDownloader
 from douyin_wiki.adapters.media import (
     CapturedCdnMedia,
     CdnCaptureOutcome,
@@ -909,6 +914,34 @@ def test_collect_aweme_media_anchors_reads_play_addr_and_uri() -> None:
     assert audio_urls and "media-audio" in audio_urls[0]
     assert "audio-uri-1" in audio_markers
     assert all("background" not in url for url in audio_urls)
+
+
+@pytest.mark.parametrize(
+    ("browser", "channel"),
+    [("chrome", "chrome"), ("Chrome-Beta", "chrome-beta"), ("edge", "msedge"), ("chromium", None)],
+)
+async def test_video_probe_uses_the_login_browser_for_the_shared_profile(
+    tmp_path: Path, browser: str, channel: str | None
+) -> None:
+    settings = MediaSettings(browser=browser)
+    profile = tmp_path / "browser"
+    login = PlaywrightImageNoteDownloader(settings, profile)._launch_options(headless=False)
+    assert login.get("channel") == channel
+    assert login["user_data_dir"] == str(profile)
+    assert login["headless"] is False
+    expected = {**login, "headless": True}
+    for adapter in (DouyinFavoritesAdapter, DouyinCollectionAdapter, DouyinCreatorAdapter):
+        assert adapter(settings, profile)._launch_options(headless=True) == expected
+
+    # A missing browser must never cause a different engine to open the login profile.
+    launch = AsyncMock(side_effect=OSError("browser unavailable"))
+    with patch("playwright.async_api.async_playwright") as playwright:
+        playwright.return_value.__aenter__.return_value.chromium.launch_persistent_context = launch
+        outcome = await YtDlpDownloader(settings, profile)._capture_cdn_outcome(
+            "https://www.douyin.com/video/7672717300746907078"
+        )
+    assert outcome.media is None
+    launch.assert_awaited_once_with(**expected)
 
 
 @pytest.mark.asyncio

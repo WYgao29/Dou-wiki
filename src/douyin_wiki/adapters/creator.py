@@ -31,6 +31,7 @@ from ..models import (
     CreatorProfile,
     SourceKind,
 )
+from .browser_profile import profile_launch_options
 from .creator_daily_evidence import DailyPageEvidence
 from .image_download import ImageDownloadRejected, download_image_playwright
 from .image_note import _page_auth_blocked, _usable_auth_cookies
@@ -486,27 +487,7 @@ class DouyinCreatorAdapter:
         self._process_lock = asyncio.Lock()
 
     def _launch_options(self, *, headless: bool) -> dict[str, Any]:
-        browser = self.settings.browser.lower()
-        if browser == "edge":
-            browser = "msedge"
-        options: dict[str, Any] = {
-            "user_data_dir": str(self.profile_dir),
-            "headless": headless,
-            "locale": "zh-CN",
-            "viewport": {"width": 1440, "height": 1000},
-        }
-        if browser in {
-            "chrome",
-            "chrome-beta",
-            "chrome-dev",
-            "chrome-canary",
-            "msedge",
-            "msedge-beta",
-            "msedge-dev",
-            "msedge-canary",
-        }:
-            options["channel"] = browser
-        return options
+        return profile_launch_options(self.settings, self.profile_dir, headless=headless)
 
     @asynccontextmanager
     async def _locked_profile(self):

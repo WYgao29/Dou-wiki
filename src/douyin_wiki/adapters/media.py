@@ -28,6 +28,7 @@ from ..errors import (
 )
 from ..media_restore_work import download_child_fds
 from ..models import AuthCheckResult, OCRObservation, VideoMetadata
+from .browser_profile import profile_launch_options
 from .image_download import ImageDownloadRejected, download_image_httpx
 from .image_note import _acquire_file_lock, _release_file_lock
 from .share import extract_creator_sec_uid
@@ -1140,8 +1141,7 @@ class YtDlpDownloader:
         try:
             async with self._locked_profile(), async_playwright() as playwright:
                 context = await playwright.chromium.launch_persistent_context(
-                    user_data_dir=str(profile_dir),
-                    headless=True,
+                    **profile_launch_options(self.settings, profile_dir, headless=True)
                 )
                 try:
                     page = (

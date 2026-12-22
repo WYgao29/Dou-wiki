@@ -24,6 +24,7 @@ from ..errors import (
     VideoUnavailableError,
 )
 from ..models import AuthCheckResult, SourceKind, VideoMetadata
+from .browser_profile import profile_launch_options
 from .image_download import ImageDownloadRejected, download_image_playwright
 
 IMAGE_EXTENSIONS = {
@@ -382,28 +383,7 @@ class PlaywrightImageNoteDownloader:
                 await asyncio.to_thread(_release_file_lock, lock_file)
 
     def _launch_options(self, *, headless: bool) -> dict[str, Any]:
-        options: dict[str, Any] = {
-            "user_data_dir": str(self.profile_dir),
-            "headless": headless,
-            "locale": "zh-CN",
-            "viewport": {"width": 1440, "height": 1000},
-        }
-        browser = self.settings.browser.lower()
-        if browser == "edge":
-            browser = "msedge"
-        channels = {
-            "chrome",
-            "chrome-beta",
-            "chrome-dev",
-            "chrome-canary",
-            "msedge",
-            "msedge-beta",
-            "msedge-dev",
-            "msedge-canary",
-        }
-        if browser in channels:
-            options["channel"] = browser
-        return options
+        return profile_launch_options(self.settings, self.profile_dir, headless=headless)
 
     async def authenticate(self, *, timeout_seconds: int = 600) -> None:
         async with self._locked_profile():
