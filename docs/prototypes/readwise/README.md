@@ -14,10 +14,10 @@ python3 -m http.server 8767 --bind 127.0.0.1
 
 可操作：选择列表项查看信息、打开阅读、返回资料库、切换右栏 Tab、搜索示例资料、来源筛选、列表/专辑墙切换、亮暗主题和侧栏开合。未实现的业务操作会显示原型提示，不调用后端。
 
-截图和验证记录位于 `docs/screenshots/redesign/prototype/`。从仓库根目录重新生成：
+在已准备依赖的仓库根目录运行下列命令，脚本会把截图和验证记录写入 `docs/screenshots/redesign/prototype/`。
 
 ```sh
-uv run python docs/prototypes/readwise/capture.py
+uv run --no-sync python docs/prototypes/readwise/capture.py
 ```
 
 输出为 1440×900 视口、2 倍像素截图。截图为可重新生成的本地产物，不提交到 Git。

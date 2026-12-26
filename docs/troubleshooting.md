@@ -32,8 +32,8 @@ Web 授权成功后会恢复对应范围内仍需授权的任务。专用 Profil
 | `needs_auth` | 按任务的授权范围登录，验证后重试 |
 | `needs_selection` | 查看博主、收藏或合集清单，完成选择并确认导入 |
 | `awaiting_agent_analysis` | 需原会话 Agent 读取阶段材料并提交 Gateway 结果；见 [接入指南](gateway-agents.md) |
-| `waiting_confirmation` | 兼容状态保留，0.2.0 新采集不因时长进入该状态；旧版待确认任务不导入或接续 |
-| `needs_review` | 兼容状态保留，新采集的普通识别疑点不暂停任务；旧版复核任务不接续，新库任务按错误原因选择 `resolve_review` 或重试 |
+| `waiting_confirmation` | 新采集不按时长暂停。库内已有的待确认任务在授权覆盖时可用 `approve_job` 恢复 |
+| `needs_review` | 新采集的普通识别疑点不暂停。只有用户明确要求继续该历史任务时才用 `retry_job`，`resolve_review` 保留兼容 |
 | `failed` | 先读取错误原因，修正配置或外部条件后重试 |
 | `completed_with_warnings` | 查看任务详情提示与已入库资料，批次还需查看子任务 |
 
@@ -41,8 +41,10 @@ Web 授权成功后会恢复对应范围内仍需授权的任务。专用 Profil
 
 ## 配置与诊断
 
-0.2.0 只支持 `analysis_mode="gateway"`，旧 provider/local 模式会报错。模型设置和业务 CLI 已停用，排障使用 Web 或 MCP `get_job(..., gateway_protocol=2)`，运行诊断使用 `douyin-wiki doctor`。共享记录按 `result.shared_capture_job_id` 查询实际执行任务。
+抖库只支持 `analysis_mode="gateway"`，旧 provider/local 模式会报错。模型设置和业务 CLI 已停用，排障使用 Web 或 MCP `get_job(..., gateway_protocol=2)`，运行诊断使用 `douyin-wiki doctor`。共享记录按 `result.shared_capture_job_id` 查询实际执行任务。
 
 先查看任务错误码、阶段和模型进度，再决定重试。普通重试保留可复用的检查点；不要为排障直接删除正式 SQLite 或原始记录。开发复现使用临时配置和独立 Vault。
 
-旧版状态库不能自动迁移到 schema 16；需要已准备的新库配置。更新 runtime、配置、Vault 或 Profile 后，退出旧 MCP 进程并重建连接，重新读取全部工具和规则。Web 不能唤醒已结束的 Agent 对话，当前任务持续执行及可选的客户端自动接续见[Gateway 指南](gateway-agents.md#事件接续)。
+普通启动只接受空库或通过校验的版本 17 状态库。遇到版本不符时先检查配置目标，参照[版本隔离与恢复限制](architecture.md#按日收藏与版本隔离)。
+
+更新安装包后，直连客户端需重连，使用[本机连接管理程序](local-mcp-upgrades.md)的客户端在兼容升级时保留连接。更换配置、Vault 或 Profile 时按[切换目标步骤](agents/self-setup.md#6-记录结果和切换目标)重建连接。Web 不能唤醒已结束的对话，后台接续见[Gateway 指南](gateway-agents.md#事件接续)。

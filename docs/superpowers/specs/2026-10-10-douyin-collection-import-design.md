@@ -1,6 +1,6 @@
 # 抖音合集导入开发方案
 
-日期：2026-10-10（Asia/Shanghai）。状态：设计已获确认，开发与验收完成，保留开发分支。本文记录设计及实施边界，部署状态见[验收记录](../reviews/2026-10-10-douyin-collection-import-acceptance.md)。
+2026-10-10 的设计与[验收记录](../reviews/2026-10-10-douyin-collection-import-acceptance.md)。后续已完成[主线集成与分支清理](../reviews/2026-10-10-collection-import-follow-up-fixes.md#主线集成与清理2026-10-10)。当前使用方式见[合集批量导入](../../collections-import.md)。
 
 本方案基于本地 `main` 提交 `9044600f9bbb48a970b796db256de3abb6c578b0`。用户于 2026-10-10 回复“sp 可以，按这个开发吧”，确认设计并授权开发；[实施计划](../plans/2026-10-10-douyin-collection-import.md)沿用该授权，由当前 Agent 执行，未授权子 Agent 或生产入库。
 

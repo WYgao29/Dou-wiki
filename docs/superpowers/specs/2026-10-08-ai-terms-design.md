@@ -10,20 +10,20 @@
 
 推荐分两步交付：先完成可维护、可校验、可导出的词库，再接入抖库 ASR。ASR 是把音频转成文字的过程。校正阶段的术语参考、从校正结果发现新词另作后续扩展。本次只编写方案，仓库名称暂定 `ai-terms`；不据此创建新仓库、修改运行代码或启用提示。
 
-## 最新代码基准与接入事实
+## 代码基准与接入事实
 
-本方案基于本地 `main` 提交 `2b02f0837dc9e33e97ed711663dc49d817c54af2`，读取时工作目录干净。它已包含 Qwen3 替换与审查修复，不再按旧的 SenseVoice / Whisper 流程设计。本地领先已记录的 `origin/main` 22 个提交；该比较未联网刷新，不代表已确认 GitHub 的实时状态。
+原设计基于 2026-10-08 的 `2b02f08`。下表按主线的 Qwen3 识别和 Gateway 校正流程核对接入位置。
 
 | 当前代码 | 已核对事实及方案影响 |
 | --- | --- |
 | [配置](../../../src/douyin_wiki/config.py)与[依赖](../../../pyproject.toml) | 语音识别只使用 Qwen3；已有 PyYAML 和 Pydantic。词库读取、校验和选词可使用现有基础依赖 |
-| [采集流程](../../../src/douyin_wiki/service_capture.py) | 转写前已有 `VideoMetadata` 的标题、简介和正文；现有转写只传音轨与输出目录，OCR 在转写后执行 |
+| [采集流程](../../../src/douyin_wiki/service_capture.py) | 转写前已有 `VideoMetadata` 的标题、简介和正文；现有转写只传音轨与输出目录，视频抽帧和 OCR 在转写前执行 |
 | [转写器](../../../src/douyin_wiki/adapters/qwen3_asr.py) | 识别窗口最多 600 秒；保留任务锁及模型复用，通过任务内 `_WindowRuntime` 调用局部识别和对齐 |
 | [模型运行层](../../../src/douyin_wiki/adapters/qwen3_runtime.py) | `recognize()` 显式传入 `system_prompt=None`、`hotwords=None`，当前没有提示功能 |
 | [分段与对齐](../../../src/douyin_wiki/adapters/asr_segments.py) | 锚点定位、异常时间修复还会识别局部音频。锚点是用局部识别文字在全文中找到的对应位置；所有识别调用都须使用同一任务的提示 |
 | [转写回归](../../../tests/test_qwen3_asr.py) | `test_recognition_has_per_call_budget_and_no_prompt` 明确检查无提示；后续应保留默认无提示断言，并新增启用提示的行为用例 |
 | [任务上下文](../../../src/douyin_wiki/service_analysis.py)与[Gateway 投影](../../../src/douyin_wiki/gateway_protocol.py) | 协议 1 返回现有任务来源记录；协议 2 只保留指定字段。新增词库来源字段需要同步投影，不能只存在于本地任务记录 |
-| [校正 Provider](../../../src/douyin_wiki/adapters/llm.py) | 当前校正接收原稿与 OCR；把术语送入校正模型需要另外设计，不能假定 ASR 提示会自动传到校正阶段 |
+| [Gateway 校正](../../gateway-agents.md#紧凑协议gateway_protocol2) | 当前 Agent 结合原稿和 OCR 校正。语音识别提示不会自动传给校正阶段，传递词汇需要单独设计 |
 
 上游已具备提示能力：Qwen3 官方支持自由文本背景与词汇参考；固定的 `mlx-audio==0.5.8` 支持 `system_prompt` 和 `hotwords`，并把热词合并到同一提示字符串。这支持接入方案，但不能证明某种提示更准确。[官方上下文说明](https://huggingface.co/Qwen/Qwen3-ASR-1.7B-hf#context--hotwords)、[固定版本热词合并实现](https://github.com/Blaizzy/mlx-audio/blob/v0.5.8/mlx_audio/stt/utils.py)。本机安装源码也已只读核对，未加载模型。
 
@@ -145,7 +145,7 @@ glossary_max_prompt_chars = 1600
 
 启用时必须指定本机数据文件；配置文件中的相对路径以该配置文件所在目录解析，不以 Worker 的当前目录解析。尚未冻结提示的任务在未启用时不访问词库路径；已冻结任务的重试规则见下节。数量上限与提示字符上限必须为正整数。20 条与 1600 字符是本方案建议的产品预算，不是上游模型限制；以实际验收决定是否调整。
 
-选词不新增模型调用。首次只使用转写前已有的 `title`、`description`、`post_text`，重复文本去重；不根据作者名字猜领域，也不为了选词把当前 OCR 提前到转写前。这样无需调整现有采集顺序。
+选词不新增模型调用。首次只使用转写前已有的 `title`、`description`、`post_text`，重复文本去重；不根据作者名字猜领域，不使用 OCR 结果选词，也不调整现有采集顺序。
 
 ### 选择规则
 
@@ -196,7 +196,7 @@ Service 在元数据齐备且确实需要转写时冻结选词结果，并在推
 
 此部分不进入前两步的开发验收，先记录方向。
 
-让词库参与校正时，需要把同一个任务词汇参考送入 Provider 和 Gateway 两种路径；`local` 模式保持现有启发式行为。Provider 增加可选术语上下文，Gateway 协议 1/2 增加有界的 `terminology_context`，并让协议 2 的 `context_revision` 覆盖该新增输入。`context_revision` 是检查 Agent 提交是否基于当前材料的版本标识。
+若后续让词库参与校正，可在 Gateway 协议 1 和 2 中增加有长度上限的 `terminology_context`，并让协议 2 的 `context_revision` 覆盖该输入。`context_revision` 用于检查 Agent 提交时所依据的材料是否仍有效。
 
 术语参考帮助判断名称写法，不能作为视频确实说过某个词的证据，也不能替代音频/OCR。校正仍保持段数、编号与时间；数字、金额和人名依据不足时保留原表述。
 
@@ -208,7 +208,7 @@ Service 在元数据齐备且确实需要转写时冻结选词结果，并在推
 | --- | --- |
 | A：独立词库 | 新仓库、字段契约、Agent 维护规则、约 100 条经来源核实的初始词条、校验和确定性 JSON 导出；人和 Agent 能完成新增、候选处理、确认后退役/合并与回退 |
 | B：抖库 ASR 接入 | 配置、消费/选词模块、任务冻结记录、独立提示入口、主识别与全部局部识别传递、来源展示/投影；行为回归和真实音频比较达到下面的条件后才启用 |
-| C：可选后续扩展 | Provider/Gateway 校正参考与候选反馈；单独补设计和实施计划，再开展开发 |
+| C：可选后续扩展 | Gateway 校正参考与候选反馈，需另行设计和验证 |
 
 阶段 A 的验证使用有实际意义的输入：重复编号、合法与冲突别名、候选缺来源、目录/状态不符、失效引用、退役合并循环、相同提交重复导出、未知格式和损坏摘要。网络核实结果与本地校验结果分别报告。
 

@@ -29,16 +29,11 @@
 
 最初的被动探针只证明网页产生的响应可被读取。它没有证明按任意 ID 主动调用、第二页请求、大目录、图文或文章的真实读取。初次探针曾在等待一个 DOM 容器时超时，但接口响应已经全部收到；修订探针去掉该等待后成功。因此新读取链路不能继续把旧目录容器可见作为必要前置条件。
 
-本机证据保留在仓库外：
-
-- [只读探针结果](/var/folders/s_/pbv327pj05j9rjk26h50qqrr0000gn/T/douyin-favorites-api-20261004-eoowenh1/result.json)
-- [Chrome 核对记录](/var/folders/s_/pbv327pj05j9rjk26h50qqrr0000gn/T/douyin-favorites-api-20261004-eoowenh1/chrome-ui-check.json)
-
-这些本机路径不是其他机器的安装或执行前提。正式测试只使用去除账号、Cookie、签名、个人作品内容的模拟数据。
+原始探针文件 `result.json`、`chrome-ui-check.json` 和 `active-result.json` 的临时路径已失效。验证范围见[实施与验收记录](../plans/2026-10-04-favorites-api-reading.md#实施与验收记录2026-10-04)。正式测试只使用去除账号、Cookie、签名、个人作品内容的模拟数据。
 
 主动验证补充：本轮强制 `offset=2` 的原生调用通过。目录 cursor `0→2`，共两页四夹；美食夹 cursor `0→2→4`，共三页六件，原始 ID 集合与同次网页首屏预取一致，两资源均明确结束。导出函数自身包含完整只读端点字面量，可动态识别；实测参数为目录 `{cursor, offset}`、夹内 `{collectsId, cursor, offset}`，请求实际字段为 `cursor/count/collects_id`。不硬编码模块或导出名。构建诊断采用本次函数源码形状，不依赖缺失的页面 build ID。真实验证仍仅覆盖视频。
 
-证据：[主动分页探针](/var/folders/s_/pbv327pj05j9rjk26h50qqrr0000gn/T/douyin-favorites-api-20261004-eoowenh1/active-result.json)；临时 Profile 已删除。
+当次使用的临时 Profile 已删除。
 
 ## 3. 路线选择
 

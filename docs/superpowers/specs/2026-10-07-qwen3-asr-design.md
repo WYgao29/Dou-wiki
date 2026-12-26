@@ -1,6 +1,6 @@
 # Qwen3 ASR 单引擎替换设计
 
-日期：2026-10-07，验收更新：2026-10-08。代码基准：`main@5a3ce45`。状态：`codex/qwen3-asr` 已完成开发与验收及旧运行引擎删除；用户已接受首次安装后的依赖准备延迟。主线集成与生产升级未执行。
+日期：2026-10-07，验收更新：2026-10-08。代码基准：`main@5a3ce45`。状态：`codex/qwen3-asr` 已完成开发与验收及旧运行引擎删除；用户已接受首次安装后的依赖准备延迟。后续[主线集成](../reviews/2026-10-08-qwen3-asr-review-fixes.md#主线集成与清理2026-10-08)和[本机升级](../reviews/2026-10-08-qwen3-asr-review-fixes.md#本机依赖升级与服务验收2026-10-08)另有记录。
 
 完整执行结果与限制见[验收记录](../reviews/2026-10-08-qwen3-asr-acceptance.md)。原 VAD 短段识别及识别/对齐共用 180/300 秒窗口的候选均未通过两条素材；早期证据保存在[可行性审查记录](../reviews/2026-10-07-qwen3-asr-feasibility.md)。[架构修订说明](2026-10-07-qwen3-asr-alignment-revision.md)已获用户确认并用于实现。600 秒、7200 秒、离线和隔离下游验证通过后才删除两个旧引擎；首次新安装环境的导入延迟由用户在明确获知测量结果后接受，作为该场景的验收例外，原始失败保留。
 
@@ -190,7 +190,7 @@ ITN 在这里指把中文数词改写成数字，同时保留数值和单位。�
 ## 依据
 
 - 附件需求、`ASR对比测试/对比报告.md`、原 `cer.py` 和两条已有输出：2026-10-07 只读核对。
-- 补充附件 [Qwen3-ASR 热词与上下文提示方案](</Users/weisengao/Downloads/GrokBot Handoff/Qwen3-ASR_热词与上下文提示方案.md>)：保留为后续独立术语仓库的参考资料，不纳入本期开发或验收。
+- 原附件 `Qwen3-ASR_热词与上下文提示方案.md` 未随仓库保存，原下载路径已失效。后续方案见[独立 AI 术语仓库与抖库热词接入](2026-10-08-ai-terms-design.md)，不在本期验收范围内。
 - 本机已安装 `mlx-audio 0.5.8` 的 `stt/utils.py`、Qwen `post_load_hook` / `generate` 和 Silero `get_speech_timestamps`：作为版本固定的实现依据。
 - [mlx-audio v0.5.8 依赖声明](https://github.com/Blaizzy/mlx-audio/blob/v0.5.8/pyproject.toml)、[固定版本 Qwen 源码](https://github.com/Blaizzy/mlx-audio/blob/v0.5.8/mlx_audio/stt/models/qwen3_asr/qwen3_asr.py)、[Silero 用法](https://github.com/Blaizzy/mlx-audio/blob/v0.5.8/mlx_audio/vad/models/silero_vad/README.md)：最小依赖、切分、加载 hook 与 MLX VAD 的依据。
 - [Qwen 官方依赖声明](https://github.com/QwenLM/Qwen3-ASR/blob/main/pyproject.toml)、[官方推理接口](https://github.com/QwenLM/Qwen3-ASR/blob/main/qwen_asr/inference/qwen3_asr.py)：官方包版本约束与公开转写能力；[官方模型卡](https://huggingface.co/Qwen/Qwen3-ASR-1.7B)和 [MLX bf16 模型卡](https://huggingface.co/mlx-community/Qwen3-ASR-1.7B-bf16)：原模型与转换模型的关系。

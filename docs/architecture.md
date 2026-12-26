@@ -2,9 +2,11 @@
 
 ## 按日收藏与版本隔离
 
-本地构建仅创建空的版本 17 状态库或打开通过校验的 17 库。下文版本 16 指原有发行版。禁止两个版本共用运行中的知识库。普通启动不会迁移旧库。专用离线转换接口要求独占维护、静止进程清单和成套恢复点。首次开放写入后禁止退回 16，只能保持 17 只读维护并由兼容版本恢复。
+[数据库初始化](../src/douyin_wiki/database.py)只把空库初始化为版本 17，已有状态库须通过版本 17 的结构校验。普通启动不会迁移旧库。禁止版本 16 与 17 同时操作同一知识库。
 
-`state_guard.py` 校验实体表、触发器、库标识和运行代次。`state_upgrade.py` 负责停服后的离线转换与回退。SQLite 无法阻止旧进程独立改写文件，因此进程停用检查、知识库文件锁和配套备份均不可省略。双版本离线验证入口为 `uv run --no-sync python scripts/verify_favorites_state_versions.py`，使用本机缓存构建原版和工作树候选版，只操作临时目录。
+[state_guard.py](../src/douyin_wiki/state_guard.py) 校验实体表、触发器、库标识和运行代次。任务、事件、收藏批次和明细的实体表分别为 `jobs_v17`、`job_events_v17`、`favorites_runs_v17` 和 `favorites_items_v17`。
+
+从 16 升到 17 必须先停止旧写入者，确认没有进程占用知识库并取得独占锁。离线维护接口 [state_upgrade.py](../src/douyin_wiki/state_upgrade.py) 的 `stage` 将知识库文件和 SQLite 一致性备份保存在同一恢复点，再转换结构。只有尚未开放 17 写入且恢复点通过核验时，才能用 `rollback_unopened` 恢复。开放过写入后禁止退回 16，故障时进入只读维护，由兼容版本恢复。双版本隔离验证运行 `uv run --no-sync python scripts/verify_favorites_state_versions.py`，使用本机缓存和临时知识库。
 
 `favorites_verification.py` 核对本机两个午夜的只读报告。`favorites_access.py` 在配置明确允许且报告合格后，按需通过 `adapters/favorites_time_browser.py` 打开临时会话副本，核对原账号。查询、停用和空闲轮询不打开浏览器。默认配置禁止按日读取，实际收藏日和可见性仍待[只读核验](design/2026-12-21-favorites-daily-sync-verification.md)。
 
@@ -12,7 +14,7 @@
 
 ## 入口与分析模式
 
-0.2.0 通过 MCP 创建业务请求，由 `DouyinWikiService` 写入持久任务。Web 管理已有批次和任务、阅读资料、灵感和专题笔记；CLI 保留安装、授权、运行和维护。业务 CLI 及 Web 新建请求已停用。
+Agent 通过 MCP 发起采集，由 `DouyinWikiService` 写入持久任务。Web 管理已有批次、任务与知识，支持从博主日报勾选已入库作品，加入新建或已有专题。CLI 保留安装、授权、运行和维护。业务 CLI 及 Web 新建采集已停用。
 
 校正与分析只使用 `analysis_mode="gateway"`。本地 Worker 不持有会话、不调用对话模型；新视频转写后等待校正提交，再等待分析提交，静态图文 OCR 后直接等待分析。重新分析使用已保存材料。没有 provider/local 后端、Web 聊天或专题自动生成。
 
@@ -24,8 +26,10 @@ flowchart TD
     service --> queue[SQLite 队列]
     queue --> worker[Worker 领取任务并续租]
     worker --> kind{任务类型}
-    kind -->|博主 / 收藏 / 合集| inventory[清点，等待选择与确认]
+    kind -->|手动批量导入| inventory[清点，等待选择与确认]
     inventory --> children[创建或复用采集子任务]
+    kind -->|博主日报 / 按日收藏| scheduled[按各自的时段和条件筛选作品]
+    scheduled --> children
     children --> queue
     kind -->|单条视频 / 图文| media[下载与本地文字提取]
     media --> agent[保存材料，等待 Gateway 校正与分析]
@@ -48,20 +52,20 @@ flowchart TD
 
 识别与对齐的完整窗口按音频内容和相关模型/配置分别保存到工作目录，原子写入并校验摘要后复用；不发布部分逐字稿。对齐失败另存 `alignment_failure-*.json`，记录真实识别窗口、对齐输入范围、错误原因与可用的词位置、预测时间或锚点距离；严格失败和有限降级均保留，诊断写入失败不替代原处理结果。帧提取和 OCR 在转写前独立保存，使用媒体内容及提取配置校验重试材料。资料保存、事务和 Worker 租约约束不变。
 
-新视频由当前 Gateway Agent 直接校正后继续入库，普通 ASR/OCR 疑点只记录，不新增人工复核步骤。用户选定的视频直接处理，不因时长暂停；转写不设置整条音轨的总时长上限，仍按最多 600 秒的窗口逐块处理。公开的复核 / 确认状态及 `resolve_review` / `approve_job` 工具继续兼容，新库任务按实际状态处理；旧版本任务不迁移或接续。授权失效和 Gateway 提交错误仍按对应任务状态处理。
+新视频由当前 Gateway Agent 直接校正后继续入库，普通 ASR/OCR 疑点只记录，不新增人工复核步骤。用户选定的视频直接处理，不因时长暂停；转写不设置整条音轨的总时长上限，仍按最多 600 秒的窗口逐块处理。公开的复核 / 确认状态及 `resolve_review` / `approve_job` 工具继续兼容，已存在的兼容任务按[实际状态和授权](troubleshooting.md#任务停留状态)处理。授权失效和 Gateway 提交错误仍按对应任务状态处理。
 
 ## 文件职责
 
-以下模块路径相对于 `src/douyin_wiki/`。
+以下模块路径相对于 `src/douyin_wiki/`，另标路径的构建脚本除外。
 
 | 文件或目录 | 职责 |
 | --- | --- |
 | `cli.py`、`mcp_server.py`、`webapp/` | CLI、MCP 和本机 Web 入口 |
 | `worker.py`、`runtime.py` | 队列调度、租约续期、失效任务恢复、代码更新检测 |
-| `service.py`、`service_*.py` | 服务门面；采集、分析、批量导入、资料、维护、废纸篓六个 mixin |
+| `service.py`、`service_*.py` | 服务入口与七个职责模块，分别处理采集、分析、批量导入、资料、专题废纸篓、资料废纸篓和维护 |
 | `database.py`、`vault.py` | SQLite 持久状态与索引；Markdown、侧车和 Vault Git |
 | `source_document.py`、`file_publication.py` | 保留作品页批注，检测编辑冲突，根据同一事务中的提交记录恢复文件 |
-| `hatch_build.py`、`build_info.py`、`runtime.py` | 构建清单、进程加载时的构建编号和 Worker 源码变化检测 |
+| [仓库根目录的 hatch_build.py](../hatch_build.py)、`build_info.py`、`runtime.py` | 构建清单、进程加载时的构建编号和 Worker 源码变化检测 |
 | `favorites.py`、`favorites_models.py`、`favorites_store.py` | 收藏清点、选择、幂等派发和批次汇总；数据契约及批次持久存储 |
 | `collections.py`、`collection_models.py`、`collection_store.py` | 合集清点、逐条选择、原子确认、批次状态和持久合集关系 |
 | `batch_capture.py` | 收藏、博主和合集共用的作品身份及活动任务查重 |
@@ -95,13 +99,13 @@ flowchart TD
 
 正式复盘还将引句连同前后文的校验值保存到 `quote_context_hashes`。比较时分别核对引句和语境，忽略空白和时间差异。两条短引句的前后文不同，就保留两边材料。同一来源的原文有改动，且引句仍在、前后文有变或旧复盘缺少语境记录时，列为待复核。分歧仍需有双方可查的记录，程序不会根据前后文差异推断分歧。
 
-正式复盘与普通备忘共用 `kind="note"`。初始化时在 schema 16 的 `topic_artifacts` 表补充 `note_type` 和 `open_questions_json`。笔记文件和专题机器数据记录 `note_type` 与 `open_questions`，重建时相互校验。缺少这些字段的旧笔记沿用原有比较行为，按正式复盘读取，待查问题为空。升级无需改写原笔记。笔记顺序按创建时刻比较，以兼容从 Markdown 恢复的北京时间和新建记录的 UTC 时间。
+正式复盘与普通备忘共用 `kind="note"`。`topic_artifacts` 表用 `note_type` 区分两类笔记，用 `open_questions_json` 保存待查问题。笔记文件和专题机器数据记录 `note_type` 与 `open_questions`，重建时相互校验。缺少这些字段的旧笔记沿用原有比较行为，按正式复盘读取，待查问题为空。升级无需改写原笔记。笔记顺序按创建时刻比较，以兼容从 Markdown 恢复的北京时间和新建记录的 UTC 时间。
 
-带 `request_id` 创建专题时，由编号生成专题 ID，初始参数的摘要存入专题机器数据和 `research_topics.creation_digest`。旧库初始化时补充这个可空字段。重试只核对初始参数，返回当前专题，包括后来追加的资料和复盘。保存复盘时用 `expected_revision` 核对启用来源，用 `expected_review_id` 核对编辑问题时所依据的最新复盘。详见 [Service 协作 API](service-collaboration-api.md)。
+带 `request_id` 创建专题时，由编号生成专题 ID，初始参数的摘要存入专题机器数据和 `research_topics.creation_digest`。该字段允许为空，以兼容旧专题。重试只核对初始参数，返回当前专题，包括后来追加的资料和复盘。保存复盘时用 `expected_revision` 核对启用来源，用 `expected_review_id` 核对编辑问题时所依据的最新复盘。详见 [Service 协作 API](service-collaboration-api.md)。
 
 `get_topic` 在条目操作锁内读取同一批启用来源和笔记。默认按最近的正式复盘比较，传入 `baseline_id` 可指定本专题的一次正式复盘。普通备忘不影响比较，也不改变待查问题。复盘承接的问题与材料分析中的问题分别返回。比较时只核对能在当前材料里定位的引句，分析变化、过期、无法核实和重复线索各自列出。分歧需要已有待核实记录，且两方都能按资料和观点 ID 找到未过期的原话。语义上的判断由 Agent 结合研究问题完成。[专题变化的返回字段](gateway-agents.md#追踪专题变化)
 
-0.2.0 仅创建原生 schema 16 新库，旧版状态库明确拒绝，不自动迁移旧业务数据。新 schema 使用 `collections/collection_works` 保存知识关系，`collection_runs/collection_run_items` 保存批次世代、选择及子任务关联；博主运行项补充 `child_job_id`。`Database.capture_parent_ids()` 与 `batch_child_ids()` 查询真实关联，复用 capture 保留原 Gateway 上下文。确认先用 `CaptureOptions.processing_key()` 检查所有候选的有效处理选项，再在一个写事务中发布子任务；短链后来解析出的重复请求保留 ID 和 Gateway，进入持久等待状态，批次关联指向执行任务。取消保护依据其他活动父任务及独立等待者，完成刷新覆盖全部相关入口。
+合集使用 `collections/collection_works` 保存知识关系，`collection_runs/collection_run_items` 保存批次世代、选择及子任务关联。博主运行项通过 `child_job_id` 关联子任务。`Database.capture_parent_ids()` 与 `batch_child_ids()` 查询真实关联，复用 capture 保留原 Gateway 上下文。确认先用 `CaptureOptions.processing_key()` 检查所有候选的有效处理选项，再在一个写事务中发布子任务；短链后来解析出的重复请求保留 ID 和 Gateway，进入持久等待状态，批次关联指向执行任务。取消保护依据其他活动父任务及独立等待者，完成刷新覆盖全部相关入口。
 
 取消批次先按原 `creator/favorites/collection_context.parent_job_id` 撤销其共享等待记录，再依据实际父任务关系决定是否停止执行者；共享结果刷新不会恢复已取消的记录。等待者单独重试在同一状态更新事务中移除 artifacts 和 result 的旧执行者关联，普通重试保留检查点。Web 保留等待记录自身状态和请求，用实际执行者展示阶段、进度、授权范围及跳转入口；进行中与需要用户操作筛选依据当前共享执行状态。
 
@@ -116,9 +120,9 @@ flowchart TD
 `frames` 清单、`frame_manifest_version` 和媒体策略经机器侧车保存并可重建。阅读接口只列出当前作品真实存在的图片，不返回绝对路径；旧资料仅按可信文件名恢复时间，无法验证的时间显示未知。网页 `/api/library/search` 复用已有文字检索和向量索引，先按作者、类型、标签、来源、收藏批次或专题启用来源限定条目，再排序。没有本地语义模型或查询失败时返回带提示的关键词结果；空专题不扩大范围，只读 Markdown 的语义索引覆盖限制在界面说明。
 
 
-收藏的原生新 schema 按作品保存 `selection_explicit`。增量清点比较同账号、同范围的更早批次，只继承手动明确选择或已确认批次选择；本批首次清点冻结 `_baseline_work_ids`，详情读取不补写数据库。收藏范围由 MCP 新建参数确定，Web 只管理已有批次。
+手动收藏批次按作品保存 `selection_explicit`。增量清点比较同账号、同范围的更早批次，只继承手动明确选择或已确认批次选择；本批首次清点冻结 `_baseline_work_ids`，详情读取不补写数据库。收藏范围由 MCP 新建参数确定，Web 只管理已有批次。
 
-共享只比较当前有效的 `retention`；`allow_long` 和 `approve_cloud_analysis` 继续接收，但不影响执行或共享。等待者保留原请求和 Gateway 上下文，材料读取和校正 / 分析提交使用 `result.shared_capture_job_id` 对应的执行任务。
+共享采集比较媒体保留策略和临时媒体的关键帧设置，详见[处理选项](service-collaboration-api.md#gateway-与停用边界)。等待者保留原请求和 Gateway 上下文，材料读取和校正 / 分析提交使用 `result.shared_capture_job_id` 对应的执行任务。
 
 ### 检索与资料关联
 
@@ -128,7 +132,7 @@ flowchart TD
 
 `search.py` 按片段内容分别建立全文索引和语义向量。灵感独立成段。作品标签只允许命中该作品的摘要记录，返回时标明匹配的是标签。旧的 `chunks.purposes_text` 列仍在，新索引将它留空。片段不再重复加入灵感、作品标题或内容类型。标题和类型只出现在作品摘要记录。返回全文检索结果时，标题和类型使用与索引查询相同的分词和匹配规则，单独标明命中的属性。
 
-`embedding_signature` 以 `v3` 开头，同时包含实际模型与维数。旧库首次检索、建立新的资料索引或执行维护时，程序会按需重建索引。已有 Markdown 与原始媒体无需重做。状态库继续使用 schema 16，初始化时新增可重建的 `chunk_vectors` 表。它与片段在同一事务写入，片段删除时自动删除对应缓存。为兼容已有读取方，仍保留 `embedding_json`。512 维向量的额外二进制数据每个片段占 2 KiB，每篇摘要另存两份用于计算资料关联的向量，此外还有 SQLite 表与索引开销。
+`embedding_signature` 以 `v3` 开头，同时包含实际模型与维数。旧库首次检索、建立新的资料索引或执行维护时，程序会按需重建索引。已有 Markdown 与原始媒体无需重做。`chunk_vectors` 表保存可重建的向量缓存。它与片段在同一事务写入，片段删除时自动删除对应缓存。为兼容已有读取方，仍保留 `embedding_json`。512 维向量的额外二进制数据每个片段占 2 KiB，每篇摘要另存两份用于计算资料关联的向量，此外还有 SQLite 表与索引开销。
 
 文字索引按中文与英数字的边界分词，例如“用Docker运行MaxKB时”可分别查到 Docker 和 MaxKB。`index_metadata.lexical_version` 单独标记分词版本。旧库首次初始化时从现有片段重建一次全文索引，保留片段编号和已有向量。
 
@@ -141,6 +145,8 @@ flowchart TD
 每周维护一次读取作品摘要的关联向量，复用原有资料间相似度输入与判定阈值。灵感仍能影响整篇资料的关联。关联变动只更新条目、关联记录与文档，保留片段和提醒。评测方法和适用范围见[检索评测](retrieval-evaluation.md)。
 
 ## 开发验证
+
+首行仅用于准备独立开发环境。已有所需依赖时直接运行后两行，不同步现用环境。
 
 ```bash
 uv sync --locked --extra dev --extra embeddings

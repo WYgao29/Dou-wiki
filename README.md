@@ -33,7 +33,7 @@ Short videos carry a lot of useful knowledge — tutorials, explanations, recomm
 |---|---|---|
 | 🤖 | **Agent-first MCP server** | `douyin-wiki-mcp` over STDIO: `capture_douyin`, `capture_douyin_creator`, `capture_douyin_collection`, `get_job`, `get_analysis_context`, `submit_transcript_correction`, `submit_gateway_analysis`, `search_knowledge`, `get_entry`, `list_job_events`, and more. |
 | 🔗 | **Capture from share text** | Extracts the short link from a pasted Douyin share message and detects video vs. image note. |
-| 👤 | **Creators, collections, favorites** | Inventory a creator's public works, a full paginated collection, or your favorites; pick what to import; durable, resumable batch jobs. |
+| 👤 | **Creators, collections, favorites** | Inventory a creator's public works, a full paginated collection, or your favorites; pick what to import; resume saved batches. [Daily favorites](docs/favorites-import.md) cover all newly favorited videos, including ungrouped ones. Scheduling and backfill stay off until the account and two midnight checks are verified. |
 | 🗞️ | **Daily creator digest** | Give your agent several creator profile links and a daily check time. The worker collects newly published videos into one dated Obsidian note with source links, transcript excerpts and available analysis. Read it in `wiki/syntheses/博主日报/` or ask the agent for the latest issue. |
 | 📚 | **Topic changes** | Select saved videos beside their summaries in the web digest, then add them to a new or existing topic. Compare enabled sources with the latest review or an earlier one. Carry open questions forward and keep ordinary memos without changing the comparison. [Agent guide](docs/gateway-agents.md#追踪专题变化) |
 | 🎙️ | **Local transcription & OCR** | Qwen3-ASR + Silero VAD + Qwen3 ForcedAligner on Apple Silicon (MLX); OCR via RapidOCR or macOS Vision. Pinned model revisions, safetensors only, no remote code. |
@@ -65,7 +65,7 @@ The MCP server and worker run on your Mac. Only text (transcript, OCR, page text
 
 ### Requirements
 
-- macOS, Apple Silicon for Qwen3-ASR (the `mlx` / `qwen3` extras)
+- macOS with Apple Silicon for Qwen3-ASR and Google Chrome for the default `media.browser = "chrome"` setting. Use the same browser for sign-in and capture.
 - Python 3.12–3.13, [`uv`](https://github.com/astral-sh/uv), `ffmpeg`, and `yt-dlp`
 - Obsidian (recommended for reading the Vault)
 
@@ -78,13 +78,15 @@ With Homebrew, install the media tools with `brew install ffmpeg yt-dlp` and che
 ```bash
 git clone https://github.com/WYgao29/Dou-wiki.git douyin-wiki
 cd douyin-wiki
-uv sync --locked --extra dev --extra embeddings --extra asr --extra ocr --extra mlx
+uv sync --locked --extra dev --extra embeddings --extra asr --extra ocr
 uv run --no-sync python -m playwright install chromium
-uv run --no-sync douyin-wiki init      # interactive: create a new Vault or attach an existing one
+export DOUYIN_WIKI_CONFIG="$HOME/douyin-wiki-dev/config.toml"
+export DOUYIN_WIKI_BROWSER_PROFILE="$HOME/douyin-wiki-dev/browser-profile"
+uv run --no-sync douyin-wiki init --vault "$HOME/douyin-wiki-dev/Vault"
 uv run --no-sync douyin-wiki doctor    # checks dependencies, models, browser and Vault
 ```
 
-`init` creates only missing folders and templates and never overwrites existing notes or Obsidian settings. For unattended setup: `douyin-wiki init --vault /absolute/path/to/抖库`.
+This example keeps the development config, browser profile and Vault separate. Repeat both `export` commands in each development terminal. Omit `--vault` on first setup for the interactive prompt. `init` checks the database, adds missing folders and templates, and can update generated pages and Git settings. It preserves Obsidian settings.
 
 Download the pinned speech models once; transcription itself then stays offline:
 
@@ -94,16 +96,16 @@ uv run --no-sync hf download mlx-community/silero-vad --revision 7bc17f22d3c0451
 uv run --no-sync hf download mlx-community/Qwen3-ForcedAligner-0.6B-8bit --revision 0e1a68e91d815300c7c9754b2a7639378b23db15 --include '*.safetensors' --include '*.json' --include '*.txt'
 ```
 
-Optional embeddings: `hf download BAAI/bge-small-zh-v1.5`. Set `HF_ENDPOINT` if you need a mirror.
+For optional embeddings, run `uv run --no-sync hf download BAAI/bge-small-zh-v1.5`. Set `HF_ENDPOINT` if you need a mirror.
 
 ### Run
 
 ```bash
 uv run --no-sync douyin-wiki auth douyin              # sign in once in the dedicated browser profile
-uv run --no-sync douyin-wiki worker run --forever     # or: douyin-wiki service install
+uv run --no-sync douyin-wiki worker run --forever
 ```
 
-For the optional local Web UI, run `uv run --no-sync douyin-wiki web run` in a separate terminal and leave it running. Then run `uv run --no-sync douyin-wiki web open` to open it in your browser.
+For the Web UI, run `uv run --no-sync douyin-wiki web run` in a second development terminal. Open `http://127.0.0.1:8765` or run `uv run --no-sync douyin-wiki web open`. If port 8765 is in use, set a free `port` in the development config’s `[web]` section before starting the server.
 
 ### Default locations
 
@@ -127,6 +129,8 @@ and markers, then retry. Restarting the service recovers interrupted writes.
 
 ### Builds and upgrades
 
+This build initializes an empty database at schema 17 and checks existing databases for compatibility. A schema 16 database requires an [offline migration](docs/architecture.md#按日收藏与版本隔离). Never run both versions on one Vault or downgrade after schema 17 has been opened for writes.
+
 <details>
 <summary><b>Production install (wheel in a separate runtime, mirror-friendly)</b></summary>
 
@@ -143,12 +147,10 @@ uv pip install --python /absolute/path/douyin-runtime/bin/python --require-hashe
 uv pip install --python /absolute/path/douyin-runtime/bin/python --no-deps /absolute/path/douyin-build/douyin_wiki-*.whl
 ```
 
-Install the Playwright browser separately with `python -m playwright install chromium` (`PLAYWRIGHT_DOWNLOAD_HOST` for a custom source). See [`docs/agents/quickstart.md`](docs/agents/quickstart.md).
+Install Chromium with `/absolute/path/douyin-runtime/bin/python -m playwright install chromium`. For a custom source, set `PLAYWRIGHT_DOWNLOAD_HOST`. Use a fresh terminal with the production config and browser profile. Run `init`, `doctor` and `auth douyin` with the installed `douyin-wiki` command. For automatic startup on macOS, `douyin-wiki service install` registers the worker and maintenance jobs. `douyin-wiki web install` registers the Web UI. See the [agent quickstart](docs/agents/quickstart.md).
 
-After an upgrade, restart the Web UI and worker. For the [managed local MCP launcher](docs/local-mcp-upgrades.md),
-keep the client connection open and let the launcher switch and verify compatible builds.
-Direct STDIO clients still need to reconnect. Compare the Web and worker
-build IDs in System Settings with `build.build_id` from the MCP `doctor` tool. A `-dirty` suffix
+For the [managed local MCP launcher](docs/local-mcp-upgrades.md), run the installation and Web and worker restarts through `upgrade`. Keep the client connected during compatible updates. Direct STDIO clients need to reconnect after restarting the Web UI and worker. Compare the Web and worker
+build IDs in System Settings with `build.build_id` from the MCP `doctor` tool. A `-dirty` marker
 indicates uncommitted changes at build time or modified files in the installed package.
 A worker that has not yet reported a build ID is shown as unknown.
 
@@ -156,11 +158,12 @@ A worker that has not yet reported a build ID is shown as unknown.
 
 ## Use it from your agent
 
-Register the STDIO MCP server in your client:
+For a direct STDIO connection, replace the paths below with your installed Python, an existing working directory outside the repository, your config file and your dedicated browser profile. If you already use `local_mcp.py serve`, keep its launch arguments.
 
 ```json
 {
-  "command": "/abs/path/runtime/.venv/bin/python",
+  "command": "/absolute/path/douyin-runtime/bin/python",
+  "cwd": "/absolute/path/agent/work",
   "args": ["-B", "-m", "douyin_wiki.mcp_server"],
   "env": {
     "PYTHONDONTWRITEBYTECODE": "1",
@@ -172,10 +175,10 @@ Register the STDIO MCP server in your client:
 
 Typical flow:
 
-1. `capture_douyin` with the share text (and the user's notes as `inspirations`) → returns a `job_id`.
-2. Poll `get_job(job_id, gateway_protocol=2)`.
-3. Videos: `get_analysis_context` → `submit_transcript_correction`; then `get_analysis_context` again → `submit_gateway_analysis`. Each submit carries the latest `context_revision`.
-4. On completion, `get_entry` for the result; later, `search_knowledge` to answer questions with cited evidence.
+1. Call `capture_douyin` with the share text, verbatim `inspirations` and available `gateway_context`. Keep following the returned `job_id`.
+2. Check the tool schemas and poll with `get_job(job_id, gateway_protocol=2)`. Set `gateway_protocol=2` explicitly on context reads and submissions to use the [compact protocol](docs/gateway-agents.md#紧凑协议gateway_protocol2).
+3. For videos, read `get_analysis_context` and call `submit_transcript_correction`. Image notes skip this step. Read the analysis context and call `submit_gateway_analysis`. Include that stage’s `context_revision` in each submission.
+4. Deliver the result, using `get_entry` for details if needed. Acknowledge only events handled for this conversation. Use `search_knowledge` for subsequent questions.
 
 Creators, collections and favorites use `capture_douyin_creator`, `capture_douyin_collection` and the favorites tools. Full contract: [Gateway guide](docs/gateway-agents.md) · [Integration contract](docs/agents/integration-contract.md).
 
@@ -208,7 +211,7 @@ No. Capture uses a dedicated Playwright profile. Only as a last resort, when no 
 
 <details><summary><b>Why can't I create captures from the Web UI or CLI?</b></summary>
 
-Since 0.2, all business actions go through MCP so the agent can finish correction and analysis in the same conversation. The Web UI manages existing batches, jobs, reading and tags; retired CLI commands (`capture`, `search`, …) exit with code `2` and point to the MCP tool.
+New capture requests go through MCP so the agent can finish correction and analysis in the same conversation. You can manage existing batches, jobs, tags and topics in the Web UI. Retired CLI commands such as `capture` and `search` exit with code `2` and point to the corresponding MCP tool.
 </details>
 
 <details><summary><b>Which languages are supported?</b></summary>

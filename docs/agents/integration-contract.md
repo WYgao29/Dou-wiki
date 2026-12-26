@@ -1,6 +1,6 @@
 # 接入参数与验收契约
 
-版本 17 的本地构建提供 57 个 MCP 工具，按日读取默认关闭。新增 `configure_favorites_daily_sync`、`get_favorites_daily_sync` 和 `sync_favorites_day`。查询只读本地记录。真实日期未经验证时，启用和补录均拒绝。没有完成跨对话实测的客户端只能报告「待 AI 处理」。以下运行配置针对原版。
+本仓库的抖库 0.2.2 使用 schema 17，提供 57 个 MCP 工具。验收以当前连接的 `tools/list` 和 `doctor` 为准，不能只比较数量或包版本。
 
 本文定义通用接入参数，不是任何客户端可直接导入的原生配置格式。配置文件名称、字段和加载机制由接入 Agent 按当前客户端版本转换；业务规则只在 [Gateway 指南](../gateway-agents.md)维护。
 
@@ -10,17 +10,17 @@
 | --- | --- |
 | `repo_root` | 读取本文件所在的项目根目录；解析为真实绝对路径，仅供读取 |
 | `external_root` | 客户端用户数据目录下独立的抖库实例目录；真实路径必须在仓库外 |
-| `python_executable` | 仓库外独立 runtime 中已安装 0.2.0 wheel 的 Python，来源为该环境 site-packages；不使用源码 editable 安装或在接入时同步依赖 |
+| `python_executable` | 仓库外独立 runtime 的 Python，确认从该环境的 `site-packages` 加载已安装的 wheel，不使用源码可编辑安装 |
 | `client_config_path` | 客户端实际读取的原生用户配置路径；必须在仓库外，不硬编码客户端名称 |
 | `config_path` | 已存在且验证过的抖库 TOML 配置绝对路径；通过 `DOUYIN_WIKI_CONFIG` 传入 |
-| `vault_path` | 从上述 TOML 读取已准备的 0.2.0 schema 16 新库真实路径；必须在仓库外，旧库不自动迁移 |
+| `vault_path` | 从上述 TOML 读取已准备的知识库路径，确认在仓库外且状态库与当前构建兼容 |
 | `browser_profile_path` | 复用现有服务已登录的浏览器 Profile，通过 `DOUYIN_WIKI_BROWSER_PROFILE` 指定 |
 | `allowed_tools` | `tools/list` 返回的全部工具；不按查询或采集角色缩减 |
-| `gateway` | 每个实例的独立标识，长度 1–64 字符，与现有 GatewayContext 约束一致；根据客户端、主机和实例身份生成并保存，重启复用，不按客户端名称写死 |
+| `gateway` | 每个实例的独立标识，长度 1–64 字符，与现有 GatewayContext 约束一致；根据客户端、主机和实例身份生成并保存，重启后复用 |
 | `rules_sources` | 本入口、自助步骤、本文及 Gateway 指南的绝对路径、加载方式与内容 SHA |
 | `gateway_protocol` | 工具默认 1，新调用优先显式选 2；状态查询在 `get_job` schema 支持时显式选 2，可独立于校正和分析的协议。校正和分析采用协议 2 前核对四个 Gateway 工具能力；与 `analysis_version` 独立 |
 
-所有路径都应解析环境变量、用户目录和符号链接后再比较。解释器启动路径保留其虚拟环境入口，不把 `.venv/bin/python` 替换成符号链接指向的系统 Python；真实路径仅用于核对来源和文件边界。`external_root`、原生配置、Vault、Profile、规则快照及其写入目标不得位于 `repo_root` 内；多个实例的工作和重试状态不共用同一目录。使用已确认且与 0.2.0 匹配的配置和新库，服务初始化可能在 Vault 中补齐模板与索引，这是正常运行的一部分；接入不删除或迁移旧业务数据。
+所有路径都应解析环境变量、用户目录和符号链接后再比较。解释器启动路径保留其虚拟环境入口，不把 `.venv/bin/python` 替换成符号链接指向的系统 Python；真实路径仅用于核对来源和文件边界。`external_root`、原生配置、Vault、Profile、规则快照及其写入目标不得位于 `repo_root` 内；多个实例的工作和重试状态不共用同一目录。服务初始化可能补齐 Vault 模板与索引。普通启动不迁移旧库，接入时不清空或替换旧数据。
 
 ## 仓库外目录
 
@@ -60,11 +60,11 @@
 
 工具列表、`gateway` 和验收状态属于客户端配置或外部记录，不是抖库 `config.toml` 的服务端权限字段。默认向客户端开放全部工具；历史记录里的 `role` 不作为缩减工具或重复审批的依据。采集时按工具 schema 传入 `gateway_context`，实例标识随任务传递。
 
-0.2.0 的业务请求只通过 MCP 创建；Web 保留已有批次、任务、灵感和专题笔记，业务 CLI、聊天、模型设置及自动生成已停用。包含博主日报的版本通过 `tools/list` 提供 54 个工具。`configure_creator_daily_report`、`get_creator_daily_report_schedule` 和 `get_creator_daily_report` 分别用于设置订阅、查询计划和读取日报。请以当前连接返回的清单核实安装版本。
+[博主日报](../gateway-agents.md#博主日报)用 `configure_creator_daily_report`、`get_creator_daily_report_schedule` 和 `get_creator_daily_report` 设置订阅、查询计划和读取日报。[按日收藏](../favorites-import.md)的 `get_favorites_daily_sync` 只查询本地记录。未核实收藏日期时不能用 `configure_favorites_daily_sync` 启用订阅或用 `sync_favorites_day` 补录。
 
 服务在首次业务调用后缓存配置，不支持通过修改 TOML 或重新 `initialize` 热切换。更换配置、Vault、Profile 或启动环境，以及恢复旧配置时，按[切换目标步骤](self-setup.md#6-记录结果和切换目标)暂停本实例监控、退出旧 STDIO 进程并重建连接；同时更新配置与 Profile 两个环境变量。实际新进程的目标绑定和适用的监控复核通过后，才更新接入结果并恢复派发。
 
-`config_path` 必须指向实际存在、能解析的现有配置。当前 `load_config` 在文件不存在时会回落默认配置，接入前应核对文件和目标路径，不能只填写一个预期路径。客户端与 Worker 使用同一已确认的 0.2.0 新库与 Profile，Worker、维护、Web、MCP 四个入口使用同一独立 runtime；接入 Agent 不自行另建目标替代现有服务。
+`config_path` 必须指向实际存在、能解析的现有配置。当前 `load_config` 在文件不存在时会回落默认配置，接入前应核对文件和目标路径，不能只填写一个预期路径。Worker、维护、Web 和 MCP 共用独立 runtime、已确认的知识库和专用 Profile。
 
 ## 验收记录
 
@@ -115,4 +115,4 @@
 
 `target_binding` 记录实际 MCP 进程与所记录 Vault / Profile 的对应证据。切换或回退配置时，将 `connection_recreated`、`target_binding`、`query` 及受影响的能力重新标为 `pending`，复核通过后再填写结果。使用监控的实例还须复核 `monitor_binding`；没有监控时保持 `not_requested`，不影响当前任务内持续执行。客户端实际启动记录、进程信息和目标证据保存在仓库外，不记录凭据。
 
-升级后的连接必须重新执行 initialize / tools/list 并加载 instructions，缓存的旧清单不能作为验收结果。Web 与持久事件本身不会唤醒已结束的对话；当前任务内持续执行不需要额外心跳，结束后接续能力单独核对。共享等待关系使用 result.shared_capture_job_id / shared_job_status，材料与提交针对执行任务 ID，终态结果仍交给原请求会话。
+升级后由直连客户端或连接管理程序重新执行 `initialize` 和 `tools/list`，核对 `instructions`。验收时从当前会话调用 `doctor`，与 Web 和有效的 Worker 心跳核对 `build`。Web 与持久事件本身不会唤醒已结束的对话；当前任务内持续执行不需要额外心跳，结束后接续能力单独核对。共享等待关系使用 result.shared_capture_job_id / shared_job_status，材料与提交针对执行任务 ID，终态结果仍交给原请求会话。

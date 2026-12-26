@@ -7,7 +7,7 @@
 - [Noto Serif SC](https://github.com/notofonts/noto-cjk/tree/main/Serif/SubsetOTF/SC)：Regular、SemiBold；来源文件哈希见 `source-sha256.json`。子集字体内部 family / PostScript name 改为 `Doku Serif SC` / `DokuSerifSC`，避免使用上游保留字体名称。
 - 字表来自 [通用规范汉字表整理数据](https://github.com/jaywcjlove/table-of-general-standard-chinese-characters/blob/main/data/characters.txt)，取按字序排列的前 6500 字，校验总数和去重数均为 6500。数据许可见 `charset-LICENSE.txt`。
 
-静态原型 `docs/prototypes/readwise/index.html` 复用上述应用字体目录，不另复制字体；三个字体许可文件与发布字体一同保存在应用目录。源文件、字表许可、来源及输出哈希仍由本目录记录。
+静态原型 `docs/prototypes/readwise/index.html` 复用上述应用字体目录，不另复制字体；Inter、Newsreader、Noto Serif 和 Space Grotesk 的四份许可与发布字体一同保存在应用目录。源文件、字表许可、来源及输出哈希仍由本目录记录。
 
 裁剪方法（将下载的源字体放在当前工作目录）：
 

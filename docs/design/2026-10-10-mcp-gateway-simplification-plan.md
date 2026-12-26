@@ -1,6 +1,6 @@
 # MCP 与 gateway 精简方案
 
-状态：方案待审阅，尚未实施。日期：2026-10-10。代码基准：`main` / `6c4fb7b`。
+2026-10-10 的历史设计，基于 `6c4fb7b`，已完成[实施与验收](../superpowers/reviews/2026-10-10-mcp-gateway-simplification-acceptance.md)。下文的空库重建、工具数量和分支安排只适用于当次切换。现有知识库升级见[版本隔离](../architecture.md#按日收藏与版本隔离)，客户端接入见[Gateway 指南](../gateway-agents.md)。
 
 本方案承接用户已经确认的方向：Agent 通过 MCP 使用抖库，作品校正与分析交给 gateway；Web 保留，停止作为创建新抖音导入请求的入口；移除专题生成和 Web 聊天；不需要保留现有业务数据，按空资料库重新开始。gateway 指已连接的 Agent 获取材料，用自己的模型处理，再通过 MCP 提交结果。
 

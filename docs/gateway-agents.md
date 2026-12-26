@@ -1,7 +1,6 @@
 # Gateway Agent 接入指南
 
-抖库 0.2.0 只使用 `analysis_mode = "gateway"`，业务请求通过 MCP 创建。接入的 Agent 是用户入口和 AI 执行者；
-Dou-wiki Worker 是不持有会话的本地媒体处理与入库服务。
+抖库只使用 `analysis_mode = "gateway"`，新采集请求通过 MCP 创建。Agent 接收用户请求并完成 AI 校正和分析。后台 Worker 在本地处理媒体和写入知识库，不持有会话。
 
 ## 运行边界
 
@@ -38,7 +37,7 @@ flowchart LR
 
 本项目源码由 Codex 维护。外部 Agent 对仓库只读，不修改源码、项目配置、测试、依赖或 Git 状态，不在其中创建配置、技能、脚本、日志或临时文件。生效配置和工作目录放在仓库外，STDIO 从仓库外独立 runtime 的 wheel 安装启动，并禁止写入 Python 字节码；不使用源码 editable 安装。
 
-接入时复用与 0.2.0 对应的已确认服务配置、schema 16 新库和已登录浏览器 Profile，确认全部工具和共用规则实际加载；不能仅保存一个不会被读取的文件。全部工具开放不改变任务归属和工具参数要求，目录划分及提示词也不提供服务端鉴权或任务排他领取。
+接入时复用已确认的配置、版本 17 状态库和已登录的专用浏览器 Profile，确认全部工具和共用规则实际加载；不能仅保存一个不会被读取的文件。全部工具开放不改变任务归属和工具参数要求，目录划分及提示词也不提供服务端鉴权或任务排他领取。
 
 多个 Agent 接入时，每个客户端使用独立 `gateway` 标识，保存 `channel`、`conversation_id`、`message_id` 和 `reply_target`，并约定各自处理的任务和会话。只处理分配给自己的事件，其他事件跳过且不确认；提交前调用 `get_job` / `get_analysis_context` 重读最新阶段，成功处理或交付后再确认。轮询需逐页扫描未确认事件，即使整页属于其他客户端也继续翻页；重启、失败重试与游标处理见下文“事件接续”。
 
@@ -50,13 +49,13 @@ flowchart LR
 
 共用规范不规定某个客户端的配置文件或字段，也不在仓库保存生效配置。接入 Agent 自己发现和转换格式，开放服务返回的全部工具；不能把一份特定客户端示例当作所有 Agent 的配置。服务当前只支持 STDIO，其他传输能力不足时记录限制，不修改源码补适配层。
 
-0.2.0 不迁移旧版状态库，旧 provider/local 分析配置也不会自动切换。安装与新库由维护流程准备，接入 Agent 不自行删除旧库或同步现用环境。Web 只管理已有批次、任务与知识，不能代替 Agent 分析或唤醒已结束的对话；业务 CLI、Web 新建、聊天、模型设置及专题自动生成均已停用，详见[README](../README.md)。
+普通启动不迁移旧状态库，旧 provider/local 分析配置也不会自动切换。接入 Agent 不自行删除旧库或同步现用环境。Web 能管理已有批次、任务和知识，不能代替 Agent 分析或唤醒已结束的对话。业务 CLI、Web 新建采集、聊天、模型设置及专题自动生成均已停用。
 
 以当前 `tools/list` 为准。直接连接的客户端升级后重新连接并读取最新工具、instructions 和规则。使用[本机连接管理程序](local-mcp-upgrades.md)时保留客户端连接，由程序重新初始化服务、校验工具和说明，并在兼容时切换子进程。四个运行入口应使用同一独立 runtime，启动模板见[接入契约](agents/integration-contract.md#stdio-启动契约)。
 
 ## Agent 必须执行的工具顺序
 
-当用户提交抖音作品（可附灵感）时：
+查询已有任务用 `list_jobs`，可按状态筛选。用户提交作品时，按以下顺序处理。
 
 1. 调用 `capture_douyin`。`inspirations` 逐字传递，不得改写；同时传入
    `gateway_context`，至少包含 `gateway`，尽量包含 `channel`、`conversation_id`、
@@ -70,7 +69,7 @@ flowchart LR
    `submit_transcript_correction`，原始 ASR 和修改记录会保留。
    图文不会出现此阶段，而会直接进入“内容分析”。
 4. 新任务校正后直接进入内容分析，不调用独立复核模型，也不要求用户逐条校对。若历史任务仍显示
-   “需要人工复核”，仅在用户明确要求继续该任务时调用 `retry_job`，不可自动重跑历史任务。
+   “需要人工复核”，仅在用户明确要求继续该任务时调用 `retry_job`，不可自动重跑历史任务。`resolve_review` 仅用于兼容旧复核流程。
 5. 进入“内容分析”后，再次读取上下文，严格按本次 `analysis_schema` 一次完成分类和
    分析，并调用 `submit_gateway_analysis`。视频原话、图文正文、OCR、AI 推断和用户灵感不得混写；
    事实、数字、日期、参数与方法尽可能写成带时间戳或 `image_index` 的 `knowledge_atoms`。
@@ -215,7 +214,7 @@ Gateway 应先调用 `get_auth_status` 和 `get_job` 复核最新状态，不要
 `<PYTHON_EXECUTABLE> -B -m douyin_wiki auth video` 为 yt-dlp 回退路径准备系统浏览器 Cookie。授权成功且任务仍暂停时，用 `result.retry_arguments` 调用 `retry_job`。
 不得要求用户提供 Cookie；状态接口也不会返回 Cookie 值。
 
-旧版本留下的 `waiting_confirmation` 任务仍可调用 `approve_job` 恢复；已有授权覆盖继续处理时直接执行，不重复询问。
+已有授权覆盖继续处理时，可用 `approve_job` 恢复库内的 `waiting_confirmation` 任务。为已有资料追加灵感用 `add_inspiration`，逐字传递用户文字。`add_purpose` 是兼容旧客户端的别名。
 
 提醒候选不会自动写入 macOS。用户任务或已有授权覆盖创建提醒，且时间已解析为绝对时间时，调用
 `confirm_reminder` 并传 `confirmed=true`，不因工具名包含“确认”再次询问。缺少具体内容或时间时才补充输入；重复调用会返回同一个系统提醒 ID。
@@ -226,7 +225,7 @@ Gateway 应先调用 `get_auth_status` 和 `get_job` 复核最新状态，不要
 
 ## 博主选择式批量采集
 
-补导 `import_creator_works` 和同步 `sync_creator` 可显式传 `retention`；省略仍为临时保留，不自动继承某一轮导入策略。新建子任务保存本批处理选项，重试继续复用。
+用 `list_creators` 列出已建档博主，`get_creator` 读取指定博主资料，`list_creator_works` 查看已发现的作品及入库状态。补导 `import_creator_works` 和同步 `sync_creator` 可传 `retention` 和 `keep_keyframes`。省略 `retention` 时采用临时保留，不继承上一轮策略。新建子任务保存本批处理选项，重试继续复用。
 
 用户提交博主主页或该博主任意作品时，先调用 `capture_douyin_creator`，并逐字传递博主灵感。清点失败时，只有确定链接不是博主主页才提示更换链接；短链临时失败和临时网络错误提示可以重试。数据库连接或写入失败不是临时网络错误，不因此提示可以重试。短链没有得到作品 ID、重定向次数过多或作品 ID 不一致时，不提示可以重试，也不提供重试；单条采集和合集、收藏子任务遇到这三类短链错误同样不可重试，`retry_job` 返回状态错误，批次的「重试失败项」会跳过它们。日报任务失败仍返回原始错误。
 本地 Worker 完成主页清点后，父任务进入“待选择作品”：
@@ -312,9 +311,9 @@ Web 左侧「工作 → 博主日报」显示订阅状态、下一次检查时�
 
 `inventory_complete` 只表示该次清点完成。遇到 `awaiting_analysis_job_ids` 时报告「待 AI 处理」，按原任务归属和协议 2 接续校正与分析。核对 `entry_id`、笔记和检索结果后再报告已入库。未在原对话结束后验证客户端自动接续前，不承诺无人值守。
 
-收藏通过 `scan_favorites` 开始清点，可传 `folder_ids`、`include_images`、`directory_only` 和原会话 `gateway_context`。用 `get_favorites_import` / `list_favorites_imports` 读取批次，`set_favorites_selection` 保存选择，`confirm_favorites_import` 按已有授权确认，`retry_favorites_import` 按状态重试。没有新建 Web 表单或额外扫描模式参数；Web 保留已有批次管理。收藏子任务的 `favorites_context.batch_silent=true` 只抑制逐条完成消息，校正和分析仍须完成。
+手动收藏导入通过 `scan_favorites` 开始清点，可传 `folder_ids`、`include_images`、`directory_only`、`keep_keyframes` 和原会话 `gateway_context`。用 `get_favorites_import` / `list_favorites_imports` 读取批次，`set_favorites_selection` 保存选择，`confirm_favorites_import` 按已有授权确认，`retry_favorites_import` 按状态重试。没有新建 Web 表单或额外扫描模式参数；Web 保留已有批次管理。收藏子任务的 `favorites_context.batch_silent=true` 只抑制逐条完成消息，校正和分析仍须完成。
 
-专题研究先用 `search_knowledge` / `get_entry` 读取资料，通过 `create_topic` / `set_topic_sources` 保存范围；专题内只用 `search_topic` / `get_topic` 的当前启用来源回答。没有证据时明确说明，不回退全库。用户要求保存或已有授权覆盖保存时，用 `save_topic_note(..., confirmed=true)` 逐字保存笔记。首次提交前生成一次 `request_id`，在回执丢失或其他需要重试的情况下复用该标识。专题没有自动成果生成，Web 也不提供 AI 聊天。
+用 `list_topics` 查找已有专题。专题研究先用 `search_knowledge` / `get_entry` 读取资料，通过 `create_topic` / `set_topic_sources` 保存范围。专题内只用 `search_topic` / `get_topic` 的当前启用来源回答。没有证据时明确说明，不回退全库。用户要求保存或已有授权覆盖保存时，用 `save_topic_note(..., confirmed=true)` 逐字保存笔记。首次提交前生成一次 `request_id`，在回执丢失或其他需要重试的情况下复用该标识。专题没有自动成果生成，Web 也不提供 AI 聊天。
 
 ### 追踪专题变化
 
@@ -343,7 +342,7 @@ Web 左侧「工作 → 博主日报」显示订阅状态、下一次检查时�
 
 ### 共享采集任务
 
-共享适用于单条、博主、收藏与合集。有效选项通过 `CaptureOptions.processing_key()` 比较，目前仅 `retention` 影响共享；旧 `allow_long / approve_cloud_analysis` 继续接收但不影响执行。`result.shared_capture_job_id` 指向实际执行者，`result.shared_job_status` 是其状态。按执行任务 ID 读取和提交材料，同一执行者由已约定的 Agent 处理；等待者保留自身任务 ID、灵感与原会话通知，不能对等待记录重复分析。
+共享适用于单条、博主、收藏与合集。共享要求媒体保留策略 `retention` 一致。临时保留时还须核对是否长期保留关键帧（`keep_keyframes`）。合集在 `options` 内传入这两个选项。详见[处理选项比较规则](service-collaboration-api.md#gateway-与停用边界)。`result.shared_capture_job_id` 指向实际执行者，`result.shared_job_status` 是其状态。按执行任务 ID 读取和提交材料，同一执行者由已约定的 Agent 处理；等待者保留自身任务 ID、灵感与原会话通知，不能对等待记录重复分析。
 
 ## 事件接续
 
@@ -463,7 +462,7 @@ hermes cron runs --limit 10
 ```text
 使用 tools/list 返回的全部抖库 MCP 工具，按用户任务和已有授权执行，不逐项重复审批。
 抖库源码由 Codex 维护，本 Agent 对仓库只读；所有配置、技能、脚本、日志和临时文件放在仓库外。
-复用已确认的 0.2.0 配置、schema 16 新库和已登录浏览器 Profile；从独立 runtime 启动，升级后重建连接。
+复用已确认的配置、版本 17 状态库、专用浏览器 Profile 和独立运行环境。直连升级后重连，托管兼容升级保留客户端连接。
 用户提交抖音作品时调用 capture_douyin；灵感没有提供时不强求，有提供时必须逐字传递。
 只处理分配给当前 gateway/会话的事件，其他事件跳过且不确认；提交前重新读取任务和阶段。
 capture 时保存实际可获得的 gateway/channel/conversation/message 路由，不猜造缺失字段。
@@ -488,12 +487,16 @@ capture 时保存实际可获得的 gateway/channel/conversation/message 路由�
 
 ## 调试
 
+`run_maintenance` 默认预览过期标记、孤立页面检查和媒体清理。已有授权涵盖实际执行时才传 `apply=true`。
+
 分析输入错误返回 `invalid_analysis`，`details.errors` 给出字段路径、原因及数量/长度限制；按提示修正后向同一待分析任务重新提交。已有引用、状态和材料版本错误保留原错误码。协议 1 保留历史要点规范化，超过 5 条时在回执中提示截断；协议 2 明确拒绝超过 5 条。
 
 在仓库外工作目录沿用实际 runtime 和 MCP 配置环境运行 `douyin-wiki doctor`、`auth status` 或 `web status`。单页兼容探测使用 `douyin-wiki gateway monitor-events`；完整事件扫描使用 MCP `list_job_events` 分页。
 
 核对安装版本时，读取 MCP `doctor` 的 `build.build_id`，与网页「系统设置」的网页、后台构建编号比较。
-旧连接可能仍在运行升级前的代码。重连后重新查询。作品页写入返回 `source_conflict` 时，
+构建不一致时，先核对 Worker 心跳和[连接方式](#mcp-stdio-配置)。托管连接按[升级流程](local-mcp-upgrades.md)检查切换结果。
+
+作品页写入返回 `source_conflict` 时，
 保留手写内容，向用户说明 `details.source_path` 和 `details.pending_path` 两个相对知识库的路径，
 避免反复提交同一个冲突或直接替换原文件。
 

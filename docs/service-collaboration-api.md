@@ -1,6 +1,6 @@
 # Service mixin 协作 API
 
-`DouyinWikiService` 由 `service.py` 与六个 mixin 共同组成。方法按调用边界命名：
+[`DouyinWikiService`](../src/douyin_wiki/service.py) 由七个 mixin（按职责提供方法的类）组成。各模块按调用边界命名方法。
 
 - 被其他 Service 文件调用的方法使用无前导下划线的协作名。
 - 仅定义文件内使用的辅助方法保留 `_`；构造函数等 Python 特殊方法不受此约定影响。
@@ -73,7 +73,7 @@ MCP 和 Web 保存笔记都接受可选的 `request_id`。同一专题用相同�
 
 `DouyinWikiService.capture_sharing` 在作品锁内、媒体处理前检查解析后的作品 ID。`join_if_active()` 持有条目操作锁和 SQLite 写事务，校验原 Worker 租约，保留等待任务的请求、Gateway 和 ID，并把收藏、合集及博主关联原子地改指执行任务。已经有媒体检查点的执行任务继续使用自身材料；完整条目仍优先复用。活动查重排除等待记录，避免批次再次关联到等待记录。
 
-等待关系保存在任务 artifacts 的 `shared_capture_job_id`，新库查询结果也保留该字段。当前 schema 16 原生创建，旧版状态库不迁移。执行任务发布条目前，在其有效租约内合并仍有效等待者的灵感；释放租约后的结果同步不再执行媒体或分析。Worker 刷新、Service 查询和完成刷新均恢复持久等待关系，用 `Database.update_job()` 发布等待者终态及其原 Gateway 事件，取消或删除的等待者不复活。
+等待任务在 `artifacts` 和查询结果中保留 `shared_capture_job_id`。执行任务发布条目前，在其有效租约内合并仍有效等待者的灵感；释放租约后的结果同步不再执行媒体或分析。Worker 刷新、Service 查询和完成刷新均恢复持久等待关系，用 `Database.update_job()` 发布等待者终态及其原 Gateway 事件，取消或删除的等待者不复活。
 
 Gateway 协议1和2的任务查询均保留结果中的 `shared_capture_job_id` 与 `shared_job_status`；简短回执不能过滤掉执行任务 ID，否则等待者所在 Agent 无法继续查询实际任务。
 

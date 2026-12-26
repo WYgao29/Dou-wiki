@@ -53,7 +53,7 @@ uv build --out-dir "$ASR_VERIFY_ROOT/dist"
 git diff --check
 ```
 
-模型准备、许可、配置迁移和分段参数见当前 [README](../../../README.md#安装)。默认 ASR / Silero / ForcedAligner 固定版本与 [设计](../specs/2026-10-07-qwen3-asr-design.md#安全加载离线与依赖)一致，发行包不附带权重。
+模型准备和许可见[中文 README](../../../README.zh-CN.md#安装开发环境)，旧配置处理和分段参数见[项目结构与处理流程](../../architecture.md#入口与分析模式)。默认 ASR / Silero / ForcedAligner 固定版本与 [设计](../specs/2026-10-07-qwen3-asr-design.md#安全加载离线与依赖)一致，发行包不附带权重。
 
 ## 真实音轨、速度与内存
 

@@ -161,7 +161,7 @@ class FavoritesBrowserClient:
 
 Worktree：`/Users/weisengao/.codex/worktrees/favorites-api-reading/douyin-wiki`，分支 `codex/favorites-api-reading`，起点 `5b1faef`。主目录的已有修改与暂存状态保留，现用 `.venv` 未同步或移动；开发环境使用锁定的 dev/embeddings extra。
 
-真实验收：[汇总](/var/folders/s_/pbv327pj05j9rjk26h50qqrr0000gn/T/douyin-favorites-api-20261004-eoowenh1/integration/acceptance-summary.json)、[正式入口与主动分页](/var/folders/s_/pbv327pj05j9rjk26h50qqrr0000gn/T/douyin-favorites-api-20261004-eoowenh1/integration/favorites-api-8c77e2bd12ed.json)、[Chrome ID 对照](/var/folders/s_/pbv327pj05j9rjk26h50qqrr0000gn/T/douyin-favorites-api-20261004-eoowenh1/integration/chrome-check.json)。结果是四夹、15 个可访问视频；12 个强制请求页均匹配对应资源/ID/cursor/count，目录完整，时尚 7/4 数量提示保留。浏览器当前显示的美食六件、时尚四件 ID 与清点一致，已恢复本轮开始的时尚页面。所有本次会话副本均已清理，未创建真实采集子任务。
+原临时目录中的 `acceptance-summary.json`、`favorites-api-8c77e2bd12ed.json` 和 `chrome-check.json` 已无法从原路径读取。当时的真实验收结果是四夹、15 个可访问视频；12 个强制请求页均匹配对应资源/ID/cursor/count，目录完整，时尚 7/4 数量提示保留。浏览器当前显示的美食六件、时尚四件 ID 与清点一致，已恢复本轮开始的时尚页面。所有本次会话副本均已清理，未创建真实采集子任务。
 
 此前一次真实读取返回 `BrowserAuthRequiredError`，正式脚本仅记录异常类型，未能确定具体登录中断原因；随后增加账号检查与页面状态诊断的同范围复验通过，未重现中断。失败报告保留在汇总中，不据此声称已消除所有真实登录波动。
 
@@ -181,7 +181,7 @@ Worktree：`/Users/weisengao/.codex/worktrees/favorites-api-reading/douyin-wiki`
 
 自审修正：普通收藏页面 HTTP 403/429 归为工具访问错误，只有明确登录阻挡、缺少会话或 401 才归为授权错误；没有改动其他下载适配器的通用判断。调用网页原生函数前再次核对页面来源，脚本也核对 `location.origin`，外站页面的同名模块不会执行。这三项行为先重现失败，再通过对应修正得到 GREEN。
 
-最终验证：`uv run --no-sync pytest -q -m 'not live'` 得到 **946 passed, 2 deselected**；`uv run --no-sync ruff check src tests scripts/verify_favorites_api.py`、11 个修改 Python 文件的格式检查、`git diff --check` 通过；五份修改文档的本地链接与代码块检查通过。完整执行与失败/修复证据保存在[仓库外实施记录](/var/folders/s_/pbv327pj05j9rjk26h50qqrr0000gn/T/douyin-favorites-api-20261004-eoowenh1/implementation-record)。
+最终验证：`uv run --no-sync pytest -q -m 'not live'` 得到 **946 passed, 2 deselected**；`uv run --no-sync ruff check src tests scripts/verify_favorites_api.py`、11 个修改 Python 文件的格式检查、`git diff --check` 通过；五份修改文档的本地链接与代码块检查通过。完整执行记录 `implementation-record` 的临时路径已失效。
 
 整分支由当前 Agent 自审，R1–R5 均有对应验证：原始长数字精度与冲突拒绝；错夹/旧页/外站/旧会话隔离；null/结束信号/循环和上限；7/4 的保留与明确确认；邻接年龄、换账号和租约保护。没有修改公开 Service/Web/CLI/MCP、数据库或静态资源文件，也未新增产品依赖。没有独立审查者；真实只读验收只覆盖当次视频元数据，前述登录中断原因仍未确认。
 
@@ -195,11 +195,11 @@ Worktree：`/Users/weisengao/.codex/worktrees/favorites-api-reading/douyin-wiki`
 
 最新验证：收藏链路 129 passed；完整离线集 **972 passed, 2 deselected**；Ruff、5 个修改 Python 文件格式检查与差异空白检查通过。只读真实复验再次读到四夹、15 个可访问视频，12 个强制分页请求与正式入口精确 ID 集合相符；作品 ID 和归属与前轮验收一致。“时尚”仍显示 7 条、读到 4 条，`complete=False`，数量提示保留。临时 Profile 已删除；本轮没有重新操作 Chrome，沿用前轮页面对照证据。前述真实登录中断的具体原因仍未确认。
 
-证据：[本轮复审记录](/var/folders/s_/pbv327pj05j9rjk26h50qqrr0000gn/T/douyin-favorites-api-20261004-eoowenh1/fixes-20261004/review.md)、[全量离线日志](/var/folders/s_/pbv327pj05j9rjk26h50qqrr0000gn/T/douyin-favorites-api-20261004-eoowenh1/fixes-20261004/final-suite.log)、[真实只读复验](/var/folders/s_/pbv327pj05j9rjk26h50qqrr0000gn/T/douyin-favorites-api-20261004-eoowenh1/fixes-20261004/integration/favorites-api-d0e0a69074af.json)。保留 `codex/favorites-api-reading` 与 worktree，未合并、部署或重启现用服务。
+复审材料 `review.md`、`final-suite.log` 和 `favorites-api-d0e0a69074af.json` 的临时路径已失效。当时保留了开发分支与工作树，后续集成见下节。
 
 ## 主线集成记录（2026-10-04）
 
-用户随后要求合并主线、提交、删除开发 worktree、重启项目，并明确删除独立测试库。本轮将 `codex/favorites-api-reading` 的 `84206d8` 合并到 `main`，保留原实现与修复提交历史；上述“未合并、部署或重启”的说明是先前验收时的状态。
+用户随后要求合并主线、提交、删除开发 worktree、重启项目，并明确删除独立测试库。本轮将 `codex/favorites-api-reading` 的 `84206d8` 合并到 `main`，保留原实现与修复提交历史。
 
 搜索反馈修复明确区分收藏夹目录与作品清单，作品读取前提示先更新，地址随当前任务更新，刷新保留当前清单。独立测试页面已读到 526 件作品，实际搜索、历史切换、刷新与窄屏验证通过；未确认真实导入。
 

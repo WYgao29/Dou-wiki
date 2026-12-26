@@ -1,6 +1,6 @@
 # 已安装服务的简明接入路径
 
-适用于已有独立 runtime、配置、schema 16 Vault 和专用浏览器 Profile 的用户。尚未安装时先按[发行包安装](../../README.md#本地发行包与运行安装)准备；客户端配置和所有运行文件均放在仓库外。
+适用于已有独立运行环境、配置、版本 17 状态库和专用浏览器 Profile 的用户。尚未安装时先按[发行与升级](../../README.zh-CN.md#发行与升级)准备。客户端配置和运行文件均放在仓库外。
 
 ## 1. 探测已安装环境
 
@@ -11,11 +11,11 @@ DOUYIN_WIKI_CONFIG='/绝对路径/config.toml' \
   '/绝对路径/runtime/.venv/bin/python' -B -m douyin_wiki doctor
 ```
 
-先确认配置文件实际存在，检查输出的 Vault 与运行解释器。Worker、Web、维护和 MCP 应使用同一独立 runtime 和配置；已在后台运行 Worker 时无需再启动一份。需要前台常驻处理时，使用同一个配置执行 `python -B -m douyin_wiki worker run --forever`。本步骤不初始化旧库、不同步现用依赖。
+先确认配置文件实际存在，核对 `doctor` 输出的 Vault 与构建信息。另用同一解释器执行 `-B -c "import sys, douyin_wiki; print(sys.executable, douyin_wiki.__file__)"` 检查 Python 和包路径。Worker、Web、维护和 MCP 应使用同一独立 runtime 和配置；已在后台运行 Worker 时无需再启动一份。需要前台常驻处理时，使用同一个配置执行 `python -B -m douyin_wiki worker run --forever`。本步骤不初始化旧库、不同步现用依赖。
 
 ## 2. 在客户端注册 STDIO MCP
 
-STDIO 指客户端通过本地进程的标准输入 / 输出调用工具。按客户端当前支持的字段映射下面的逻辑模板；占位符均替换成真实绝对路径，JSON 不会自动展开变量。
+STDIO 指客户端通过本地进程的标准输入和输出调用工具。已使用[本机连接管理程序](../local-mcp-upgrades.md)的客户端保留 `local_mcp.py serve` 启动参数。下面是直接连接模板，按客户端支持的字段填写真实绝对路径。
 
 ```json
 {
@@ -30,7 +30,7 @@ STDIO 指客户端通过本地进程的标准输入 / 输出调用工具。按�
 }
 ```
 
-重连后读取 `tools/list` 和服务 instructions，开放实际返回的全部工具，并让客户端加载[Gateway 指南](../gateway-agents.md)。连接成功不表示共用规则已经加载。不要按角色限制工具，也不要用固定数量判断客户端占用多少上下文。客户端字段与完整验收见[接入契约](integration-contract.md#stdio-启动契约)。
+连接后在当前客户端调用 `doctor`，核对构建并读取 `tools/list` 和服务 `instructions`，开放实际返回的全部工具，并让客户端加载[Gateway 指南](../gateway-agents.md)。连接成功不表示共用规则已经加载。不要按角色限制工具，也不要用固定数量判断客户端占用多少上下文。客户端字段与完整验收见[接入契约](integration-contract.md#stdio-启动契约)。
 
 ## 3. 在当前会话完成一条任务
 

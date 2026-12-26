@@ -24,9 +24,9 @@
 | `src/douyin_wiki/webapp/` | 本机 Web、Jinja2 模板和原生 JS/CSS；只支持桌面浏览器，最窄约 960px。资源 URL、加载顺序及字体许可属于运行交付 |
 | `src/douyin_wiki/resources/` | 动态加载的运行资源，包括 Vision OCR Swift 文件 |
 | `tests/` | 正式回归测试；`support/web.py` 共用 Web 夹具和假 provider；保留 `tests/__init__.py` 和跨文件引用 |
-| `scripts/` | 浏览器验证入口与字体来源、字表、许可、哈希 |
+| `scripts/` | 本机 MCP 连接管理程序、浏览器和版本隔离验证脚本、字体来源及校验资料 |
 | `docs/` | 使用、架构、设计与维护记录；`docs/agents/` 放通用 MCP 自助接入规范，客户端生效配置、运行文件及验收记录均在仓库外 |
-| `dist/` | 可重新生成的发行包；替换前备份并核对包成员，不发布本地提示或缓存 |
+| `dist/` | 发行包。正式发行替换旧包前备份并核对包成员，不发布本地提示或缓存 |
 | `.venv/`、`.test-*/`、`docs/screenshots/` | 本地依赖或验证材料；忽略不代表可删除，历史证据未必能原样再生 |
 
 用户 Vault 与源码仓库分离。`vault.py` 生成的 Vault `AGENTS.md` 约束知识库内容，不代替本仓库维护规则；维护源码不直接编辑用户 Vault、状态库或浏览器 Profile。
@@ -35,8 +35,8 @@
 
 保持 console scripts、MCP 工具名称与参数、CLI 别名、Service 公开方法、Web 路径与负载、状态码、静态资源 URL 和 Vault 格式兼容。静态无引用、零字节或历史命名不足以证明文件可删除。
 
-正式验证入口见 [README](README.md)与[开发验证](docs/architecture.md#开发验证)：`uv run ruff check src tests`、`uv run pytest -q -m 'not live'`；浏览器脚本和发行包验收见[Web 验证](docs/web-ui-design-system.md#验证)与 README。按改动范围选择检查，不为文档改动扩大完整功能回归；真实网络和账号验证需显式选择。
+开发阶段不额外创建备份，保留原有备份。开发环境已备齐依赖时，按[开发验证](docs/architecture.md#开发验证)运行 `uv run --no-sync ruff check src tests` 和 `uv run --no-sync pytest -q -m 'not live'`。浏览器检查见[Web 验证](docs/web-ui-design-system.md#验证)，发行包验收见[发行与升级](README.zh-CN.md#发行与升级)。按改动范围选择检查，文档改动无需完整功能回归。真实网络和账号验证需显式选择。
 
-本机 Web、Worker、维护服务和当前 Codex MCP 连接均使用仓库外的独立 runtime，实际路径以安装配置和运行探针为准。升级后需重新连接旧客户端会话并核对实际解释器。原仓库 `.venv` 继续保留；维护时先核对实际安装配置，不删除或移动已安装环境，不在现用环境盲目同步依赖。打包安装验收使用独立临时环境。用户未提交内容及 Git 暂存状态按全局规则保留。
+本机 Web、Worker、维护服务和当前 Codex MCP 连接均使用仓库外的独立 runtime，实际解释器和构建以安装配置和运行探针为准。原仓库 `.venv` 继续保留；维护时先核对实际安装配置，不删除或移动已安装环境，不在现用环境盲目同步依赖。打包安装验收使用独立临时环境。用户未提交内容及 Git 暂存状态按全局规则保留。
 
-本机升级先检查 MCP 启动参数。已使用 `local_mcp.py serve` 时，按[本机 MCP 升级流程](docs/local-mcp-upgrades.md)用 `upgrade` 包住原有安装和服务重启步骤。保留管理进程及其子进程，由管理程序完成重连。升级后核对原会话的验证结果，从当前对话实际调用 `doctor`。不要运行历史部署记录中按进程号停止 MCP 的脚本。
+本机升级先检查 MCP 启动参数。直连客户端升级后重连。已使用 `local_mcp.py serve` 时，按[本机 MCP 升级流程](docs/local-mcp-upgrades.md)用 `upgrade` 包住原有安装和服务重启步骤。保留管理进程及其子进程，由管理程序完成重连。升级后核对原会话的验证结果，从当前对话实际调用 `doctor`。不要运行历史部署记录中按进程号停止 MCP 的脚本。

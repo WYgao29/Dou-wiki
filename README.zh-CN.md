@@ -33,7 +33,7 @@
 |---|---|---|
 | 🤖 | **Agent 优先的 MCP 服务** | 通过 STDIO 提供 `douyin-wiki-mcp`：`capture_douyin`、`capture_douyin_creator`、`capture_douyin_collection`、`get_job`、`get_analysis_context`、`submit_transcript_correction`、`submit_gateway_analysis`、`search_knowledge`、`get_entry`、`list_job_events` 等。 |
 | 🔗 | **从分享文案采集** | 从整段抖音分享文案中提取短链，自动识别视频或图文作品。 |
-| 👤 | **博主、合集、收藏** | 清点博主全部公开作品、完整分页合集或你的收藏；选择后导入；任务持久、可恢复。 |
+| 👤 | **博主、合集、收藏** | 清点博主公开作品、合集或收藏，选择后导入，支持恢复批次。[按日收藏](docs/favorites-import.md)覆盖全部新收藏的视频，含未分组作品。订阅默认关闭，启用或补录前须核验两个午夜的记录和登录账号。 |
 | 🗞️ | **博主日报** | 指定多个博主主页和每天的检查时间，在 Obsidian 阅读一篇合并日报。每条新视频附原作链接、转写摘录或已完成的分析要点。 |
 | 📚 | **专题变化** | 在网页日报的摘要旁勾选已入库的作品，加入新建或已有专题。对照上次复盘时的来源，查看新增引句、重复线索和需要复核的分歧。 |
 | 🎙️ | **本地转录与 OCR** | 在 Apple Silicon（MLX）上运行 Qwen3-ASR + Silero VAD + Qwen3 ForcedAligner；OCR 使用 RapidOCR 或 macOS Vision。固定模型版本，只加载 safetensors，不执行远端代码。 |
@@ -65,7 +65,7 @@ MCP 服务和 Worker 运行在你的 Mac 上。只有文字（逐字稿、OCR、
 
 ### 环境要求
 
-- macOS；Qwen3-ASR 需要 Apple Silicon（`mlx` / `qwen3` extras）
+- macOS，Qwen3-ASR 需要 Apple Silicon。默认配置 `media.browser = "chrome"` 需要安装 Google Chrome，登录和采集沿用同一浏览器。
 - Python 3.12–3.13、[`uv`](https://github.com/astral-sh/uv)、`ffmpeg` 和 `yt-dlp`
 - Obsidian（推荐，用于阅读 Vault）
 
@@ -78,13 +78,15 @@ MCP 服务和 Worker 运行在你的 Mac 上。只有文字（逐字稿、OCR、
 ```bash
 git clone https://github.com/WYgao29/Dou-wiki.git douyin-wiki
 cd douyin-wiki
-uv sync --locked --extra dev --extra embeddings --extra asr --extra ocr --extra mlx
+uv sync --locked --extra dev --extra embeddings --extra asr --extra ocr
 uv run --no-sync python -m playwright install chromium
-uv run --no-sync douyin-wiki init      # 交互式：新建独立 Vault 或使用已有 Vault
+export DOUYIN_WIKI_CONFIG="$HOME/douyin-wiki-dev/config.toml"
+export DOUYIN_WIKI_BROWSER_PROFILE="$HOME/douyin-wiki-dev/browser-profile"
+uv run --no-sync douyin-wiki init --vault "$HOME/douyin-wiki-dev/Vault"
 uv run --no-sync douyin-wiki doctor    # 检查依赖、模型、浏览器和 Vault
 ```
 
-`init` 只创建缺失的目录与模板，不覆盖已有笔记或 Obsidian 配置。无人值守安装：`douyin-wiki init --vault /absolute/path/to/抖库`。
+示例为开发环境单独指定了配置、浏览器目录和 Vault。每个开发终端都要执行上面的两条 `export` 命令。首次安装时省略 `--vault` 可交互选择目录。`init` 先检查状态库，再补齐目录和模板，可能更新自动生成的页面和 Git 设置，保留已有 Obsidian 配置。
 
 首次准备固定版本的语音模型；之后转写全程离线：
 
@@ -94,16 +96,16 @@ uv run --no-sync hf download mlx-community/silero-vad --revision 7bc17f22d3c0451
 uv run --no-sync hf download mlx-community/Qwen3-ForcedAligner-0.6B-8bit --revision 0e1a68e91d815300c7c9754b2a7639378b23db15 --include '*.safetensors' --include '*.json' --include '*.txt'
 ```
 
-可选 Embedding：`hf download BAAI/bge-small-zh-v1.5`。需要镜像时设置 `HF_ENDPOINT`。
+需要本地语义检索时，可运行 `uv run --no-sync hf download BAAI/bge-small-zh-v1.5`。需要镜像时设置 `HF_ENDPOINT`。
 
 ### 运行
 
 ```bash
 uv run --no-sync douyin-wiki auth douyin              # 在专用浏览器 Profile 中登录一次
-uv run --no-sync douyin-wiki worker run --forever     # 或：douyin-wiki service install
+uv run --no-sync douyin-wiki worker run --forever
 ```
 
-如需使用本机网页，在另一个终端运行 `uv run --no-sync douyin-wiki web run` 并让它保持运行。然后运行 `uv run --no-sync douyin-wiki web open`，在浏览器中打开网页。
+如需使用本机网页，在另一个开发终端运行 `uv run --no-sync douyin-wiki web run` 并保持运行。打开 `http://127.0.0.1:8765` 或执行 `uv run --no-sync douyin-wiki web open`。如果 8765 已被占用，启动前先在开发配置的 `[web]` 下把 `port` 改为空闲端口。
 
 ### 默认位置
 
@@ -125,6 +127,8 @@ uv run --no-sync douyin-wiki worker run --forever     # 或：douyin-wiki servic
 
 ### 发行与升级
 
+此构建将空状态库初始化为版本 17，已有库必须通过版本 17 的结构校验。版本 16 需另行[离线升级](docs/architecture.md#按日收藏与版本隔离)。两个版本不能同时操作同一知识库，版本 17 开放写入后不能直接退回 16。
+
 <details>
 <summary><b>正式安装（独立 runtime 中的 wheel，适合使用镜像）</b></summary>
 
@@ -140,9 +144,9 @@ uv pip install --python /absolute/path/douyin-runtime/bin/python --require-hashe
 uv pip install --python /absolute/path/douyin-runtime/bin/python --no-deps /absolute/path/douyin-build/douyin_wiki-*.whl
 ```
 
-Playwright 浏览器单独执行 `python -m playwright install chromium` 安装（自定义来源设置 `PLAYWRIGHT_DOWNLOAD_HOST`）。详见 [`docs/agents/quickstart.md`](docs/agents/quickstart.md)。
+用 `/absolute/path/douyin-runtime/bin/python -m playwright install chromium` 安装 Chromium。自定义下载来源可设置 `PLAYWRIGHT_DOWNLOAD_HOST`。请另开终端，核对正式配置和浏览器目录，用独立运行环境的 `douyin-wiki` 执行 `init`、`doctor` 和 `auth douyin`。需要在登录 macOS 后自动运行时，`douyin-wiki service install` 注册 Worker 和维护任务，`douyin-wiki web install` 注册网页服务。接入步骤见[简明指南](docs/agents/quickstart.md)。
 
-升级时重启 Web 和 Worker。已使用[本机 MCP 连接管理程序](docs/local-mcp-upgrades.md)的客户端保留连接，程序会自动切换并验收兼容版本。直接连接的客户端仍需重连。在「设置 → 系统设置 → 运行状态」核对网页和后台构建编号，
+已使用[本机 MCP 连接管理程序](docs/local-mcp-upgrades.md)时，用 `upgrade` 执行安装和 Web、Worker 的重启步骤。兼容升级保留客户端连接，直接连接的客户端仍需重连。在「设置 → 系统设置 → 运行状态」核对网页和后台构建编号，
 再与 MCP `doctor` 的 `build.build_id` 比较。`-dirty` 表示构建时有未提交改动或安装文件发生了变化。
 未收到新版 Worker 心跳时，后台编号显示「未记录」。
 
@@ -150,11 +154,12 @@ Playwright 浏览器单独执行 `python -m playwright install chromium` 安装�
 
 ## 在 Agent 中使用
 
-在客户端注册 STDIO MCP 服务：
+以下是通过标准输入输出（STDIO）直接连接 MCP 的配置示例。填写实际解释器、仓库外工作目录、配置文件和专用浏览器目录的绝对路径。已有 `local_mcp.py serve` 的客户端保留原启动参数。
 
 ```json
 {
-  "command": "/abs/path/runtime/.venv/bin/python",
+  "command": "/absolute/path/douyin-runtime/bin/python",
+  "cwd": "/absolute/path/agent/work",
   "args": ["-B", "-m", "douyin_wiki.mcp_server"],
   "env": {
     "PYTHONDONTWRITEBYTECODE": "1",
@@ -166,10 +171,10 @@ Playwright 浏览器单独执行 `python -m playwright install chromium` 安装�
 
 典型流程：
 
-1. 用分享文案调用 `capture_douyin`（用户灵感逐字传入 `inspirations`）→ 返回 `job_id`。
-2. 轮询 `get_job(job_id, gateway_protocol=2)`。
-3. 视频：`get_analysis_context` → `submit_transcript_correction`；再次 `get_analysis_context` → `submit_gateway_analysis`。每次提交携带最新的 `context_revision`。
-4. 完成后用 `get_entry` 获取结果；之后用 `search_knowledge` 带证据回答问题。
+1. 用分享文案调用 `capture_douyin`，逐字传入用户灵感 `inspirations` 和可获得的会话信息 `gateway_context`。收到 `job_id` 后继续跟进。
+2. 核对工具参数，使用 `get_job(job_id, gateway_protocol=2)` 查询简短状态。采用[紧凑协议](docs/gateway-agents.md#紧凑协议gateway_protocol2)时，读取材料和提交结果也要显式传 `gateway_protocol=2`。
+3. 视频先用 `get_analysis_context` 读取原稿，调用 `submit_transcript_correction` 校正。图文跳过校正。进入分析阶段后读取该阶段材料，再调用 `submit_gateway_analysis`。每次提交携带对应阶段的 `context_revision`。
+4. 完成后交付结果，需要详情时用 `get_entry`。只确认本会话已处理的事件。后续用 `search_knowledge` 带证据回答问题。
 
 博主、合集和收藏分别使用 `capture_douyin_creator`、`capture_douyin_collection` 和收藏相关工具。完整协议：[Gateway 指南](docs/gateway-agents.md) · [接入契约](docs/agents/integration-contract.md)。
 
@@ -206,7 +211,7 @@ Playwright 浏览器单独执行 `python -m playwright install chromium` 安装�
 
 <details><summary><b>为什么不能在 Web 或 CLI 中创建采集？</b></summary>
 
-从 0.2 起，所有业务操作都通过 MCP 进行，让 Agent 在同一会话中完成校正与分析。Web 管理已有批次、任务、阅读和标签；已停用的 CLI 命令（`capture`、`search` 等）以退出码 `2` 返回，并指向对应的 MCP 工具。
+新采集由 Agent 通过 MCP 发起，便于在同一会话里完成校正与分析。Web 可以管理已有批次、任务、标签和专题。已停用的 CLI 命令（`capture`、`search` 等）以退出码 `2` 返回，并指向对应的 MCP 工具。
 </details>
 
 <details><summary><b>支持哪些语言？</b></summary>
